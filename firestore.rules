@@ -175,8 +175,8 @@ service cloud.firestore {
     }
 
     match /stories/{storyId} {
-      allow get: if isSignedIn() && isValidId(storyId) && (existing().isPublished == true || isAdmin());
-      allow list: if isSignedIn() && (resource.data.isPublished == true || isAdmin());
+      allow get: if isAdmin() || (isSignedIn() && isValidId(storyId) && existing().get('isPublished', false) == true);
+      allow list: if isAdmin() || (isSignedIn() && resource.data.get('isPublished', false) == true);
 
       allow create: if isAdmin() && isValidId(storyId) &&
                        isValidStory(incoming()) &&
