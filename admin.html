@@ -1107,25 +1107,109 @@
   };
 
   // --- Safe DOM Catalog List ---
+  // --- Safe DOM Catalog List ---
   window.loadPublishedStories = async () => {
     if (!auth?.currentUser) return;
+
     const listEl = document.getElementById("publishedList");
-    listEl.textContent = "جاري التحميل من القاعدة المعتمدة...";
+    listEl.textContent = "جاري تحميل القصص من القاعدة المعتمدة...";
+
+    let docs = [];
+    let usedPublishedFallback = false;
+    let fullListError = null;
+
     try {
-      const data = await firestoreRestRequest({
-        operation: "LIST_STORIES",
-        path: "/stories?pageSize=100",
-        method: "GET"
-      });
-      const docs = (data.documents || []).map(decodeFirestoreDoc);
+      // First attempt: load the complete catalog for the verified publisher.
+      try {
+        const data = await firestoreRestRequest({
+          operation: "LIST_STORIES",
+          path: "/stories?pageSize=100",
+          method: "GET"
+        });
+
+        docs = (data.documents || []).map(decodeFirestoreDoc);
+      } catch (error) {
+        fullListError = error;
+
+        // A published-only query is a safe fallback only for a Rules denial.
+        if (error.firestoreStatus !== "PERMISSION_DENIED") {
+          throw error;
+        }
+
+        log(
+          "⚠️ Full catalog listing was denied. " +
+          "Trying a query restricted to isPublished == true."
+        );
+
+        try {
+          const queryResult = await firestoreRestRequest({
+            operation: "QUERY_PUBLISHED_STORIES_FALLBACK",
+            path: ":runQuery",
+            method: "POST",
+            body: {
+              structuredQuery: {
+                from: [{ collectionId: "stories" }],
+                where: {
+                  fieldFilter: {
+                    field: { fieldPath: "isPublished" },
+                    op: "EQUAL",
+                    value: { booleanValue: true }
+                  }
+                },
+                limit: 100
+              }
+            }
+          });
+
+          if (!Array.isArray(queryResult)) {
+            throw new Error(
+              "Unexpected Firestore response: runQuery did not return an array."
+            );
+          }
+
+          docs = queryResult
+            .filter(item => item && item.document && item.document.name)
+            .map(item => decodeFirestoreDoc(item.document));
+
+          usedPublishedFallback = true;
+
+          log(
+            "✓ Published-only query succeeded. " +
+            "Loaded " + docs.length + " published stories."
+          );
+        } catch (fallbackError) {
+          throw new Error(
+            "تعذر تحميل الكتالوج الكامل، كما فشل استعلام القصص المنشورة فقط. " +
+            "Full catalog: " + fullListError.message + ". " +
+            "Published-only query: " + fallbackError.message
+          );
+        }
+      }
+
       listEl.textContent = "";
+
+      if (usedPublishedFallback) {
+        const warning = document.createElement("div");
+        warning.className = "notice-box warn";
+        warning.textContent =
+          "تنبيه: تم تحميل القصص المنشورة فقط بسبب رفض Firestore قراءة الكتالوج الكامل. " +
+          "قد لا تظهر المسودات في هذه القائمة.";
+        listEl.appendChild(warning);
+      }
+
       if (docs.length === 0) {
-        listEl.textContent = "لا توجد قصص مسجلة في الكتالوج حالياً.";
+        const empty = document.createElement("div");
+        empty.style.cssText =
+          "color:var(--muted);font-size:13px;padding:10px;";
+        empty.textContent = usedPublishedFallback
+          ? "لا توجد قصص منشورة حالياً."
+          : "لا توجد قصص مسجلة في الكتالوج حالياً.";
+        listEl.appendChild(empty);
         return;
       }
 
       docs.forEach((docItem) => {
-        const f = docItem.fields;
+        const f = docItem.fields || {};
         const slug = docItem.id;
         const isLegacy = isLegacySnakeCaseStory(f);
 
@@ -1138,21 +1222,32 @@
         const img = document.createElement("img");
         img.src = safeUrlOrEmpty(f.coverUrl || f.cover_url);
         img.alt = String(f.title || slug);
-        img.style.cssText = "width:38px;height:50px;object-fit:cover;border-radius:6px;background:#21262d;";
+        img.style.cssText =
+          "width:38px;height:50px;object-fit:cover;" +
+          "border-radius:6px;background:#21262d;";
 
         const infoWrap = document.createElement("div");
+
         const titleEl = document.createElement("strong");
         titleEl.style.color = "var(--gold)";
         titleEl.textContent = String(f.title || slug);
 
         const metaEl = document.createElement("div");
         metaEl.style.cssText = "font-size:12px;color:var(--muted);";
+
         const lang = f.language || "legacy";
         const pages = f.pageCount ?? f.page_count ?? "?";
-        const ver = f.version ? `v${String(f.version).padStart(3, "0")}` : "legacy";
+        const ver = f.version
+          ? "v" + String(f.version).padStart(3, "0")
+          : "legacy";
         const pubState = f.isPublished === false ? "مسودة" : "منشور";
-        const avg = typeof f.averageRating === "number" ? `${f.averageRating.toFixed(1)}/10 (${f.ratingCount || 0})` : "بدون تقييم";
-        metaEl.textContent = `${slug} • ${f.category || ""} • ${lang} • ${pages} صفحات • ${ver} • ${pubState} • ★ ${avg}`;
+        const avg = typeof f.averageRating === "number"
+          ? f.averageRating.toFixed(1) + "/10 (" + (f.ratingCount || 0) + ")"
+          : "بدون تقييم";
+
+        metaEl.textContent =
+          slug + " • " + (f.category || "") + " • " + lang + " • " +
+          pages + " صفحات • " + ver + " • " + pubState + " • ★ " + avg;
 
         infoWrap.append(titleEl, metaEl);
         left.append(img, infoWrap);
@@ -1164,9 +1259,18 @@
           left.appendChild(legBadge);
         }
 
+        if (usedPublishedFallback) {
+          const visibilityBadge = document.createElement("span");
+          visibilityBadge.className = "badge warn";
+          visibilityBadge.textContent = "قائمة المنشور فقط";
+          left.appendChild(visibilityBadge);
+        }
+
         const right = document.createElement("div");
         right.className = "row";
 
+        // Keep publisher controls available. Firestore Security Rules
+        // remain the authority for whether an edit or delete is permitted.
         const editBtn = document.createElement("button");
         editBtn.type = "button";
         editBtn.className = "secondary tiny";
@@ -1183,8 +1287,16 @@
         rowDiv.append(left, right);
         listEl.appendChild(rowDiv);
       });
-    } catch (e) {
-      listEl.textContent = `تعذر تحميل الكتالوج: ${e.message}`;
+
+      log(
+        usedPublishedFallback
+          ? "✓ تم عرض " + docs.length + " قصة منشورة عبر الاستعلام الاحتياطي."
+          : "✓ تم تحميل " + docs.length + " قصة من كتالوج Firestore."
+      );
+
+    } catch (error) {
+      listEl.textContent = "تعذر تحميل الكتالوج: " + error.message;
+      log("❌ فشل تحميل الكتالوج: " + error.message);
     }
   };
 
