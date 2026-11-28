@@ -33,12 +33,15 @@ service cloud.firestore {
       return ts is timestamp && ts <= request.time;
     }
 
+    // Single-publisher allowlist.
+    // The Firebase Auth UID is immutable and is the authoritative identity.
+    // Email and verification claims provide an additional consistency check.
+    // The Studio separately verifies /admins/{uid} before enabling publisher UI.
     function isAdmin() {
       return isSignedIn() &&
+             request.auth.uid == 'PHA14vbeWyQHeUWPArrnNoDTBYq1' &&
              request.auth.token.email_verified == true &&
-             request.auth.token.email == 'dr.developer.90@gmail.com' &&
-             exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
-             get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.get('email', '') == 'dr.developer.90@gmail.com';
+             request.auth.token.email == 'dr.developer.90@gmail.com';
     }
 
     function storyPath(storyId) {
