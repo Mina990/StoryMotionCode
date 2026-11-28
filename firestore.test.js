@@ -376,3 +376,109 @@ test("Ratings: atomic create/update/multi-user aggregate/delete succeed; forged 
   assert.equal(finalStorySnap.get("ratingSum"), 0);
   assert.equal(finalStorySnap.get("averageRating"), 0);
 });
+
+test("Ratings: true parallel concurrent writes (Promise.allSettled race protection + Promise.all contended retry convergence)", async () => {
+  await seedAdminAndStory("clockmaker_lanterne", true);
+  const CHARLIE_UID = "charlie_reader_789";
+
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, {
+    email: "alice@example.com",
+    email_verified: true,
+  }).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID, {
+    email: "bob@example.com",
+    email_verified: true,
+  }).firestore();
+  const charlieDb = testEnv.authenticatedContext(CHARLIE_UID, {
+    email: "charlie@example.com",
+    email_verified: true,
+  }).firestore();
+
+  // Part A: Parallel unretried blind batches from 3 users (Promise.allSettled).
+  // Rules must commit only 1 and reject stale-snapshot races (zero lost-update overwrite).
+  const makeBlindBatch = (db, uid, rating) => {
+    const b = db.batch();
+    b.set(db.collection("users").doc(uid).collection("ratings").doc("clockmaker_lanterne"), {
+      rating,
+      updatedAt: pastTime(2000),
+    });
+    b.update(db.collection("stories").doc("clockmaker_lanterne"), {
+      ratingCount: 1,
+      ratingSum: rating,
+      averageRating: rating,
+    });
+    return b.commit();
+  };
+
+  const blindResults = await Promise.allSettled([
+    makeBlindBatch(aliceDb, ALICE_UID, 8),
+    makeBlindBatch(bobDb, BOB_UID, 6),
+    makeBlindBatch(charlieDb, CHARLIE_UID, 10),
+  ]);
+  const fulfilledBlind = blindResults.filter((r) => r.status === "fulfilled");
+  const rejectedBlind = blindResults.filter((r) => r.status === "rejected");
+  assert.equal(fulfilledBlind.length, 1, "Exactly one stale blind batch should commit");
+  assert.equal(rejectedBlind.length, 2, "Stale concurrent batches must be rejected by rules");
+
+  const afterPartA = await aliceDb.collection("stories").doc("clockmaker_lanterne").get();
+  assert.equal(afterPartA.get("ratingCount"), 1);
+
+  // Reset story cleanly for Part B
+  await testEnv.clearFirestore();
+  await seedAdminAndStory("clockmaker_lanterne", true);
+
+  // Part B: True parallel multi-user concurrent transactions via Promise.all with bounded contention retry.
+  // Note: Firestore Emulator evaluates rules before optimistic ABORTED checks, surfacing concurrent
+  // snapshot contention as permission-denied/aborted; bounded client retry converges deterministically.
+  const submitRatingWithRetry = async (db, uid, newRating, maxAttempts = 6) => {
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        await db.runTransaction(async (tx) => {
+          const sRef = db.collection("stories").doc("clockmaker_lanterne");
+          const rRef = db.collection("users").doc(uid).collection("ratings").doc("clockmaker_lanterne");
+          const [sSnap, rSnap] = await Promise.all([tx.get(sRef), tx.get(rRef)]);
+          const curCount = sSnap.get("ratingCount") || 0;
+          const curSum = sSnap.get("ratingSum") || 0;
+          const oldRating = rSnap.exists ? rSnap.get("rating") : null;
+
+          const nextCount = oldRating === null ? curCount + 1 : curCount;
+          const nextSum = oldRating === null ? curSum + newRating : curSum + newRating - oldRating;
+          const nextAvg = nextCount === 0 ? 0 : nextSum / nextCount;
+
+          tx.set(rRef, { rating: newRating, updatedAt: pastTime(2000) });
+          tx.update(sRef, {
+            ratingCount: nextCount,
+            ratingSum: nextSum,
+            averageRating: nextAvg,
+          });
+        });
+        return;
+      } catch (err) {
+        const retriable = err && (err.code === "aborted" || err.code === "permission-denied");
+        if (!retriable || attempt === maxAttempts) throw err;
+        await new Promise((resolve) => setTimeout(resolve, 25 * attempt + Math.floor(Math.random() * 25)));
+      }
+    }
+  };
+
+  await Promise.all([
+    submitRatingWithRetry(aliceDb, ALICE_UID, 9),
+    submitRatingWithRetry(bobDb, BOB_UID, 7),
+    submitRatingWithRetry(charlieDb, CHARLIE_UID, 8),
+  ]);
+
+  const storyAfterParallel = await aliceDb.collection("stories").doc("clockmaker_lanterne").get();
+  assert.equal(storyAfterParallel.get("ratingCount"), 3);
+  assert.equal(storyAfterParallel.get("ratingSum"), 24);
+  assert.equal(storyAfterParallel.get("averageRating"), 8);
+
+  const [rAlice, rBob, rCharlie] = await Promise.all([
+    aliceDb.collection("users").doc(ALICE_UID).collection("ratings").doc("clockmaker_lanterne").get(),
+    bobDb.collection("users").doc(BOB_UID).collection("ratings").doc("clockmaker_lanterne").get(),
+    charlieDb.collection("users").doc(CHARLIE_UID).collection("ratings").doc("clockmaker_lanterne").get(),
+  ]);
+  assert.equal(rAlice.get("rating"), 9);
+  assert.equal(rBob.get("rating"), 7);
+  assert.equal(rCharlie.get("rating"), 8);
+});
+
