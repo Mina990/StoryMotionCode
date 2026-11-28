@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 2,
+  "storyId": "qamar_al_bahr",
+  "version": 1,
+  "title": "قمر البحر",
+  "language": "ar",
+  "totalDurationMs": 5200,
+  "narration": {
+    "file": "narration.mp3",
+    "sha256": "d1e2f30415263748596a7b8c9d0e1f2233445566778899aabbccddeeff445566",
+    "sizeBytes": 83200
+  },
+  "cover": {
+    "file": "cover.webp",
+    "sha256": "e1f2031425364758697a8b9c0d1e2f33445566778899aabbccddeeff55667788",
+    "sizeBytes": 42100,
+    "width": 700,
+    "height": 1000
+  },
+  "pages": [
+    {
+      "pageNumber": 1,
+      "startTimeMs": 0,
+      "endTimeMs": 5200,
+      "primaryImage": "images/page_001_a.webp",
+      "words": [
+        { "text": "أَبْحَرَ", "startMs": 0, "endMs": 950 },
+        { "text": "القَمَرُ", "startMs": 950, "endMs": 1900 },
+        { "text": "فَوْقَ", "startMs": 1900, "endMs": 2700 },
+        { "text": "المَوْجِ", "startMs": 2700, "endMs": 3900 },
+        { "text": "الهَادِئِ.", "startMs": 3900, "endMs": 5200 }
+      ]
+    }
+  ]
+}

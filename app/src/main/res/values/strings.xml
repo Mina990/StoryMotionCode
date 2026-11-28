@@ -1,0 +1,22 @@
+<resources>
+    <string name="app_name">StoryMotion</string>
+    <string name="tagline">Illustrated Audio Stories</string>
+    <string name="welcome_headline">Stories that listen with you</string>
+    <string name="welcome_subtitle">Sign in with your Google account to sync your library, reading progress, and favorites across devices.</string>
+    <string name="sign_in_with_google">Sign in with Google</string>
+    <string name="signing_in">Signing in…</string>
+    <string name="checking_session">Preparing your bookshelf…</string>
+    <string name="sign_out">Sign out</string>
+    <string name="retry">Retry</string>
+    <string name="foundation_title">StoryMotion Foundation</string>
+    <string name="foundation_subtitle">Phase 3 Infrastructure Verified</string>
+    <string name="firebase_project_label">Firebase Project</string>
+    <string name="firebase_project_value">storymotion-1d8cb</string>
+    <string name="catalog_section_title">Published Catalog Status</string>
+    <string name="catalog_empty_message">No published stories in catalog yet. Publish a Schema v2 bundle from StoryMotion Studio to begin.</string>
+    <string name="local_bundles_label">Local Offline Bundles</string>
+    <string name="schema_version_label">Manifest Contract</string>
+    <string name="schema_version_value">Schema v2 (2D Reader Ready)</string>
+    <string name="cd_brand_emblem">StoryMotion emblem</string>
+    <string name="cd_user_avatar">Signed-in reader avatar</string>
+</resources>

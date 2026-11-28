@@ -1,0 +1,6 @@
+{
+  "name": "StoryMotion",
+  "description": "Interactive illustrated audio stories with synchronized word-by-word narration.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

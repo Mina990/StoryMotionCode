@@ -1,0 +1,92 @@
+name: Validate StoryMotion Schema v2 Bundles
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'stories/**/versions/**/manifest.json'
+      - 'schema/**'
+  pull_request:
+    paths:
+      - 'stories/**/versions/**/manifest.json'
+      - 'schema/**'
+
+jobs:
+  validate-bundles:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Validate Schema v2 Manifests, Paths, and Checksums
+        run: |
+          node -e '
+            import("./schema/validate-story-bundle.mjs").then(async ({ validateManifestV2 }) => {
+              const fs = await import("node:fs");
+              const path = await import("node:path");
+              const crypto = await import("node:crypto");
+
+              function sha256File(filePath) {
+                const hash = crypto.createHash("sha256");
+                hash.update(fs.readFileSync(filePath));
+                return hash.digest("hex");
+              }
+
+              const storiesRoot = "stories";
+              if (!fs.existsSync(storiesRoot)) process.exit(0);
+
+              let failures = 0;
+              for (const storyId of fs.readdirSync(storiesRoot)) {
+                const versionsDir = path.join(storiesRoot, storyId, "versions");
+                if (!fs.existsSync(versionsDir)) continue;
+                for (const versionDir of fs.readdirSync(versionsDir)) {
+                  if (!/^v\d{3,}$/.test(versionDir)) continue;
+                  const bundleDir = path.join(versionsDir, versionDir);
+                  const manifestPath = path.join(bundleDir, "manifest.json");
+                  if (!fs.existsSync(manifestPath)) continue;
+
+                  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+                  const errs = validateManifestV2(manifest);
+
+                  const assets = [
+                    { path: manifest.narration?.file, sha256: manifest.narration?.sha256, sizeBytes: manifest.narration?.sizeBytes },
+                    { path: manifest.cover?.file, sha256: manifest.cover?.sha256, sizeBytes: manifest.cover?.sizeBytes }
+                  ];
+                  for (const page of manifest.pages || []) {
+                    if (page.primaryImage) assets.push({ path: page.primaryImage });
+                    if (page.secondaryImage) assets.push({ path: page.secondaryImage });
+                    for (const word of page.words || []) {
+                      if (word.sfx?.file) assets.push({ path: word.sfx.file, sha256: word.sfx.sha256 });
+                    }
+                  }
+
+                  for (const asset of assets) {
+                    if (!asset.path) continue;
+                    const resolved = path.join(bundleDir, asset.path);
+                    if (!fs.existsSync(resolved)) {
+                      errs.push(`Missing referenced asset: ${asset.path}`);
+                      continue;
+                    }
+                    if (asset.sizeBytes && fs.statSync(resolved).size !== asset.sizeBytes) {
+                      errs.push(`Size mismatch for ${asset.path}`);
+                    }
+                    if (asset.sha256 && sha256File(resolved) !== asset.sha256) {
+                      errs.push(`SHA-256 mismatch for ${asset.path}`);
+                    }
+                  }
+
+                  if (errs.length > 0) {
+                    console.error(`FAILED ${manifestPath}:\n - ${errs.join("\n - ")}`);
+                    failures++;
+                  } else {
+                    console.log(`PASSED ${manifestPath}`);
+                  }
+                }
+              }
+              if (failures > 0) process.exit(1);
+            });
+          '

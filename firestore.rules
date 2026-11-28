@@ -1,0 +1,268 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Reusable Primitives ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        request.auth.token.admin == true ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function storyPath(storyId) {
+      return /databases/$(database)/documents/stories/$(storyId);
+    }
+
+    function ratingPath(uid, storyId) {
+      return /databases/$(database)/documents/users/$(uid)/ratings/$(storyId);
+    }
+
+    // --- Validation Helpers ---
+    function isValidAppConfig(data) {
+      return data.keys().hasAll(['maintenanceMode', 'maintenanceMessage', 'minimumSupportedVersionCode', 'updatedAt']) &&
+             data.keys().hasOnly(['maintenanceMode', 'maintenanceMessage', 'minimumSupportedVersionCode', 'updatedAt']) &&
+             data.maintenanceMode is bool &&
+             data.maintenanceMessage is string && data.maintenanceMessage.size() <= 500 &&
+             data.minimumSupportedVersionCode is int && data.minimumSupportedVersionCode >= 1 &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidStory(data) {
+      return data.keys().hasAll([
+               'title', 'category', 'language', 'coverUrl', 'manifestUrl',
+               'version', 'pageCount', 'durationMs', 'isPublished',
+               'ratingSum', 'ratingCount', 'averageRating', 'createdAt', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'title', 'category', 'language', 'coverUrl', 'manifestUrl',
+               'version', 'pageCount', 'durationMs', 'isPublished',
+               'ratingSum', 'ratingCount', 'averageRating', 'createdAt', 'updatedAt'
+             ]) &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
+             data.category is string && data.category.size() >= 1 && data.category.size() <= 50 &&
+             data.language is string && data.language in ['en', 'ar'] &&
+             data.coverUrl is string && data.coverUrl.size() >= 8 && data.coverUrl.size() <= 500 && data.coverUrl.matches('^https://.*') &&
+             data.manifestUrl is string && data.manifestUrl.size() >= 8 && data.manifestUrl.size() <= 500 && data.manifestUrl.matches('^https://.*') &&
+             data.version is int && data.version >= 1 &&
+             data.pageCount is int && data.pageCount >= 1 &&
+             data.durationMs is int && data.durationMs >= 1 &&
+             data.isPublished is bool &&
+             data.ratingSum is int && data.ratingSum >= 0 &&
+             data.ratingCount is int && data.ratingCount >= 0 &&
+             (data.averageRating is int || data.averageRating is float) &&
+             data.averageRating >= 0 && data.averageRating <= 10 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isAverageConsistent(sum, count, avg) {
+      return (count == 0 && sum == 0 && avg == 0) ||
+             (count > 0 && sum >= count && sum <= count * 10 &&
+              math.abs(float(avg) - (float(sum) / float(count))) < 0.001);
+    }
+
+    function isValidStoryRatingAggregateTransition(storyId) {
+      let rPath = ratingPath(request.auth.uid, storyId);
+      let hadRating = exists(rPath);
+      let hasRatingAfter = existsAfter(rPath);
+      return isAverageConsistent(incoming().ratingSum, incoming().ratingCount, incoming().averageRating) && (
+        // Create new rating
+        (!hadRating && hasRatingAfter &&
+          incoming().ratingCount == existing().ratingCount + 1 &&
+          incoming().ratingSum == existing().ratingSum + getAfter(rPath).data.rating) ||
+        // Update existing rating
+        (hadRating && hasRatingAfter &&
+          incoming().ratingCount == existing().ratingCount &&
+          incoming().ratingSum == existing().ratingSum + getAfter(rPath).data.rating - get(rPath).data.rating) ||
+        // Delete existing rating
+        (hadRating && !hasRatingAfter &&
+          incoming().ratingCount == existing().ratingCount - 1 &&
+          incoming().ratingSum == existing().ratingSum - get(rPath).data.rating)
+      );
+    }
+
+    function isValidPreferences(prefs) {
+      return prefs is map &&
+             prefs.keys().hasAll(['autoTurn', 'narrationVolume', 'sfxEnabled', 'textScale']) &&
+             prefs.keys().hasOnly(['autoTurn', 'narrationVolume', 'sfxEnabled', 'textScale']) &&
+             prefs.autoTurn is bool &&
+             (prefs.narrationVolume is int || prefs.narrationVolume is float) &&
+             prefs.narrationVolume >= 0 && prefs.narrationVolume <= 1 &&
+             prefs.sfxEnabled is bool &&
+             (prefs.textScale is int || prefs.textScale is float) &&
+             prefs.textScale >= 0.8 && prefs.textScale <= 2.0;
+    }
+
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['displayName', 'email', 'preferences', 'createdAt', 'updatedAt']) &&
+             data.keys().hasOnly(['displayName', 'email', 'photoUrl', 'preferences', 'createdAt', 'updatedAt']) &&
+             data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100 &&
+             data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
+             (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 500)) &&
+             isValidPreferences(data.preferences) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidFavorite(data) {
+      return data.keys().hasAll(['createdAt']) &&
+             data.keys().hasOnly(['createdAt']) &&
+             isValidTimestamp(data.createdAt);
+    }
+
+    function isValidProgress(data) {
+      return data.keys().hasAll(['currentPage', 'positionMs', 'durationMs', 'completed', 'updatedAt']) &&
+             data.keys().hasOnly(['currentPage', 'positionMs', 'durationMs', 'completed', 'updatedAt']) &&
+             data.currentPage is int && data.currentPage >= 1 &&
+             data.positionMs is int && data.positionMs >= 0 &&
+             data.durationMs is int && data.durationMs >= 1 &&
+             data.positionMs <= data.durationMs &&
+             data.completed is bool &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidUserRating(data) {
+      return data.keys().hasAll(['rating', 'updatedAt']) &&
+             data.keys().hasOnly(['rating', 'updatedAt']) &&
+             data.rating is int && data.rating >= 1 && data.rating <= 10 &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    // --- Collection Rules ---
+
+    match /app_config/{configId} {
+      allow get: if isSignedIn() && isValidId(configId);
+      allow list: if false;
+      allow create, update: if isAdmin() && isValidId(configId) && isValidAppConfig(incoming());
+      allow delete: if false;
+    }
+
+    match /admins/{adminUid} {
+      allow get: if isSignedIn() && isValidId(adminUid) && request.auth.uid == adminUid;
+      allow list, create, update, delete: if false;
+    }
+
+    match /stories/{storyId} {
+      allow get: if isSignedIn() && isValidId(storyId) && (existing().isPublished == true || isAdmin());
+      allow list: if isSignedIn() && (resource.data.isPublished == true || isAdmin());
+
+      allow create: if isAdmin() && isValidId(storyId) &&
+                       isValidStory(incoming()) &&
+                       incoming().ratingSum == 0 &&
+                       incoming().ratingCount == 0 &&
+                       incoming().averageRating == 0;
+
+      allow update: if isSignedIn() && isValidId(storyId) &&
+                       isValidStory(incoming()) &&
+                       incoming().createdAt == existing().createdAt && (
+                         (
+                           isAdmin() &&
+                           incoming().ratingSum == existing().ratingSum &&
+                           incoming().ratingCount == existing().ratingCount &&
+                           incoming().averageRating == existing().averageRating &&
+                           incoming().diff(existing()).affectedKeys().hasOnly([
+                             'title', 'category', 'language', 'coverUrl', 'manifestUrl',
+                             'version', 'pageCount', 'durationMs', 'isPublished', 'updatedAt'
+                           ])
+                         ) || (
+                           existing().isPublished == true &&
+                           incoming().diff(existing()).affectedKeys().hasOnly(['ratingSum', 'ratingCount', 'averageRating']) &&
+                           isValidStoryRatingAggregateTransition(storyId)
+                         )
+                       );
+
+      allow delete: if isAdmin() && isValidId(storyId);
+    }
+
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+      allow create: if isOwner(userId) && isValidId(userId) && isValidUserProfile(incoming());
+      allow update: if isOwner(userId) && isValidId(userId) &&
+                       isValidUserProfile(incoming()) &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'displayName', 'email', 'photoUrl', 'preferences', 'updatedAt'
+                       ]);
+      allow delete: if isOwner(userId) && isValidId(userId);
+
+      match /favorites/{storyId} {
+        allow get: if isOwner(userId) && isValidId(storyId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidId(storyId) &&
+                         isValidFavorite(incoming()) &&
+                         exists(storyPath(storyId));
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(storyId);
+      }
+
+      match /progress/{storyId} {
+        allow get: if isOwner(userId) && isValidId(storyId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidId(storyId) &&
+                         isValidProgress(incoming()) &&
+                         exists(storyPath(storyId));
+        allow update: if isOwner(userId) && isValidId(storyId) &&
+                         isValidProgress(incoming()) &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'currentPage', 'positionMs', 'durationMs', 'completed', 'updatedAt'
+                         ]);
+        allow delete: if isOwner(userId) && isValidId(storyId);
+      }
+
+      match /ratings/{storyId} {
+        allow get: if isOwner(userId) && isValidId(storyId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidId(storyId) &&
+                         isValidUserRating(incoming()) &&
+                         exists(storyPath(storyId)) &&
+                         get(storyPath(storyId)).data.isPublished == true &&
+                         getAfter(storyPath(storyId)).data.ratingCount == get(storyPath(storyId)).data.ratingCount + 1 &&
+                         getAfter(storyPath(storyId)).data.ratingSum == get(storyPath(storyId)).data.ratingSum + incoming().rating;
+        allow update: if isOwner(userId) && isValidId(storyId) &&
+                         isValidUserRating(incoming()) &&
+                         exists(storyPath(storyId)) &&
+                         get(storyPath(storyId)).data.isPublished == true &&
+                         getAfter(storyPath(storyId)).data.ratingCount == get(storyPath(storyId)).data.ratingCount &&
+                         getAfter(storyPath(storyId)).data.ratingSum == get(storyPath(storyId)).data.ratingSum + incoming().rating - existing().rating;
+        allow delete: if isOwner(userId) && isValidId(storyId) && (
+                           !exists(storyPath(storyId)) || (
+                             getAfter(storyPath(storyId)).data.ratingCount == get(storyPath(storyId)).data.ratingCount - 1 &&
+                             getAfter(storyPath(storyId)).data.ratingSum == get(storyPath(storyId)).data.ratingSum - existing().rating
+                           )
+                         );
+      }
+    }
+  }
+}

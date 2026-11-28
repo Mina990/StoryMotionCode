@@ -1,0 +1,140 @@
+{
+  "entities": {
+    "AppConfig": {
+      "title": "AppConfig",
+      "description": "Global non-sensitive runtime configuration.",
+      "type": "object",
+      "properties": {
+        "maintenanceMode": { "type": "boolean" },
+        "maintenanceMessage": { "type": "string" },
+        "minimumSupportedVersionCode": { "type": "integer" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp via FieldValue.serverTimestamp()" }
+      },
+      "required": ["maintenanceMode", "maintenanceMessage", "minimumSupportedVersionCode", "updatedAt"]
+    },
+    "AdminMember": {
+      "title": "AdminMember",
+      "description": "Server-provisioned admin allowlist entry keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["email", "createdAt"]
+    },
+    "Story": {
+      "title": "Story",
+      "description": "Published story catalog metadata and transactional rating aggregates.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string" },
+        "category": { "type": "string" },
+        "language": { "type": "string", "enum": ["en", "ar"] },
+        "coverUrl": { "type": "string" },
+        "manifestUrl": { "type": "string" },
+        "version": { "type": "integer" },
+        "pageCount": { "type": "integer" },
+        "durationMs": { "type": "integer" },
+        "isPublished": { "type": "boolean" },
+        "ratingSum": { "type": "integer" },
+        "ratingCount": { "type": "integer" },
+        "averageRating": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "title", "category", "language", "coverUrl", "manifestUrl",
+        "version", "pageCount", "durationMs", "isPublished",
+        "ratingSum", "ratingCount", "averageRating", "createdAt", "updatedAt"
+      ]
+    },
+    "UserPreferences": {
+      "title": "UserPreferences",
+      "description": "Reader playback and typography preferences.",
+      "type": "object",
+      "properties": {
+        "autoTurn": { "type": "boolean" },
+        "narrationVolume": { "type": "number" },
+        "sfxEnabled": { "type": "boolean" },
+        "textScale": { "type": "number" }
+      },
+      "required": ["autoTurn", "narrationVolume", "sfxEnabled", "textScale"]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated reader profile and preferences.",
+      "type": "object",
+      "properties": {
+        "displayName": { "type": "string" },
+        "email": { "type": "string" },
+        "photoUrl": { "type": "string" },
+        "preferences": { "$ref": "#/entities/UserPreferences" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["displayName", "email", "preferences", "createdAt", "updatedAt"]
+    },
+    "Favorite": {
+      "title": "Favorite",
+      "description": "User favorite story marker.",
+      "type": "object",
+      "properties": {
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["createdAt"]
+    },
+    "ReadingProgress": {
+      "title": "ReadingProgress",
+      "description": "Per-story reading position and completion status.",
+      "type": "object",
+      "properties": {
+        "currentPage": { "type": "integer" },
+        "positionMs": { "type": "integer" },
+        "durationMs": { "type": "integer" },
+        "completed": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["currentPage", "positionMs", "durationMs", "completed", "updatedAt"]
+    },
+    "UserRating": {
+      "title": "UserRating",
+      "description": "Private 1-10 user rating for a story.",
+      "type": "object",
+      "properties": {
+        "rating": { "type": "integer" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["rating", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/app_config/{configId}": {
+      "schema": { "$ref": "#/entities/AppConfig" },
+      "description": "Global application configuration readable by authenticated users."
+    },
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminMember" },
+      "description": "Server-managed admin allowlist."
+    },
+    "/stories/{storyId}": {
+      "schema": { "$ref": "#/entities/Story" },
+      "description": "Published story catalog metadata and rating aggregates."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profile and reader preferences."
+    },
+    "/users/{userId}/favorites/{storyId}": {
+      "schema": { "$ref": "#/entities/Favorite" },
+      "description": "User favorite story markers."
+    },
+    "/users/{userId}/progress/{storyId}": {
+      "schema": { "$ref": "#/entities/ReadingProgress" },
+      "description": "User reading progress per story."
+    },
+    "/users/{userId}/ratings/{storyId}": {
+      "schema": { "$ref": "#/entities/UserRating" },
+      "description": "Private user rating per story synchronized atomically with story aggregates."
+    }
+  }
+}

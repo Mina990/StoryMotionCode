@@ -1,0 +1,42 @@
+{
+  "schemaVersion": 2,
+  "storyId": "broken_overlap",
+  "version": 1,
+  "title": "Broken Overlap Fixture",
+  "language": "en",
+  "totalDurationMs": 3000,
+  "narration": {
+    "file": "narration.mp3",
+    "sha256": "a1b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccddeeff00",
+    "sizeBytes": 48000
+  },
+  "cover": {
+    "file": "cover.webp",
+    "sha256": "b1c2d3e4f5061728394a5b6c7d8e9f00112233445566778899aabbccddeeff11",
+    "sizeBytes": 30000,
+    "width": 700,
+    "height": 1000
+  },
+  "pages": [
+    {
+      "pageNumber": 1,
+      "startTimeMs": 0,
+      "endTimeMs": 2000,
+      "primaryImage": "images/page_001_a.webp",
+      "swapAtMs": 2500,
+      "words": [
+        { "text": "One", "startMs": 0, "endMs": 1200 },
+        { "text": "Two", "startMs": 1000, "endMs": 2000 }
+      ]
+    },
+    {
+      "pageNumber": 2,
+      "startTimeMs": 1800,
+      "endTimeMs": 3000,
+      "primaryImage": "images/page_002_a.webp",
+      "words": [
+        { "text": "Three", "startMs": 1800, "endMs": 3000 }
+      ]
+    }
+  ]
+}

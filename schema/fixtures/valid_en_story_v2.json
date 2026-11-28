@@ -1,0 +1,63 @@
+{
+  "schemaVersion": 2,
+  "storyId": "clockmaker_lanterne",
+  "version": 1,
+  "title": "The Clockmaker's Lantern",
+  "language": "en",
+  "totalDurationMs": 8400,
+  "narration": {
+    "file": "narration.mp3",
+    "sha256": "a1b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccddeeff00",
+    "sizeBytes": 134400
+  },
+  "cover": {
+    "file": "cover.webp",
+    "sha256": "b1c2d3e4f5061728394a5b6c7d8e9f00112233445566778899aabbccddeeff11",
+    "sizeBytes": 48200,
+    "width": 700,
+    "height": 1000
+  },
+  "pages": [
+    {
+      "pageNumber": 1,
+      "startTimeMs": 0,
+      "endTimeMs": 4200,
+      "primaryImage": "images/page_001_a.webp",
+      "secondaryImage": "images/page_001_b.webp",
+      "swapAtMs": 2100,
+      "words": [
+        { "text": "At", "startMs": 0, "endMs": 320 },
+        { "text": "dusk,", "startMs": 320, "endMs": 850 },
+        { "text": "the", "startMs": 850, "endMs": 1150 },
+        {
+          "text": "brass",
+          "startMs": 1150,
+          "endMs": 1680,
+          "sfx": {
+            "id": "chime",
+            "file": "sfx/chime.mp3",
+            "sha256": "c1d2e3f405162738495a6b7c8d9e0f112233445566778899aabbccddeeff2233"
+          }
+        },
+        { "text": "lantern", "startMs": 1680, "endMs": 2400 },
+        { "text": "woke", "startMs": 2400, "endMs": 3100 },
+        { "text": "the", "startMs": 3100, "endMs": 3450 },
+        { "text": "workshop.", "startMs": 3450, "endMs": 4200 }
+      ]
+    },
+    {
+      "pageNumber": 2,
+      "startTimeMs": 4200,
+      "endTimeMs": 8400,
+      "primaryImage": "images/page_002_a.webp",
+      "words": [
+        { "text": "Every", "startMs": 4200, "endMs": 4900 },
+        { "text": "quiet", "startMs": 4900, "endMs": 5700 },
+        { "text": "gear", "startMs": 5700, "endMs": 6400 },
+        { "text": "remembered", "startMs": 6400, "endMs": 7450 },
+        { "text": "its", "startMs": 7450, "endMs": 7800 },
+        { "text": "song.", "startMs": 7800, "endMs": 8400 }
+      ]
+    }
+  ]
+}
