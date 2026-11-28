@@ -6,7 +6,8 @@
   "scripts": {
     "test:schema": "node --test schema/validate-story-bundle.test.mjs",
     "test:rules": "FIRESTORE_EMULATOR_HOST=${FIRESTORE_EMULATOR_HOST:-127.0.0.1:8085} node --test firestore.test.js",
-    "test:all": "npm run test:schema && npm run test:rules"
+    "test:studio": "FIRESTORE_EMULATOR_HOST=${FIRESTORE_EMULATOR_HOST:-127.0.0.1:8085} node --test studio/admin-studio.test.mjs",
+    "test:all": "npm run test:schema && npm run test:rules && npm run test:studio"
   },
   "devDependencies": {
     "@firebase/rules-unit-testing": "^5.0.1"

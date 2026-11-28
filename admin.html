@@ -1,0 +1,3250 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>StoryMotion Studio — Schema v2 Authoring &amp; Publishing</title>
+  <style>
+    :root {
+      --bg: #090c10;
+      --card: #161b22;
+      --card-2: #0d1117;
+      --border: #30363d;
+      --gold: #ffd54f;
+      --gold-dim: rgba(255, 213, 79, 0.14);
+      --text: #f0f6fc;
+      --muted: #8b949e;
+      --ok: #3fb950;
+      --err: #f85149;
+      --warn: #d29922;
+      --info: #58a6ff;
+    }
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+    body { margin: 0; background: var(--bg); color: var(--text); padding-bottom: 64px; }
+
+    .topbar {
+      position: sticky; top: 0; z-index: 40;
+      background: rgba(13, 17, 23, 0.94);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border);
+      padding: 12px 24px;
+      display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; }
+    .brand h1 { margin: 0; color: var(--gold); font-size: 20px; letter-spacing: 0.3px; }
+    .brand span { font-size: 12px; color: var(--muted); }
+
+    .container { max-width: 1080px; margin: 22px auto; padding: 0 20px; display: grid; gap: 20px; }
+    .card {
+      background: var(--card); border: 1px solid var(--border);
+      border-radius: 16px; padding: 20px;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
+    }
+    h2 {
+      margin: 0 0 14px; font-size: 16px; color: var(--text);
+      border-bottom: 1px solid var(--border); padding-bottom: 10px;
+      display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    }
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+    .grid-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 14px; }
+    .grid-4 { display: grid; grid-template-columns: 1.2fr 1.4fr 1fr 0.9fr; gap: 12px; }
+    @media (max-width: 820px) { .grid-2, .grid-3, .grid-4 { grid-template-columns: 1fr; } }
+
+    label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 6px; font-weight: 600; }
+    input[type="text"], input[type="password"], input[type="number"], select, textarea {
+      width: 100%; background: var(--card-2); border: 1px solid var(--border);
+      color: var(--text); padding: 10px 12px; border-radius: 10px; font-size: 14px;
+      transition: border-color 0.2s, box-shadow 0.2s;
+    }
+    input:focus, select:focus, textarea:focus {
+      outline: none; border-color: var(--gold);
+      box-shadow: 0 0 0 3px rgba(255, 213, 79, 0.15);
+    }
+    textarea { min-height: 84px; font-family: "Cascadia Code", Consolas, monospace; line-height: 1.55; }
+
+    button, .btn-link {
+      background: var(--gold); color: #000; border: none; padding: 9px 15px;
+      border-radius: 10px; font-weight: 700; cursor: pointer; font-size: 13px;
+      text-decoration: none; display: inline-flex; align-items: center; gap: 6px;
+      transition: transform 0.12s, opacity 0.2s, background 0.2s, box-shadow 0.2s;
+    }
+    button:hover, .btn-link:hover { opacity: 0.94; transform: translateY(-1px); }
+    button:active { transform: translateY(0); }
+    button.secondary, .btn-link.secondary { background: #21262d; color: var(--text); border: 1px solid var(--border); }
+    button.danger { background: rgba(248, 81, 73, 0.16); color: var(--err); border: 1px solid rgba(248, 81, 73, 0.45); }
+    button.tiny, .btn-link.tiny { padding: 5px 10px; font-size: 12px; border-radius: 8px; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; transform: none; }
+
+    .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    .badge { padding: 4px 11px; border-radius: 20px; font-size: 12px; background: #21262d; color: var(--muted); font-weight: 600; }
+    .badge.ok { background: rgba(63, 185, 80, 0.16); color: var(--ok); }
+    .badge.err { background: rgba(248, 81, 73, 0.16); color: var(--err); }
+    .badge.warn { background: rgba(210, 153, 34, 0.18); color: var(--warn); }
+    .badge.gold { background: var(--gold-dim); color: var(--gold); }
+
+    .notice-box {
+      padding: 10px 14px; border-radius: 10px; font-size: 12px; line-height: 1.5;
+      border: 1px solid var(--border); background: var(--card-2); margin-top: 10px;
+    }
+    .notice-box.warn { border-color: rgba(210, 153, 34, 0.55); background: rgba(210, 153, 34, 0.1); color: #f2cc60; }
+    .notice-box.err { border-color: rgba(248, 81, 73, 0.55); background: rgba(248, 81, 73, 0.1); color: #ffa198; }
+    .notice-box.ok { border-color: rgba(63, 185, 80, 0.55); background: rgba(63, 185, 80, 0.08); color: #7ee787; }
+
+    .img-dropzone {
+      position: relative; border: 1.5px dashed var(--border); border-radius: 12px;
+      background: var(--card-2); min-height: 150px; display: flex; flex-direction: column;
+      align-items: center; justify-content: center; text-align: center; cursor: pointer;
+      overflow: hidden; transition: border-color 0.2s, background 0.2s; padding: 10px;
+    }
+    .img-dropzone:hover, .img-dropzone.dragover {
+      border-color: var(--gold); background: rgba(255, 213, 79, 0.05);
+    }
+    .img-dropzone img.preview-img {
+      position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover;
+      opacity: 0.88; transition: opacity 0.2s;
+    }
+    .img-dropzone:hover img.preview-img { opacity: 0.45; }
+    .img-dropzone .dz-label {
+      position: relative; z-index: 2; background: rgba(9, 12, 16, 0.82);
+      padding: 6px 12px; border-radius: 8px; font-size: 12px; color: var(--text);
+      border: 1px solid rgba(255,255,255,0.1);
+    }
+    .img-dropzone input[type="file"] { display: none; }
+
+    .waveform-wrap {
+      margin-top: 14px; background: #06080b; border: 1px solid var(--border);
+      border-radius: 12px; padding: 12px;
+    }
+    #masterWaveform {
+      width: 100%; height: 118px; display: block; border-radius: 8px;
+      cursor: crosshair; background: #090c10;
+    }
+    .mini-wave {
+      width: 100%; height: 42px; display: block; border-radius: 8px;
+      background: #090c10; border: 1px solid #21262d; margin-bottom: 8px;
+    }
+
+    .page-box {
+      border: 1px solid var(--border); padding: 16px; border-radius: 14px;
+      margin-bottom: 16px; background: var(--card-2);
+      transition: border-color 0.2s;
+    }
+    .page-box:hover { border-color: #484f58; }
+    .page-grid { display: grid; grid-template-columns: 210px 1fr; gap: 16px; }
+    @media (max-width: 720px) { .page-grid { grid-template-columns: 1fr; } }
+
+    .sfx-insert-bar {
+      display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; align-items: center;
+    }
+    .sfx-quick-btn {
+      background: #161b22; color: var(--gold); border: 1px solid rgba(255, 213, 79, 0.35);
+      padding: 4px 9px; border-radius: 7px; font-size: 11px; font-weight: 700; cursor: pointer;
+    }
+    .sfx-quick-btn:hover { background: var(--gold-dim); border-color: var(--gold); }
+
+    .word-pills {
+      display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px;
+      padding: 8px; background: #090c10; border-radius: 8px; border: 1px solid #21262d;
+      min-height: 38px; align-items: center;
+    }
+    .w-pill {
+      font-size: 12px; padding: 3px 8px; border-radius: 6px;
+      background: #161b22; color: #c9d1d9; border: 1px solid #30363d;
+    }
+    button.sfx-pill-btn {
+      background: rgba(255, 213, 79, 0.16); color: var(--gold);
+      border: 1px solid var(--gold); padding: 4px 10px; border-radius: 8px;
+      font-size: 12px; font-weight: 800; cursor: pointer;
+      display: inline-flex; align-items: center; gap: 5px;
+      box-shadow: 0 2px 8px rgba(255, 213, 79, 0.15);
+    }
+    button.sfx-pill-btn:hover { background: var(--gold); color: #000; transform: translateY(-1px); }
+    button.sfx-pill-btn.playing {
+      background: var(--ok); color: #000; border-color: var(--ok);
+      box-shadow: 0 0 14px rgba(63, 185, 80, 0.65);
+    }
+
+    .page-audio-box {
+      margin-top: 12px; padding: 12px; background: var(--card);
+      border: 1px solid var(--border); border-radius: 10px;
+    }
+    .story-item, .sfx-row {
+      display: flex; justify-content: space-between; align-items: center;
+      padding: 10px 14px; background: var(--card-2); border: 1px solid var(--border);
+      border-radius: 10px; margin-bottom: 8px; gap: 10px; flex-wrap: wrap;
+    }
+
+    .progress-bar-wrap {
+      width: 100%; height: 8px; background: #21262d; border-radius: 99px;
+      overflow: hidden; margin-top: 12px; display: none;
+    }
+    .progress-bar-fill {
+      height: 100%; width: 0%; background: linear-gradient(90deg, #ffd54f, #3fb950);
+      transition: width 0.25s ease;
+    }
+    #toastContainer {
+      position: fixed; bottom: 20px; left: 20px; z-index: 100;
+      display: flex; flex-direction: column; gap: 8px;
+    }
+    .toast {
+      background: #161b22; color: var(--text); border: 1px solid var(--border);
+      border-right: 4px solid var(--gold); padding: 11px 16px; border-radius: 10px;
+      font-size: 13px; box-shadow: 0 10px 30px rgba(0,0,0,0.45);
+      animation: slideIn 0.22s ease;
+    }
+    .toast.err { border-right-color: var(--err); }
+    .toast.ok { border-right-color: var(--ok); }
+    @keyframes slideIn { from { transform: translateX(-20px); opacity: 0; } to { transform: translateX(0); opacity: 1; } }
+
+    .modal-backdrop {
+      position: fixed; inset: 0; background: rgba(0, 0, 0, 0.85); z-index: 90;
+      display: none; align-items: center; justify-content: center; padding: 16px;
+      backdrop-filter: blur(6px);
+    }
+    /* Pure 2D Phone Simulator — zero 3D perspective or rotateY */
+    .phone-frame {
+      width: 360px; height: 650px; background: #090c10; border-radius: 36px;
+      border: 4px solid #30363d; overflow: hidden; position: relative;
+      display: flex; flex-direction: column; box-shadow: 0 28px 70px rgba(0,0,0,0.85);
+    }
+    .phone-page-stage {
+      position: absolute; inset: 0;
+      transition: transform 0.26s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.24s ease;
+    }
+    .phone-page-stage.turning {
+      transform: translateX(-14px);
+      opacity: 0.72;
+    }
+    .phone-img {
+      position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover;
+      transition: opacity 0.45s ease;
+    }
+    .phone-gradient {
+      position: absolute; inset: 0;
+      background: linear-gradient(to bottom, rgba(9,12,16,0.65) 0%, transparent 32%, rgba(9,12,16,0.84) 66%, rgba(9,12,16,0.98) 100%);
+    }
+    .phone-top {
+      position: relative; z-index: 4; padding: 14px 16px;
+      display: flex; justify-content: space-between; align-items: center; gap: 8px;
+    }
+    .sfx-live-banner {
+      position: relative; z-index: 4; margin: 4px auto 0;
+      background: rgba(255, 213, 79, 0.22); border: 1px solid var(--gold);
+      color: var(--gold); font-size: 12px; font-weight: 700;
+      padding: 4px 12px; border-radius: 20px;
+      opacity: 0; transform: translateY(-6px);
+      transition: opacity 0.18s ease, transform 0.18s ease;
+    }
+    .sfx-live-banner.visible { opacity: 1; transform: translateY(0); }
+
+    .phone-words-viewport {
+      position: relative; z-index: 4; margin-top: auto;
+      padding: 16px 20px 12px; max-height: 205px; overflow-y: auto;
+      scroll-behavior: smooth;
+      mask-image: linear-gradient(to bottom, transparent 0%, black 14%, black 100%);
+      -webkit-mask-image: linear-gradient(to bottom, transparent 0%, black 14%, black 100%);
+    }
+    .phone-words-viewport::-webkit-scrollbar { width: 0; height: 0; }
+    .phone-words {
+      display: flex; flex-wrap: wrap; gap: 6px 7px; line-height: 1.55;
+    }
+    .sim-word {
+      font-size: 18px; color: rgba(255, 255, 255, 0.58); font-weight: 500;
+      display: inline-block; padding: 1px 3px; border-radius: 5px;
+      transition: color 0.12s ease, transform 0.14s cubic-bezier(0.2, 0.8, 0.2, 1), text-shadow 0.14s ease, background 0.14s ease;
+    }
+    .sim-word.spoken { color: #ffffff; }
+    .sim-word.active {
+      color: #ffd54f;
+      font-weight: 800;
+      transform: translateY(-2px) scale(1.07);
+      background: rgba(255, 213, 79, 0.14);
+      text-shadow: 0 0 14px rgba(255, 213, 79, 0.55);
+    }
+
+    .phone-hud {
+      position: relative; z-index: 4; margin: 8px 14px 16px;
+      background: rgba(17, 22, 31, 0.9); border: 1px solid rgba(255,255,255,0.14);
+      border-radius: 20px; padding: 8px 12px;
+      display: flex; align-items: center; gap: 8px;
+    }
+    .phone-hud input[type="range"] { flex: 1; accent-color: var(--gold); cursor: pointer; height: 4px; }
+
+    #log {
+      background: #010409; border: 1px solid var(--border); padding: 12px;
+      border-radius: 10px; font-family: monospace; font-size: 12px; direction: ltr;
+      max-height: 220px; overflow-y: auto; white-space: pre-wrap; color: #8b949e;
+    }
+    .mono-ltr { direction: ltr; font-family: "Cascadia Code", Consolas, monospace; font-size: 12px; }
+  </style>
+</head>
+<body>
+
+<div class="topbar">
+  <div class="brand">
+    <h1>StoryMotion Studio</h1>
+    <span>Schema v2 • المونتاج الصوتي والتزامن البصري</span>
+  </div>
+  <div class="row">
+    <span id="dbBadge" class="badge gold">DB: ...65b8753a</span>
+    <span id="authStatus" class="badge">Firebase: غير متصل</span>
+    <span id="adminGateBadge" class="badge">Admin: غير متحقق</span>
+    <span id="ghBadge" class="badge">GitHub PAT: في الذاكرة فقط</span>
+    <button type="button" class="tiny" onclick="openLivePreview()">📱 معاينة حية 2D</button>
+  </div>
+</div>
+
+<div class="container">
+  <!-- 1. Connection & Auth -->
+  <div class="card">
+    <h2>
+      <span>1. الاتصال بـ Firebase (قاعدة البيانات المعتمدة) و GitHub</span>
+      <span class="badge">Project: storymotion-1d8cb</span>
+    </h2>
+    <div class="grid-2">
+      <div>
+        <label>كود firebaseConfig (الخاص بمشروع storymotion-1d8cb)</label>
+        <textarea id="fbConfigRaw" class="mono-ltr" placeholder='const firebaseConfig = { apiKey: "...", authDomain: "...", projectId: "storymotion-1d8cb", appId: "..." };'></textarea>
+        <div class="row" style="margin-top:8px;">
+          <button type="button" class="secondary" onclick="initFirebaseFromInput()">تفعيل Firebase</button>
+          <button type="button" id="btnLogin" onclick="loginGoogle()" disabled>تسجيل الدخول بـ Google</button>
+          <button type="button" id="btnRecheckAdmin" class="secondary tiny" onclick="recheckAdminAccess()" style="display:none;">إعادة فحص /admins</button>
+          <button type="button" id="btnLogout" class="secondary tiny" onclick="logoutGoogle()" style="display:none;">تسجيل الخروج</button>
+        </div>
+        <div id="publisherDiagnosticBox" class="notice-box" style="display:none;"></div>
+      </div>
+
+      <div>
+        <label>اسم المالك في GitHub (Owner)</label>
+        <input type="text" id="ghOwner" value="Mina990" />
+        <label style="margin-top:8px;">مستودع الـ CDN (Repository)</label>
+        <input type="text" id="ghRepo" value="storymotion-cdn" />
+        <label style="margin-top:8px;">GitHub Fine-Grained PAT (يُحفظ في الذاكرة فقط للجلسة الحالية)</label>
+        <input type="password" id="ghToken" autocomplete="off" placeholder="github_pat_... (Contents Read/Write على storymotion-cdn فقط)" oninput="onGhTokenInput()" />
+        <div class="row" style="margin-top:8px;">
+          <button type="button" class="secondary" onclick="saveGhSessionSettings()">تأكيد الجلسة</button>
+          <button type="button" class="danger tiny" onclick="clearGhToken()">مسح التوكن من الذاكرة</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 2. Catalog List -->
+  <div class="card">
+    <h2>
+      <span>2. كتالوج القصص (stories/{storyId} — عنصر واحد لكل قصة)</span>
+      <button type="button" class="secondary tiny" onclick="loadPublishedStories()">تحديث القائمة</button>
+    </h2>
+    <div id="publishedList" style="color:var(--muted);font-size:13px;">سجّل الدخول بحساب dr.developer.90@gmail.com لعرض القصص...</div>
+  </div>
+
+  <!-- 3. Metadata, Cover, Audio & Waveform -->
+  <div class="card">
+    <h2>
+      <span>3. بيانات القصة، المسودة المحلية، والموجة الصوتية التفاعلية</span>
+      <div class="row">
+        <button type="button" class="secondary tiny" onclick="saveLocalDraft()">💾 حفظ مسودة محلية</button>
+        <button type="button" class="secondary tiny" onclick="loadLocalDraftForCurrentSlug()">📂 استرجاع المسودة</button>
+        <button type="button" class="secondary tiny" onclick="resetFormForNew()">+ قصة جديدة</button>
+        <button type="button" class="secondary tiny" onclick="loadDemoTemplate()">تحميل النص التجريبي</button>
+      </div>
+    </h2>
+
+    <div class="grid-4">
+      <div>
+        <label>معرّف القصة (storyId — حروف صغيرة و _ فقط)</label>
+        <input type="text" id="storySlug" value="lighthouse_signal" oninput="onMetadataEdited()" />
+      </div>
+      <div>
+        <label>عنوان القصة (Title)</label>
+        <input type="text" id="storyTitle" value="The Signal at Blackrock" oninput="onMetadataEdited()" />
+      </div>
+      <div>
+        <label>التصنيف (Category)</label>
+        <select id="storyCategory" onchange="onMetadataEdited()">
+          <option value="Mystery">Mystery</option>
+          <option value="Sci-Fi">Sci-Fi</option>
+          <option value="Horror">Horror</option>
+          <option value="Drama">Drama</option>
+          <option value="Adventure">Adventure</option>
+          <option value="Fantasy">Fantasy</option>
+        </select>
+      </div>
+      <div>
+        <label>اللغة والحالة</label>
+        <div class="row">
+          <select id="storyLanguage" style="flex:1;" onchange="onLanguageChanged()">
+            <option value="en">English (en)</option>
+            <option value="ar">العربية (ar)</option>
+          </select>
+        </div>
+      </div>
+    </div>
+
+    <div class="row" style="margin-top:10px;justify-content:space-between;">
+      <label style="display:flex;align-items:center;gap:8px;margin:0;cursor:pointer;color:var(--text);">
+        <input type="checkbox" id="storyIsPublished" checked />
+        <span>نشر القصة للقراء فوراً (isPublished = true)</span>
+      </label>
+      <span id="draftStatusBadge" class="badge">لا توجد مسودة محفوظة محلياً</span>
+    </div>
+
+    <div id="timingStaleBanner" class="notice-box warn" style="display:none;">
+      ⚠️ تم تغيير الصوت الرئيسي: يجب مراجعة حدود الصفحات والكلمات وتأكيد المزامنة قبل النشر.
+      <button type="button" class="tiny" style="margin-right:8px;" onclick="confirmTimingReviewed()">✓ تم مراجعة التوقيت</button>
+    </div>
+
+    <div class="grid-2" style="margin-top:14px;">
+      <div>
+        <label>صورة الغلاف (Cover — WebP / PNG / JPG بأبعاد &ge; 100px)</label>
+        <div class="img-dropzone" id="coverDropzone" onclick="document.getElementById('coverFile').click()">
+          <img id="coverPreview" class="preview-img" style="display:none;" alt="Cover" />
+          <span class="dz-label" id="coverLabel">🖼️ اختر أو اسحب صورة الغلاف</span>
+          <input type="file" id="coverFile" accept="image/webp,image/png,image/jpeg" onchange="handleCoverSelect(this.files[0])" />
+        </div>
+      </div>
+
+      <div>
+        <label>ملف السرد الصوتي الرئيسي (Schema v2: MP3 / M4A / OGG / AAC فقط)</label>
+        <input type="file" id="audioFile" accept=".mp3,.m4a,.ogg,.aac,audio/mpeg,audio/mp4,audio/ogg,audio/aac" onchange="onAudioSelected()" />
+        <div class="row" style="margin-top:8px;">
+          <button type="button" class="secondary tiny" onclick="document.getElementById('legacyWavMergeInput').click()">
+            🔗 دمج مقاطع WAV قديمة (استيراد)
+          </button>
+          <input type="file" id="legacyWavMergeInput" accept="audio/wav,.wav,audio/*" multiple style="display:none;" onchange="mergeLegacyPageClips(this.files)" />
+          <a id="mergedWavDownload" class="btn-link secondary tiny" style="display:none;" download="narration_merged_convert_to_mp3.wav">⬇ تحميل WAV المدمج للتحويل إلى MP3/AAC</a>
+        </div>
+        <div style="margin-top:10px;">
+          <audio id="audioPlayer" controls style="width:100%;height:38px;"></audio>
+        </div>
+        <div id="audioInfo" style="font-size:12px;color:var(--muted);margin-top:6px;">
+          اختر الملف الصوتي الرئيسي (MP3 / M4A / OGG / AAC) لرسم الموجة وتقسيم الصفحات.
+        </div>
+      </div>
+    </div>
+
+    <div class="waveform-wrap">
+      <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+        <span style="font-size:12px;color:var(--gold);font-weight:700;">
+          📊 الموجة الصوتية الرئيسية (اسحب الفواصل أو انقر للاستماع — التوقيت بالكامل نسبي من بداية السرد الكلي)
+        </span>
+        <div class="row">
+          <button type="button" class="tiny" onclick="markNextPageEnd()">تثبيت نهاية الصفحة <span id="syncTargetPage">1</span> الآن</button>
+          <button type="button" class="secondary tiny" onclick="smartSilenceSplit()">✨ كشف السكتات تلقائياً</button>
+          <button type="button" class="secondary tiny" onclick="autoDistributeAndSlice()">توزيع حسب النص</button>
+        </div>
+      </div>
+      <canvas id="masterWaveform" width="1000" height="118"></canvas>
+    </div>
+  </div>
+
+  <!-- 4. SFX Assets Manager -->
+  <div class="card">
+    <h2>
+      <span>4. أصول المؤثرات الصوتية (SFX — توليد WAV حتمي بـ OfflineAudioContext أو رفع مخصص)</span>
+      <button type="button" class="secondary tiny" onclick="refreshSfxManager()">تحديث القائمة</button>
+    </h2>
+    <div class="notice-box">
+      تُحفظ المؤثرات داخل الحزمة تحت مجلد <span class="mono-ltr">sfx/&lt;id&gt;.&lt;ext&gt;</span> مع <span class="mono-ltr">sha256</span>. يُعاد استخدام نفس الملف تلقائياً عند تكرار الوسم <span class="mono-ltr">[sfx:name]</span> دون تكرار الرفع.
+    </div>
+    <div id="sfxAssetList" style="margin-top:10px;"></div>
+  </div>
+
+  <!-- 5. Story Pages -->
+  <div class="card">
+    <h2>
+      <span>5. صفحات القصة والتزامن الزمني</span>
+      <div class="row">
+        <button type="button" class="secondary tiny" onclick="addPage()">+ إضافة صفحة</button>
+        <button type="button" class="secondary tiny" onclick="previewJson()">فحص ومعاينة manifest.json (Schema v2)</button>
+      </div>
+    </h2>
+    <div id="pagesContainer"></div>
+    <div id="schemaValidationStatus" class="notice-box" style="display:none;"></div>
+    <pre id="jsonPreview" class="mono-ltr" style="display:none;background:#010409;padding:12px;border-radius:10px;max-height:260px;overflow:auto;"></pre>
+  </div>
+
+  <!-- 6. Publish & Diagnostics -->
+  <div class="card">
+    <h2>6. التحقق والنشر الذري (Git Data API + Firestore Named DB)</h2>
+    <div class="row">
+      <button type="button" id="btnPublish" onclick="publishStory()">🚀 التحقق والنشر على GitHub CDN و Firestore</button>
+      <button type="button" id="btnRetryFirestore" class="secondary" style="display:none;" onclick="retryFirestoreOnly()">↻ إعادة محاولة تحديث Firestore فقط (دون إعادة رفع الملفات)</button>
+      <button type="button" class="secondary" onclick="openLivePreview()">📱 تجربة القصة قبل النشر</button>
+    </div>
+    <div class="progress-bar-wrap" id="publishProgressWrap">
+      <div class="progress-bar-fill" id="publishProgressFill"></div>
+    </div>
+    <div id="log" style="margin-top:12px;">جاهز — يرجى تفعيل Firebase والمصادقة بحساب dr.developer.90@gmail.com...</div>
+  </div>
+</div>
+
+<!-- Pure 2D Phone Simulator -->
+<div class="modal-backdrop" id="previewModal" onclick="if(event.target===this) closeLivePreview()">
+  <div class="phone-frame">
+    <div class="phone-page-stage" id="simPageStage">
+      <img id="simImg" class="phone-img" alt="Preview" />
+      <div class="phone-gradient"></div>
+    </div>
+
+    <div class="phone-top">
+      <span class="badge gold" id="simPageBadge">Page 1 of 3</span>
+      <button type="button" class="danger tiny" onclick="closeLivePreview()">إغلاق ✕</button>
+    </div>
+
+    <div class="sfx-live-banner" id="simSfxBanner">🔊 SFX</div>
+
+    <div class="phone-words-viewport" id="simWordsViewport">
+      <div class="phone-words" id="simWordsBox"></div>
+    </div>
+
+    <div class="phone-hud">
+      <button type="button" class="secondary tiny" onclick="replaySimPage()" title="إعادة الصفحة">↺</button>
+      <button type="button" class="tiny" id="simPlayBtn" onclick="toggleSimPlay()">⏸</button>
+      <input type="range" id="simSeekBar" min="0" max="1000" value="0" oninput="seekSimAudio(this.value)" />
+    </div>
+  </div>
+</div>
+
+<div id="toastContainer"></div>
+
+<script type="module">
+  import { initializeApp, getApps } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
+  import { getAuth, signInWithPopup, signOut, GoogleAuthProvider, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
+
+  const EXPECTED_PROJECT_ID = "storymotion-1d8cb";
+  const NAMED_DATABASE_ID = "ai-studio-android-storymot-65b8753a-4916-4fea-ac52-592a6599b2c3";
+  const AUTHORIZED_PUBLISHER_EMAIL = "dr.developer.90@gmail.com";
+
+  const SLUG_RE = /^[a-z0-9]+(?:_[a-z0-9]+)*$/;
+  const SFX_ID_RE = /^[a-z0-9_\-]+$/;
+  const SHA256_RE = /^[a-f0-9]{64}$/;
+  const RELATIVE_SAFE_RE = /^(?!\/)(?!.*\.\.)[a-zA-Z0-9_\-/]+\.[a-zA-Z0-9]+$/;
+  const NARRATION_EXT_RE = /\.(mp3|m4a|ogg|aac)$/i;
+  const SFX_EXT_RE = /\.(mp3|ogg|wav|m4a)$/i;
+  const IMAGE_EXT_RE = /\.(webp|png|jpg|jpeg)$/i;
+
+  let fbApp = null;
+  let auth = null;
+  let activeConfig = null;
+  let adminVerified = false;
+  let githubPatMemory = "";
+
+  let detectedDurationMs = 24000;
+  let editState = null;
+  let syncCursorPage = 1;
+  let decodedMasterBuffer = null;
+  let waveformPeaks = [];
+  let draggingDividerIdx = -1;
+  let simAnimFrame = null;
+  let activeSimScript = null;
+  let sfxAudioCtx = null;
+  let masterAudioIsExportable = false;
+  let needsTimingReview = false;
+  let pageIdCounter = 1;
+  let pendingFirestoreRetryState = null;
+
+  // Keyed by stable pageId (NOT DOM array index)
+  const pagePreviewClipUrls = new Map();
+  const pageImageObjectUrls = new Map();
+  let coverObjectUrl = "";
+  let mergedWavObjectUrl = "";
+
+  // Custom SFX files keyed by sfxId -> { file, ext, sha256, sizeBytes }
+  const customSfxFiles = new Map();
+  // Rendered built-in synth SFX cache keyed by sfxId -> { blob, ext: "wav", sha256, sizeBytes }
+  const renderedSynthSfxCache = new Map();
+
+  // Remote image/audio blob metadata loaded from previous manifest when editing
+  const remoteAssetMeta = new Map();
+
+  const pageColors = [
+    "rgba(255, 213, 79, 0.14)",
+    "rgba(88, 166, 255, 0.14)",
+    "rgba(63, 185, 80, 0.14)",
+    "rgba(210, 168, 255, 0.14)"
+  ];
+
+  // Deterministic PRNG so synthesized noise SFX produces identical SHA-256 across sessions
+  function createSeededRng(seedStr) {
+    let h = 2166136261 >>> 0;
+    for (let i = 0; i < seedStr.length; i++) {
+      h ^= seedStr.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return () => {
+      h += 0x6D2B79F5;
+      let t = Math.imul(h ^ (h >>> 15), 1 | h);
+      t ^= t + Math.imul(t ^ (t >>> 7), 61 | t);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function sanitizeLogText(msg) {
+    return String(msg || "")
+      .replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, "Bearer [REDACTED]")
+      .replace(/github_pat_[A-Za-z0-9_]+/g, "[REDACTED_PAT]")
+      .replace(/gh[pousr]_[A-Za-z0-9_]+/g, "[REDACTED_PAT]");
+  }
+
+  function log(msg) {
+    const el = document.getElementById("log");
+    const ts = new Date().toISOString().split("T")[1].slice(0, 8);
+    el.textContent += `\n[${ts}] ${sanitizeLogText(msg)}`;
+    el.scrollTop = el.scrollHeight;
+  }
+
+  window.showToast = (msg, type = "info") => {
+    const container = document.getElementById("toastContainer");
+    const el = document.createElement("div");
+    el.className = `toast ${type === "err" ? "err" : type === "ok" ? "ok" : ""}`;
+    el.textContent = msg;
+    container.appendChild(el);
+    setTimeout(() => { el.style.opacity = "0"; setTimeout(() => el.remove(), 250); }, 3400);
+  };
+
+  function setProgress(percent) {
+    const wrap = document.getElementById("publishProgressWrap");
+    const fill = document.getElementById("publishProgressFill");
+    if (percent <= 0) { wrap.style.display = "none"; fill.style.width = "0%"; return; }
+    wrap.style.display = "block";
+    fill.style.width = `${Math.min(100, percent)}%`;
+  }
+
+  function safeUrlOrEmpty(raw) {
+    if (!raw || typeof raw !== "string") return "";
+    const trimmed = raw.trim();
+    if (trimmed.startsWith("https://") || trimmed.startsWith("blob:")) return trimmed;
+    return "";
+  }
+
+  function getAudioContext() {
+    if (!sfxAudioCtx) {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      sfxAudioCtx = new AudioCtx();
+    }
+    if (sfxAudioCtx.state === "suspended") sfxAudioCtx.resume();
+    return sfxAudioCtx;
+  }
+
+  // Shared graph scheduler for BOTH live preview (AudioContext) and deterministic export (OfflineAudioContext)
+  function scheduleSynthSfxGraph(ctx, sfxName, now = 0) {
+    const key = (sfxName || "").toLowerCase().trim();
+    const rng = createSeededRng(`storymotion_sfx_${key}`);
+
+    const compressor = ctx.createDynamicsCompressor();
+    compressor.threshold.setValueAtTime(-18, now);
+    compressor.ratio.setValueAtTime(8, now);
+    compressor.connect(ctx.destination);
+
+    const createNoiseBuffer = (durationSec) => {
+      const len = Math.max(1, Math.floor(ctx.sampleRate * durationSec));
+      const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+      const data = buf.getChannelData(0);
+      for (let i = 0; i < len; i++) data[i] = rng() * 2 - 1;
+      return buf;
+    };
+
+    if (key.includes("wind") || key.includes("storm")) {
+      const dur = 1.45;
+      const src = ctx.createBufferSource();
+      src.buffer = createNoiseBuffer(dur);
+      const filter = ctx.createBiquadFilter();
+      filter.type = "bandpass";
+      filter.Q.value = 3.5;
+      filter.frequency.setValueAtTime(320, now);
+      filter.frequency.exponentialRampToValueAtTime(760, now + dur * 0.45);
+      filter.frequency.exponentialRampToValueAtTime(290, now + dur);
+
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.01, now);
+      gain.gain.linearRampToValueAtTime(0.75, now + 0.3);
+      gain.gain.exponentialRampToValueAtTime(0.01, now + dur);
+
+      src.connect(filter); filter.connect(gain); gain.connect(compressor);
+      src.start(now); src.stop(now + dur);
+      return dur;
+    } else if (key.includes("door") || key.includes("creak")) {
+      const dur = 1.15;
+      const osc1 = ctx.createOscillator();
+      const osc2 = ctx.createOscillator();
+      osc1.type = "sawtooth"; osc2.type = "sawtooth";
+
+      osc1.frequency.setValueAtTime(290, now);
+      osc1.frequency.linearRampToValueAtTime(195, now + 0.35);
+      osc1.frequency.linearRampToValueAtTime(410, now + 0.72);
+      osc1.frequency.linearRampToValueAtTime(175, now + dur);
+
+      osc2.frequency.setValueAtTime(304, now);
+      osc2.frequency.linearRampToValueAtTime(206, now + 0.35);
+      osc2.frequency.linearRampToValueAtTime(428, now + 0.72);
+      osc2.frequency.linearRampToValueAtTime(184, now + dur);
+
+      const filter = ctx.createBiquadFilter();
+      filter.type = "bandpass";
+      filter.frequency.value = 460;
+      filter.Q.value = 2.8;
+
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.01, now);
+      gain.gain.linearRampToValueAtTime(0.55, now + 0.08);
+      gain.gain.setValueAtTime(0.42, now + 0.45);
+      gain.gain.linearRampToValueAtTime(0.6, now + 0.75);
+      gain.gain.exponentialRampToValueAtTime(0.01, now + dur);
+
+      osc1.connect(filter); osc2.connect(filter); filter.connect(gain); gain.connect(compressor);
+      osc1.start(now); osc2.start(now);
+      osc1.stop(now + dur); osc2.stop(now + dur);
+      return dur;
+    } else if (key.includes("footstep") || key.includes("step") || key.includes("walk")) {
+      [0, 0.36].forEach((offset) => {
+        const t = now + offset;
+        const osc = ctx.createOscillator();
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(135, t);
+        osc.frequency.exponentialRampToValueAtTime(42, t + 0.15);
+
+        const gain = ctx.createGain();
+        gain.gain.setValueAtTime(0.85, t);
+        gain.gain.exponentialRampToValueAtTime(0.01, t + 0.17);
+
+        osc.connect(gain); gain.connect(compressor);
+        osc.start(t); osc.stop(t + 0.18);
+      });
+      return 0.6;
+    } else if (key.includes("thunder") || key.includes("boom") || key.includes("explosion")) {
+      const dur = 1.7;
+      const src = ctx.createBufferSource();
+      src.buffer = createNoiseBuffer(dur);
+      const filter = ctx.createBiquadFilter();
+      filter.type = "lowpass";
+      filter.frequency.setValueAtTime(280, now);
+      filter.frequency.exponentialRampToValueAtTime(60, now + dur);
+
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.9, now);
+      gain.gain.exponentialRampToValueAtTime(0.01, now + dur);
+
+      src.connect(filter); filter.connect(gain); gain.connect(compressor);
+      src.start(now); src.stop(now + dur);
+      return dur;
+    } else if (key.includes("heart")) {
+      [0, 0.22].forEach((offset, idx) => {
+        const t = now + offset;
+        const osc = ctx.createOscillator();
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(idx === 0 ? 95 : 78, t);
+        osc.frequency.exponentialRampToValueAtTime(36, t + 0.15);
+
+        const gain = ctx.createGain();
+        gain.gain.setValueAtTime(idx === 0 ? 0.9 : 0.65, t);
+        gain.gain.exponentialRampToValueAtTime(0.01, t + 0.16);
+
+        osc.connect(gain); gain.connect(compressor);
+        osc.start(t); osc.stop(t + 0.17);
+      });
+      return 0.45;
+    } else {
+      [0, 0.12, 0.24].forEach((offset, i) => {
+        const t = now + offset;
+        const osc = ctx.createOscillator();
+        osc.type = "triangle";
+        osc.frequency.setValueAtTime(880 + i * 240, t);
+
+        const gain = ctx.createGain();
+        gain.gain.setValueAtTime(0.45, t);
+        gain.gain.exponentialRampToValueAtTime(0.01, t + 0.18);
+
+        osc.connect(gain); gain.connect(compressor);
+        osc.start(t); osc.stop(t + 0.19);
+      });
+      return 0.5;
+    }
+  }
+
+  window.playSynthSfx = async (sfxName, triggerBtn = null) => {
+    try {
+      const id = (sfxName || "").toLowerCase().trim();
+      if (triggerBtn) {
+        triggerBtn.classList.add("playing");
+        setTimeout(() => triggerBtn.classList.remove("playing"), 900);
+      }
+      const custom = customSfxFiles.get(id);
+      if (custom && custom.previewUrl) {
+        const audio = new Audio(custom.previewUrl);
+        await audio.play();
+        return;
+      }
+      const ctx = getAudioContext();
+      scheduleSynthSfxGraph(ctx, id, ctx.currentTime);
+    } catch (e) {
+      showToast("تعذر تشغيل المؤثر الصوتي: " + e.message, "err");
+    }
+  };
+
+  async function renderSynthSfxToWavBlob(sfxId) {
+    if (renderedSynthSfxCache.has(sfxId)) {
+      return renderedSynthSfxCache.get(sfxId);
+    }
+    const sampleRate = 44100;
+    const probeDur = sfxId.includes("thunder") ? 1.75 : sfxId.includes("wind") ? 1.5 : sfxId.includes("door") ? 1.2 : 0.7;
+    const offline = new OfflineAudioContext(1, Math.ceil(sampleRate * probeDur), sampleRate);
+    scheduleSynthSfxGraph(offline, sfxId, 0);
+    const renderedBuffer = await offline.startRendering();
+    const blob = encodeAudioBufferSliceToWav(renderedBuffer, 0, Math.round(renderedBuffer.duration * 1000));
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    const sha256 = await sha256Hex(bytes);
+    const meta = { blob, ext: "wav", sha256, sizeBytes: bytes.byteLength, bytes };
+    renderedSynthSfxCache.set(sfxId, meta);
+    return meta;
+  }
+
+  async function sha256Hex(uint8OrBlob) {
+    const buf = uint8OrBlob instanceof Blob ? await uint8OrBlob.arrayBuffer() : uint8OrBlob.buffer.slice(uint8OrBlob.byteOffset, uint8OrBlob.byteOffset + uint8OrBlob.byteLength);
+    const digest = await crypto.subtle.digest("SHA-256", buf);
+    return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  }
+
+  function getImageDimensions(url) {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.crossOrigin = "anonymous";
+      img.onload = () => resolve({ width: img.naturalWidth, height: img.naturalHeight });
+      img.onerror = () => reject(new Error("تعذر قراءة أبعاد صورة الغلاف."));
+      img.src = url;
+    });
+  }
+
+  // --- GitHub In-Memory PAT Settings ---
+  window.onGhTokenInput = () => {
+    githubPatMemory = document.getElementById("ghToken").value.trim();
+    updateGhBadge();
+  };
+
+  window.saveGhSessionSettings = () => {
+    const owner = document.getElementById("ghOwner").value.trim();
+    const repo = document.getElementById("ghRepo").value.trim();
+    githubPatMemory = document.getElementById("ghToken").value.trim();
+    localStorage.setItem("sm_gh_owner", owner);
+    localStorage.setItem("sm_gh_repo", repo);
+    localStorage.removeItem("sm_gh_token");
+    updateGhBadge();
+    showToast("تم حفظ المالك والمستودع وإبقاء التوكن في الذاكرة فقط", "ok");
+  };
+
+  window.clearGhToken = () => {
+    githubPatMemory = "";
+    document.getElementById("ghToken").value = "";
+    localStorage.removeItem("sm_gh_token");
+    updateGhBadge();
+    showToast("تم مسح GitHub PAT من الذاكرة", "ok");
+  };
+
+  function updateGhBadge() {
+    const owner = document.getElementById("ghOwner").value.trim();
+    const repo = document.getElementById("ghRepo").value.trim();
+    const badge = document.getElementById("ghBadge");
+    if (owner && repo && githubPatMemory) {
+      badge.textContent = `GitHub: ${owner}/${repo} (In-Memory PAT)`;
+      badge.className = "badge ok";
+    } else {
+      badge.textContent = "GitHub PAT: غير مُدخل (في الذاكرة فقط)";
+      badge.className = "badge";
+    }
+  }
+
+  // --- Firebase Auth + Named Database Firestore REST Layer ---
+  function firestoreBaseUrl() {
+    if (!activeConfig?.projectId) throw new Error("Firebase غير مفعل.");
+    return `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(activeConfig.projectId)}/databases/${encodeURIComponent(NAMED_DATABASE_ID)}/documents`;
+  }
+
+  function decodeFirestoreValue(val) {
+    if (!val || typeof val !== "object") return undefined;
+    if ("stringValue" in val) return val.stringValue;
+    if ("integerValue" in val) return parseInt(val.integerValue, 10);
+    if ("doubleValue" in val) return Number(val.doubleValue);
+    if ("booleanValue" in val) return Boolean(val.booleanValue);
+    if ("timestampValue" in val) return val.timestampValue;
+    if ("nullValue" in val) return null;
+    if ("arrayValue" in val) return (val.arrayValue.values || []).map(decodeFirestoreValue);
+    if ("mapValue" in val) {
+      const out = {};
+      for (const [k, v] of Object.entries(val.mapValue.fields || {})) {
+        out[k] = decodeFirestoreValue(v);
+      }
+      return out;
+    }
+    return undefined;
+  }
+
+  function decodeFirestoreDoc(docJson) {
+    const id = docJson.name.split("/").pop();
+    const fields = {};
+    for (const [k, v] of Object.entries(docJson.fields || {})) {
+      fields[k] = decodeFirestoreValue(v);
+    }
+    return { id, name: docJson.name, fields };
+  }
+
+  function encodeFirestoreValue(val) {
+    if (val === null || val === undefined) return { nullValue: null };
+    if (typeof val === "boolean") return { booleanValue: val };
+    if (typeof val === "number") {
+      return Number.isInteger(val) ? { integerValue: String(val) } : { doubleValue: val };
+    }
+    return { stringValue: String(val) };
+  }
+
+  function isLegacySnakeCaseStory(fields) {
+    return Boolean(
+      fields &&
+      ("cover_url" in fields || "audio_url" in fields || "json_url" in fields || "page_count" in fields || "created_at" in fields || "updated_at" in fields)
+    );
+  }
+
+  async function firestoreRestRequest({ operation, path, method = "GET", body = null }) {
+    if (!auth?.currentUser) throw new Error("المستخدم غير مسجل الدخول.");
+    const idToken = await auth.currentUser.getIdToken();
+    const url = path.startsWith("https://")
+      ? path
+      : `${firestoreBaseUrl()}${path.startsWith("/") || path.startsWith(":") ? "" : "/"}${path}`;
+
+    const res = await fetch(url, {
+      method,
+      headers: {
+        "Authorization": `Bearer ${idToken}`,
+        "Content-Type": "application/json"
+      },
+      body: body ? JSON.stringify(body) : undefined
+    });
+
+    const text = await res.text();
+    let parsed = null;
+    try { parsed = text ? JSON.parse(text) : null; } catch (_) {}
+
+    if (!res.ok) {
+      const fbErr = parsed?.error || {};
+      const statusCode = fbErr.status || `HTTP_${res.status}`;
+      const message = fbErr.message || text || `HTTP ${res.status}`;
+      const category = statusCode === "PERMISSION_DENIED"
+        ? "Authorization / Security Rules Rejection"
+        : statusCode === "INVALID_ARGUMENT"
+          ? "Invalid Payload / Schema Mismatch"
+          : statusCode === "NOT_FOUND"
+            ? "Document / Database Not Found"
+            : "Firestore REST Error";
+
+      log(`❌ [${category}] op=${operation} | project=${activeConfig.projectId} | db=${NAMED_DATABASE_ID} | path=${path} | user=${auth.currentUser.email || "none"} (verified=${auth.currentUser.emailVerified}) | code=${statusCode} | msg=${message}`);
+      const err = new Error(`${statusCode}: ${message}`);
+      err.httpStatus = res.status;
+      err.firestoreStatus = statusCode;
+      err.category = category;
+      throw err;
+    }
+
+    return parsed;
+  }
+
+  function renderPublisherDiagnostic(ok, titleText, detailsText) {
+    const box = document.getElementById("publisherDiagnosticBox");
+    box.style.display = "block";
+    box.className = `notice-box ${ok ? "ok" : "err"}`;
+    box.textContent = "";
+    const strong = document.createElement("strong");
+    strong.textContent = titleText;
+    const detail = document.createElement("div");
+    detail.style.marginTop = "4px";
+    detail.textContent = detailsText;
+    box.append(strong, detail);
+  }
+
+  async function verifyAdminAccess(user) {
+    adminVerified = false;
+    const gateBadge = document.getElementById("adminGateBadge");
+    if (!user) {
+      gateBadge.textContent = "Admin: غير مسجل";
+      gateBadge.className = "badge";
+      document.getElementById("publisherDiagnosticBox").style.display = "none";
+      return false;
+    }
+
+    const email = (user.email || "").toLowerCase();
+    if (email !== AUTHORIZED_PUBLISHER_EMAIL || !user.emailVerified) {
+      gateBadge.textContent = "Admin: حساب غير مخول";
+      gateBadge.className = "badge err";
+      renderPublisherDiagnostic(
+        false,
+        "رفض صلاحية الناشر",
+        `الحساب الحالي (${user.email || "unknown"}, emailVerified=${user.emailVerified}) غير مطابق للناشر الوحيد المعتمد (${AUTHORIZED_PUBLISHER_EMAIL}).`
+      );
+      log(`❌ [Authorization] op=VERIFY_ADMIN | db=${NAMED_DATABASE_ID} | uid=${user.uid} | email=${user.email} | emailVerified=${user.emailVerified}`);
+      return false;
+    }
+
+    try {
+      const adminDoc = await firestoreRestRequest({
+        operation: "GET_ADMIN_ALLOWLIST",
+        path: `/admins/${encodeURIComponent(user.uid)}`,
+        method: "GET"
+      });
+      const decoded = decodeFirestoreDoc(adminDoc);
+      const docEmail = (decoded.fields.email || "").toLowerCase();
+      if (docEmail !== AUTHORIZED_PUBLISHER_EMAIL) {
+        gateBadge.textContent = "Admin: بريد /admins غير متطابق";
+        gateBadge.className = "badge err";
+        renderPublisherDiagnostic(
+          false,
+          "عدم تطابق مستند الصلاحيات",
+          `المستند admins/${user.uid} في القاعدة ${NAMED_DATABASE_ID} يحتوي email="${decoded.fields.email || ""}" بدلاً من ${AUTHORIZED_PUBLISHER_EMAIL}.`
+        );
+        return false;
+      }
+
+      adminVerified = true;
+      gateBadge.textContent = `Admin: مصرح (${user.email})`;
+      gateBadge.className = "badge ok";
+      renderPublisherDiagnostic(
+        true,
+        "✓ تم التحقق من صلاحية الناشر الوحيد",
+        `UID: ${user.uid} | Email: ${user.email} | Database: ${NAMED_DATABASE_ID}`
+      );
+      log(`✓ تم التحقق من /admins/${user.uid} بنجاح في القاعدة ${NAMED_DATABASE_ID}`);
+      return true;
+    } catch (e) {
+      gateBadge.textContent = "Admin: غير مفعل في /admins";
+      gateBadge.className = "badge err";
+      renderPublisherDiagnostic(
+        false,
+        "تعذر التحقق من مستند /admins/{uid}",
+        `أنشئ المستند admins/${user.uid} داخل القاعدة ${NAMED_DATABASE_ID} بالحقول { email: "${AUTHORIZED_PUBLISHER_EMAIL}", createdAt: <ServerTimestamp> }. السبب: ${e.message}`
+      );
+      return false;
+    }
+  }
+
+  window.initFirebaseFromInput = () => {
+    const raw = document.getElementById("fbConfigRaw").value;
+    const extract = (key) => (raw.match(new RegExp(key + `\\s*:\\s*["']([^"']+)["']`)) || [])[1] || "";
+    const cfg = {
+      apiKey: extract("apiKey"),
+      authDomain: extract("authDomain"),
+      projectId: extract("projectId"),
+      appId: extract("appId")
+    };
+    if (!cfg.apiKey || !cfg.projectId || !cfg.appId) {
+      return showToast("تأكد من لصق كود firebaseConfig كاملاً (apiKey, projectId, appId)", "err");
+    }
+    if (cfg.projectId !== EXPECTED_PROJECT_ID) {
+      log(`⚠️ تحذير: projectId (${cfg.projectId}) يختلف عن المشروع المعتمد (${EXPECTED_PROJECT_ID}).`);
+      showToast(`تحذير: المشروع المعتمد هو ${EXPECTED_PROJECT_ID}`, "err");
+    }
+    localStorage.setItem("sm_fb_cfg", JSON.stringify(cfg));
+    bootFirebase(cfg);
+    showToast("تم تفعيل إعدادات Firebase", "ok");
+  };
+
+  function bootFirebase(cfg) {
+    activeConfig = cfg;
+    const existingApp = getApps().find((a) => a.name === "[DEFAULT]");
+    fbApp = existingApp && existingApp.options?.projectId === cfg.projectId
+      ? existingApp
+      : initializeApp(cfg, existingApp ? `studio_${Date.now()}` : undefined);
+    auth = getAuth(fbApp);
+
+    document.getElementById("btnLogin").disabled = false;
+    onAuthStateChanged(auth, async (user) => {
+      const badge = document.getElementById("authStatus");
+      const logoutBtn = document.getElementById("btnLogout");
+      const recheckBtn = document.getElementById("btnRecheckAdmin");
+      if (user) {
+        badge.textContent = `متصل: ${user.email}`;
+        badge.className = "badge ok";
+        logoutBtn.style.display = "inline-flex";
+        recheckBtn.style.display = "inline-flex";
+        const ok = await verifyAdminAccess(user);
+        if (ok) await loadPublishedStories();
+      } else {
+        adminVerified = false;
+        badge.textContent = "Firebase: غير مسجل";
+        badge.className = "badge";
+        logoutBtn.style.display = "none";
+        recheckBtn.style.display = "none";
+        await verifyAdminAccess(null);
+      }
+    });
+  }
+
+  window.recheckAdminAccess = async () => {
+    if (!auth?.currentUser) return showToast("سجّل الدخول بحساب Google أولاً", "err");
+    const ok = await verifyAdminAccess(auth.currentUser);
+    if (ok) {
+      showToast("✓ تم التحقق من صلاحية الناشر في القاعدة المعتمدة", "ok");
+      await loadPublishedStories();
+    } else {
+      showToast("تعذر التحقق من /admins/{uid} بعد — راجع التفاصيل أسفل الزر", "err");
+    }
+  };
+
+  window.loginGoogle = async () => {
+    try {
+      const provider = new GoogleAuthProvider();
+      provider.setCustomParameters({ prompt: "select_account" });
+      await signInWithPopup(auth, provider);
+    } catch (e) {
+      showToast("خطأ تسجيل الدخول: " + e.message, "err");
+    }
+  };
+
+  window.logoutGoogle = async () => {
+    try {
+      if (auth) await signOut(auth);
+      clearGhToken();
+      showToast("تم تسجيل الخروج ومسح التوكن", "ok");
+    } catch (e) {
+      showToast("خطأ أثناء الخروج: " + e.message, "err");
+    }
+  };
+
+  // --- Safe DOM Catalog List ---
+  window.loadPublishedStories = async () => {
+    if (!auth?.currentUser) return;
+    const listEl = document.getElementById("publishedList");
+    listEl.textContent = "جاري التحميل من القاعدة المعتمدة...";
+    try {
+      const data = await firestoreRestRequest({
+        operation: "LIST_STORIES",
+        path: "/stories?pageSize=100",
+        method: "GET"
+      });
+      const docs = (data.documents || []).map(decodeFirestoreDoc);
+      listEl.textContent = "";
+      if (docs.length === 0) {
+        listEl.textContent = "لا توجد قصص مسجلة في الكتالوج حالياً.";
+        return;
+      }
+
+      docs.forEach((docItem) => {
+        const f = docItem.fields;
+        const slug = docItem.id;
+        const isLegacy = isLegacySnakeCaseStory(f);
+
+        const rowDiv = document.createElement("div");
+        rowDiv.className = "story-item";
+
+        const left = document.createElement("div");
+        left.className = "row";
+
+        const img = document.createElement("img");
+        img.src = safeUrlOrEmpty(f.coverUrl || f.cover_url);
+        img.alt = String(f.title || slug);
+        img.style.cssText = "width:38px;height:50px;object-fit:cover;border-radius:6px;background:#21262d;";
+
+        const infoWrap = document.createElement("div");
+        const titleEl = document.createElement("strong");
+        titleEl.style.color = "var(--gold)";
+        titleEl.textContent = String(f.title || slug);
+
+        const metaEl = document.createElement("div");
+        metaEl.style.cssText = "font-size:12px;color:var(--muted);";
+        const lang = f.language || "legacy";
+        const pages = f.pageCount ?? f.page_count ?? "?";
+        const ver = f.version ? `v${String(f.version).padStart(3, "0")}` : "legacy";
+        const pubState = f.isPublished === false ? "مسودة" : "منشور";
+        const avg = typeof f.averageRating === "number" ? `${f.averageRating.toFixed(1)}/10 (${f.ratingCount || 0})` : "بدون تقييم";
+        metaEl.textContent = `${slug} • ${f.category || ""} • ${lang} • ${pages} صفحات • ${ver} • ${pubState} • ★ ${avg}`;
+
+        infoWrap.append(titleEl, metaEl);
+        left.append(img, infoWrap);
+
+        if (isLegacy) {
+          const legBadge = document.createElement("span");
+          legBadge.className = "badge warn";
+          legBadge.textContent = "Legacy v1 — يتطلب ترحيل Schema v2";
+          left.appendChild(legBadge);
+        }
+
+        const right = document.createElement("div");
+        right.className = "row";
+
+        const editBtn = document.createElement("button");
+        editBtn.type = "button";
+        editBtn.className = "secondary tiny";
+        editBtn.textContent = isLegacy ? "ترحيل وتعديل" : "تعديل";
+        editBtn.addEventListener("click", () => editStory(slug, f));
+
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "danger tiny";
+        delBtn.textContent = "حذف";
+        delBtn.addEventListener("click", () => deleteStory(slug));
+
+        right.append(editBtn, delBtn);
+        rowDiv.append(left, right);
+        listEl.appendChild(rowDiv);
+      });
+    } catch (e) {
+      listEl.textContent = `تعذر تحميل الكتالوج: ${e.message}`;
+    }
+  };
+
+  window.editStory = async (slug, fields) => {
+    try {
+      showToast(`جاري تحميل "${fields.title || slug}"...`);
+      const isLegacy = isLegacySnakeCaseStory(fields);
+      editState = {
+        slug,
+        isLegacy,
+        fields: { ...fields },
+        previousManifest: null
+      };
+      pendingFirestoreRetryState = null;
+      document.getElementById("btnRetryFirestore").style.display = "none";
+
+      document.getElementById("storySlug").value = slug;
+      document.getElementById("storyTitle").value = fields.title || "";
+      document.getElementById("storyCategory").value = fields.category || "Mystery";
+      document.getElementById("storyLanguage").value = fields.language || "en";
+      document.getElementById("storyIsPublished").checked = fields.isPublished !== false;
+      onLanguageChanged();
+
+      remoteAssetMeta.clear();
+      for (const prevSfx of customSfxFiles.values()) {
+        if (prevSfx?.previewUrl) URL.revokeObjectURL(prevSfx.previewUrl);
+      }
+      customSfxFiles.clear();
+
+      const player = document.getElementById("audioPlayer");
+      if (player._objUrl) { URL.revokeObjectURL(player._objUrl); player._objUrl = ""; }
+
+      const coverRemote = safeUrlOrEmpty(fields.coverUrl || fields.cover_url);
+      if (coverRemote) {
+        const covImg = document.getElementById("coverPreview");
+        covImg.src = coverRemote;
+        covImg.style.display = "block";
+        document.getElementById("coverLabel").textContent = "✓ الغلاف الحالي (اضغط للاستبدال)";
+      }
+
+      if (isLegacy) {
+        log(`⚠️ القصة "${slug}" تستخدم بنية Legacy v1 (snake_case). سيتم تحميل النصوص والصور للترحيل الكامل إلى Schema v2.`);
+        const legacyJsonUrl = safeUrlOrEmpty(fields.json_url);
+        if (!legacyJsonUrl) throw new Error("رابط json_url في المستند القديم غير صالح أو غير آمن (يجب أن يبدأ بـ https://).");
+        const res = await fetch(legacyJsonUrl + "?t=" + Date.now());
+        if (!res.ok) throw new Error(`تعذر قراءة story.json القديم (${res.status})`);
+        const script = await res.json();
+        const baseDir = legacyJsonUrl.substring(0, legacyJsonUrl.lastIndexOf("/"));
+
+        clearPagesContainer();
+        (script.pages || []).forEach((p) => {
+          const reconstructedText = (p.words || []).map((w) => (w.sfx ? `[sfx:${w.sfx}]${w.text}` : w.text)).join(" ");
+          const img1Url = p.primary_image ? (p.primary_image.startsWith("http") ? safeUrlOrEmpty(p.primary_image) : `${baseDir}/${p.primary_image}`) : "";
+          const img2Url = p.secondary_image ? (p.secondary_image.startsWith("http") ? safeUrlOrEmpty(p.secondary_image) : `${baseDir}/${p.secondary_image}`) : "";
+          addPage(reconstructedText, p.start_ms ?? p.startTimeMs ?? "", p.end_ms ?? p.endTimeMs ?? "", img1Url, img2Url, p.swap_at_ms ?? p.swapAtMs ?? "");
+        });
+
+        const legacyAudioUrl = safeUrlOrEmpty(fields.audio_url);
+        masterAudioIsExportable = NARRATION_EXT_RE.test(legacyAudioUrl);
+        if (legacyAudioUrl) {
+          player.src = legacyAudioUrl;
+        }
+        showToast("تم تحميل القصة القديمة — أضف الصوت الرئيسي MP3/AAC وتأكد من البيانات للترحيل", "ok");
+      } else {
+        const manifestUrl = safeUrlOrEmpty(fields.manifestUrl);
+        if (!manifestUrl) throw new Error("رابط manifestUrl في المستند غير صالح أو غير آمن (يجب أن يبدأ بـ https://).");
+        const res = await fetch(manifestUrl + "?t=" + Date.now());
+        if (!res.ok) throw new Error(`تعذر قراءة manifest.json (${res.status})`);
+        const manifest = await res.json();
+        editState.previousManifest = manifest;
+
+        const baseDir = manifestUrl.substring(0, manifestUrl.lastIndexOf("/"));
+        const narrationUrl = `${baseDir}/${manifest.narration.file}`;
+        player.src = narrationUrl;
+        masterAudioIsExportable = true;
+        remoteAssetMeta.set("cover", { ...manifest.cover, remoteUrl: `${baseDir}/${manifest.cover.file}` });
+        remoteAssetMeta.set("narration", { ...manifest.narration, remoteUrl: narrationUrl });
+
+        try {
+          const audioRes = await fetch(narrationUrl);
+          const arrayBuf = await audioRes.arrayBuffer();
+          const tmpCtx = getAudioContext();
+          decodedMasterBuffer = await tmpCtx.decodeAudioData(arrayBuf);
+          detectedDurationMs = manifest.totalDurationMs || Math.round(decodedMasterBuffer.duration * 1000);
+          waveformPeaks = computePeaks(decodedMasterBuffer);
+          document.getElementById("audioInfo").textContent = `المدة الكلية: ${(detectedDurationMs / 1000).toFixed(2)} ثانية (${detectedDurationMs} ms) — مسار معتمد`;
+        } catch (_) {
+          detectedDurationMs = manifest.totalDurationMs || fields.durationMs || 24000;
+          log("ملاحظة: تعذر فك تشفير الصوت عن بُعد للمعاينة البصرية؛ أعد اختيار الملف المحلي لتعديل الموجة.");
+        }
+
+        clearPagesContainer();
+        (manifest.pages || []).forEach((p) => {
+          const reconstructedText = (p.words || []).map((w) => (w.sfx ? `[sfx:${w.sfx.id}]${w.text}` : w.text)).join(" ");
+          const img1Url = `${baseDir}/${p.primaryImage}`;
+          const img2Url = p.secondaryImage ? `${baseDir}/${p.secondaryImage}` : "";
+          const pageBox = addPage(reconstructedText, p.startTimeMs, p.endTimeMs, img1Url, img2Url, p.swapAtMs ?? "");
+          pageBox.dataset.prevPrimaryImage = p.primaryImage;
+          if (p.secondaryImage) pageBox.dataset.prevSecondaryImage = p.secondaryImage;
+          pageBox._importedWords = p.words;
+        });
+
+        needsTimingReview = false;
+        document.getElementById("timingStaleBanner").style.display = "none";
+        showToast(`تم تحميل "${manifest.title}" (v${manifest.version}) بنجاح`, "ok");
+      }
+
+      resetSyncTapper();
+      refreshAllPageSlices();
+      refreshSfxManager();
+      updateDraftBadge();
+    } catch (e) {
+      showToast("فشل تحميل القصة: " + e.message, "err");
+      log("❌ خطأ تحميل القصة: " + e.message);
+    }
+  };
+
+  window.deleteStory = async (slug) => {
+    if (!confirm(`هل أنت متأكد من حذف مستند القصة "${slug}" من كتالوج Firestore؟ (لن يتم حذف ملفات GitHub التاريخية لضمان عدم انقطاع الجلسات الحالية)`)) {
+      return;
+    }
+    try {
+      await firestoreRestRequest({
+        operation: "DELETE_STORY",
+        path: `/stories/${encodeURIComponent(slug)}`,
+        method: "DELETE"
+      });
+      showToast(`تم حذف "${slug}" من كتالوج Firestore`, "ok");
+      log(`✓ تم حذف documents/stories/${slug} من القاعدة ${NAMED_DATABASE_ID}. (ملفات CDN محفوظة على GitHub)`);
+      loadPublishedStories();
+    } catch (e) {
+      showToast("خطأ أثناء الحذف: " + e.message, "err");
+    }
+  };
+
+  // --- Local Single Draft per Story (No CDN upload) ---
+  function draftStorageKey(slug) {
+    return `sm_studio_draft_${slug || "untitled"}`;
+  }
+
+  function updateDraftBadge() {
+    const slug = document.getElementById("storySlug").value.trim();
+    const raw = localStorage.getItem(draftStorageKey(slug));
+    const badge = document.getElementById("draftStatusBadge");
+    if (!raw) {
+      badge.textContent = "لا توجد مسودة محفوظة محلياً";
+      badge.className = "badge";
+      return;
+    }
+    try {
+      const parsed = JSON.parse(raw);
+      badge.textContent = `مسودة محلية محفوظة (${new Date(parsed.savedAt).toLocaleTimeString()})`;
+      badge.className = "badge ok";
+    } catch (_) {
+      badge.textContent = "مسودة محلية غير صالحة";
+      badge.className = "badge warn";
+    }
+  }
+
+  window.saveLocalDraft = () => {
+    const slug = document.getElementById("storySlug").value.trim();
+    if (!SLUG_RE.test(slug)) return showToast("أدخل storyId صحيحاً لحفظ المسودة", "err");
+    const boxes = [...document.querySelectorAll(".page-box")];
+    const draft = {
+      storyId: slug,
+      title: document.getElementById("storyTitle").value.trim(),
+      category: document.getElementById("storyCategory").value,
+      language: document.getElementById("storyLanguage").value,
+      isPublished: document.getElementById("storyIsPublished").checked,
+      savedAt: Date.now(),
+      pages: boxes.map((box) => ({
+        text: box.querySelector(".p-text").value,
+        startTimeMs: parseInt(box.querySelector(".p-start-ms").value, 10) || 0,
+        endTimeMs: parseInt(box.querySelector(".p-end-ms").value, 10) || 0,
+        swapAtMs: box.querySelector(".p-swap-ms").value
+      }))
+    };
+    localStorage.setItem(draftStorageKey(slug), JSON.stringify(draft));
+    updateDraftBadge();
+    showToast(`تم حفظ المسودة المحلية لـ "${slug}" دون رفع للـ CDN`, "ok");
+  };
+
+  window.loadLocalDraftForCurrentSlug = () => {
+    const slug = document.getElementById("storySlug").value.trim();
+    const raw = localStorage.getItem(draftStorageKey(slug));
+    if (!raw) return showToast("لا توجد مسودة محلية لهذا المعرّف", "err");
+    try {
+      const draft = JSON.parse(raw);
+      document.getElementById("storyTitle").value = draft.title || "";
+      document.getElementById("storyCategory").value = draft.category || "Mystery";
+      document.getElementById("storyLanguage").value = draft.language || "en";
+      document.getElementById("storyIsPublished").checked = draft.isPublished !== false;
+      onLanguageChanged();
+
+      clearPagesContainer();
+      (draft.pages || []).forEach((p) => {
+        addPage(p.text || "", p.startTimeMs ?? "", p.endTimeMs ?? "", "", "", p.swapAtMs ?? "");
+      });
+      refreshAllPageSlices();
+      refreshSfxManager();
+      showToast("تم استرجاع المسودة المحلية (اختر ملفات الوسائط المحلية عند النشر)", "ok");
+    } catch (e) {
+      showToast("فشل قراءة المسودة: " + e.message, "err");
+    }
+  };
+
+  window.onMetadataEdited = () => {
+    updateDraftBadge();
+  };
+
+  window.onLanguageChanged = () => {
+    const lang = document.getElementById("storyLanguage").value;
+    const dir = lang === "ar" ? "rtl" : "ltr";
+    document.querySelectorAll(".p-text, .word-pills").forEach((el) => {
+      el.style.direction = dir;
+    });
+  };
+
+  window.confirmTimingReviewed = () => {
+    needsTimingReview = false;
+    document.getElementById("timingStaleBanner").style.display = "none";
+    showToast("تم تأكيد مراجعة التوقيت", "ok");
+  };
+
+  // --- Object URL & Page Cleanup ---
+  function clearPagesContainer() {
+    for (const url of pagePreviewClipUrls.values()) URL.revokeObjectURL(url);
+    pagePreviewClipUrls.clear();
+    for (const pair of pageImageObjectUrls.values()) {
+      if (pair.img1) URL.revokeObjectURL(pair.img1);
+      if (pair.img2) URL.revokeObjectURL(pair.img2);
+    }
+    pageImageObjectUrls.clear();
+    document.getElementById("pagesContainer").textContent = "";
+  }
+
+  window.resetFormForNew = () => {
+    editState = null;
+    pendingFirestoreRetryState = null;
+    document.getElementById("btnRetryFirestore").style.display = "none";
+    remoteAssetMeta.clear();
+    for (const prevSfx of customSfxFiles.values()) {
+      if (prevSfx?.previewUrl) URL.revokeObjectURL(prevSfx.previewUrl);
+    }
+    customSfxFiles.clear();
+
+    document.getElementById("storySlug").value = "";
+    document.getElementById("storyTitle").value = "";
+    document.getElementById("storyLanguage").value = "en";
+    document.getElementById("storyIsPublished").checked = true;
+
+    if (coverObjectUrl) { URL.revokeObjectURL(coverObjectUrl); coverObjectUrl = ""; }
+    if (mergedWavObjectUrl) {
+      URL.revokeObjectURL(mergedWavObjectUrl);
+      mergedWavObjectUrl = "";
+      const dl = document.getElementById("mergedWavDownload");
+      dl.style.display = "none";
+      dl.removeAttribute("href");
+    }
+    document.getElementById("coverPreview").style.display = "none";
+    document.getElementById("coverPreview").removeAttribute("src");
+    document.getElementById("coverFile").value = "";
+    document.getElementById("coverLabel").textContent = "🖼️ اختر أو اسحب صورة الغلاف";
+
+    document.getElementById("audioFile").value = "";
+    const player = document.getElementById("audioPlayer");
+    if (player._objUrl) { URL.revokeObjectURL(player._objUrl); player._objUrl = ""; }
+    player.removeAttribute("src");
+    decodedMasterBuffer = null;
+    waveformPeaks = [];
+    masterAudioIsExportable = false;
+    needsTimingReview = false;
+    document.getElementById("timingStaleBanner").style.display = "none";
+
+    clearPagesContainer();
+    addPage("");
+    resetSyncTapper();
+    drawMasterWaveform();
+    refreshSfxManager();
+    updateDraftBadge();
+  };
+
+  function bindDropzone(zoneEl, inputEl, onFileReady) {
+    zoneEl.addEventListener("dragover", (e) => { e.preventDefault(); zoneEl.classList.add("dragover"); });
+    zoneEl.addEventListener("dragleave", () => zoneEl.classList.remove("dragover"));
+    zoneEl.addEventListener("drop", (e) => {
+      e.preventDefault();
+      zoneEl.classList.remove("dragover");
+      const file = e.dataTransfer?.files?.[0];
+      if (file && file.type.startsWith("image/")) {
+        const dt = new DataTransfer();
+        dt.items.add(file);
+        inputEl.files = dt.files;
+        onFileReady(file);
+      }
+    });
+  }
+
+  window.handleCoverSelect = (file) => {
+    if (!file) return;
+    if (!IMAGE_EXT_RE.test(file.name)) {
+      return showToast("صيغة الغلاف غير مدعومة (استخدم webp أو png أو jpg)", "err");
+    }
+    if (coverObjectUrl) URL.revokeObjectURL(coverObjectUrl);
+    coverObjectUrl = URL.createObjectURL(file);
+    const img = document.getElementById("coverPreview");
+    img.src = coverObjectUrl;
+    img.style.display = "block";
+    document.getElementById("coverLabel").textContent = `✓ ${file.name}`;
+  };
+
+  // --- Audio Loading & Legacy Per-Page WAV Merger ---
+  window.onAudioSelected = async () => {
+    const file = document.getElementById("audioFile").files[0];
+    if (!file) return;
+
+    if (!NARRATION_EXT_RE.test(file.name)) {
+      masterAudioIsExportable = false;
+      showToast("تنبيه Schema v2: ملف السرد المنشور يجب أن يكون MP3 أو M4A أو OGG أو AAC (WAV غير مقبول في الحزمة المنشورة)", "err");
+      log(`⚠️ تم رفض "${file.name}" كملف نشر نهائي: Schema v2 يقبل (.mp3, .m4a, .ogg, .aac) فقط.`);
+    } else {
+      masterAudioIsExportable = true;
+    }
+
+    const url = URL.createObjectURL(file);
+    const player = document.getElementById("audioPlayer");
+    if (player._objUrl) URL.revokeObjectURL(player._objUrl);
+    player._objUrl = url;
+    player.src = url;
+
+    try {
+      const arrayBuf = await file.arrayBuffer();
+      const tmpCtx = getAudioContext();
+      decodedMasterBuffer = await tmpCtx.decodeAudioData(arrayBuf);
+      const newDurationMs = Math.round(decodedMasterBuffer.duration * 1000);
+      const prevDur = detectedDurationMs;
+      detectedDurationMs = newDurationMs;
+      waveformPeaks = computePeaks(decodedMasterBuffer);
+      document.getElementById("audioInfo").textContent =
+        `المدة الكلية: ${(decodedMasterBuffer.duration).toFixed(2)} ثانية (${detectedDurationMs} ms) — ${masterAudioIsExportable ? "متوافق مع Schema v2" : "يتطلب تحويل إلى MP3/AAC"}`;
+
+      // Invalidate stale timings when audio changes significantly or on fresh upload
+      const boxes = [...document.querySelectorAll(".page-box")];
+      const hasExistingBoundaries = boxes.some((b) => Boolean(b.querySelector(".p-end-ms").value));
+      if (hasExistingBoundaries && Math.abs(newDurationMs - prevDur) > 250) {
+        needsTimingReview = true;
+        document.getElementById("timingStaleBanner").style.display = "block";
+        boxes.forEach((b) => {
+          b._importedWords = null;
+          b.querySelector(".p-end-ms").value = "";
+          b.querySelector(".p-swap-ms").value = "";
+        });
+      }
+
+      resetSyncTapper();
+      refreshAllPageSlices();
+      showToast("تم رسم الموجة الصوتية وتحديث التقسيمات", "ok");
+    } catch (e) {
+      showToast("تعذر قراءة الملف الصوتي: " + e.message, "err");
+    }
+  };
+
+  window.mergeLegacyPageClips = async (fileList) => {
+    const files = [...(fileList || [])].sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+    if (files.length === 0) return;
+    try {
+      const ctx = getAudioContext();
+      const decodedBuffers = [];
+      for (const f of files) {
+        const ab = await f.arrayBuffer();
+        decodedBuffers.push(await ctx.decodeAudioData(ab));
+      }
+
+      const sampleRate = decodedBuffers[0].sampleRate;
+      const channels = Math.max(...decodedBuffers.map((b) => b.numberOfChannels));
+      const totalFrames = decodedBuffers.reduce((acc, b) => acc + b.length, 0);
+      const merged = ctx.createBuffer(channels, totalFrames, sampleRate);
+
+      const pageRangesMs = [];
+      let cursorFrame = 0;
+      for (const buf of decodedBuffers) {
+        const startMs = Math.round((cursorFrame / sampleRate) * 1000);
+        for (let ch = 0; ch < channels; ch++) {
+          const srcData = buf.getChannelData(Math.min(ch, buf.numberOfChannels - 1));
+          merged.getChannelData(ch).set(srcData, cursorFrame);
+        }
+        cursorFrame += buf.length;
+        const endMs = Math.round((cursorFrame / sampleRate) * 1000);
+        pageRangesMs.push({ startMs, endMs });
+      }
+
+      decodedMasterBuffer = merged;
+      detectedDurationMs = Math.round(merged.duration * 1000);
+      waveformPeaks = computePeaks(merged);
+
+      while (document.querySelectorAll(".page-box").length < pageRangesMs.length) {
+        addPage("");
+      }
+      const boxes = [...document.querySelectorAll(".page-box")];
+      pageRangesMs.forEach((rng, idx) => {
+        if (boxes[idx]) {
+          boxes[idx].querySelector(".p-start-ms").value = rng.startMs;
+          boxes[idx].querySelector(".p-end-ms").value = rng.endMs;
+          boxes[idx]._importedWords = null;
+        }
+      });
+
+      const wavBlob = encodeAudioBufferSliceToWav(merged, 0, detectedDurationMs);
+      if (mergedWavObjectUrl) URL.revokeObjectURL(mergedWavObjectUrl);
+      mergedWavObjectUrl = URL.createObjectURL(wavBlob);
+
+      const dl = document.getElementById("mergedWavDownload");
+      dl.href = mergedWavObjectUrl;
+      dl.style.display = "inline-flex";
+
+      const player = document.getElementById("audioPlayer");
+      if (player._objUrl) { URL.revokeObjectURL(player._objUrl); player._objUrl = ""; }
+      player.src = mergedWavObjectUrl;
+      masterAudioIsExportable = false; // Must still supply MP3/M4A/OGG/AAC master file for Schema v2 publish
+      needsTimingReview = true;
+      document.getElementById("timingStaleBanner").style.display = "block";
+      document.getElementById("audioInfo").textContent =
+        `تم دمج ${files.length} مقاطع (${(merged.duration).toFixed(2)}s). حمّل WAV المدمج وحوّله إلى MP3/AAC ثم ارفعه في خانة الصوت الرئيسي للنشر.`;
+
+      refreshAllPageSlices();
+      showToast(`تم دمج ${files.length} مقاطع في تسلسل واحد — حوّل الناتج إلى MP3/AAC للنشر`, "ok");
+    } catch (e) {
+      showToast("فشل دمج المقاطع الصوتية: " + e.message, "err");
+    }
+  };
+
+  window.resetSyncTapper = () => {
+    syncCursorPage = 1;
+    document.getElementById("syncTargetPage").textContent = "1";
+  };
+
+  window.markNextPageEnd = () => {
+    const player = document.getElementById("audioPlayer");
+    const boxes = [...document.querySelectorAll(".page-box")];
+    if (syncCursorPage > boxes.length) return;
+    const currentMs = Math.round(player.currentTime * 1000);
+    boxes[syncCursorPage - 1].querySelector(".p-end-ms").value = currentMs;
+    boxes[syncCursorPage - 1]._importedWords = null;
+    showToast(`تم تثبيت نهاية الصفحة ${syncCursorPage} عند ${(currentMs / 1000).toFixed(2)}s`, "ok");
+    syncCursorPage++;
+    document.getElementById("syncTargetPage").textContent = Math.min(syncCursorPage, boxes.length);
+    refreshAllPageSlices();
+  };
+
+  function computePeaks(audioBuffer, numBins = 260) {
+    const data = audioBuffer.getChannelData(0);
+    const blockSize = Math.max(1, Math.floor(data.length / numBins));
+    const peaks = [];
+    for (let i = 0; i < numBins; i++) {
+      let max = 0;
+      const start = i * blockSize;
+      for (let j = 0; j < blockSize && start + j < data.length; j += 4) {
+        const v = Math.abs(data[start + j]);
+        if (v > max) max = v;
+      }
+      peaks.push(max);
+    }
+    return peaks;
+  }
+
+  function drawMasterWaveform() {
+    const canvas = document.getElementById("masterWaveform");
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    const W = canvas.width;
+    const H = canvas.height;
+    ctx.clearRect(0, 0, W, H);
+
+    const boxes = [...document.querySelectorAll(".page-box")];
+    const dur = Math.max(detectedDurationMs, 1000);
+
+    boxes.forEach((box, idx) => {
+      const sMs = parseInt(box.querySelector(".p-start-ms").value, 10) || 0;
+      const eMs = parseInt(box.querySelector(".p-end-ms").value, 10) || dur;
+      const x1 = (sMs / dur) * W;
+      const x2 = (eMs / dur) * W;
+      ctx.fillStyle = pageColors[idx % pageColors.length];
+      ctx.fillRect(x1, 0, Math.max(0, x2 - x1), H);
+
+      ctx.fillStyle = "#ffd54f";
+      ctx.font = "bold 12px system-ui";
+      ctx.fillText(`Page ${idx + 1}`, x1 + 8, 16);
+    });
+
+    if (waveformPeaks.length > 0) {
+      const barW = W / waveformPeaks.length;
+      waveformPeaks.forEach((p, i) => {
+        const barH = Math.max(4, p * (H - 34));
+        const x = i * barW;
+        const y = (H - barH) / 2 + 6;
+        ctx.fillStyle = "rgba(240, 246, 252, 0.35)";
+        ctx.fillRect(x + 0.5, y, Math.max(1.5, barW - 1.2), barH);
+      });
+    } else {
+      ctx.fillStyle = "#8b949e";
+      ctx.font = "13px system-ui";
+      ctx.fillText("اختر ملفاً صوتياً لعرض الموجة الصوتية التفاعلية هنا...", W / 2 - 140, H / 2 + 5);
+    }
+
+    boxes.forEach((box, idx) => {
+      if (idx === boxes.length - 1) return;
+      const eMs = parseInt(box.querySelector(".p-end-ms").value, 10) || 0;
+      const x = (eMs / dur) * W;
+      ctx.strokeStyle = draggingDividerIdx === idx ? "#ffffff" : "#ffd54f";
+      ctx.lineWidth = 2.5;
+      ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke();
+
+      ctx.fillStyle = "#ffd54f";
+      ctx.beginPath(); ctx.arc(x, H / 2, 6, 0, Math.PI * 2); ctx.fill();
+    });
+
+    const player = document.getElementById("audioPlayer");
+    if (player && player.duration > 0) {
+      const playX = ((player.currentTime * 1000) / dur) * W;
+      ctx.strokeStyle = "#f85149";
+      ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(playX, 0); ctx.lineTo(playX, H); ctx.stroke();
+    }
+  }
+
+  function drawMiniWaveform(canvas, startMs, endMs) {
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    const W = canvas.width;
+    const H = canvas.height;
+    ctx.clearRect(0, 0, W, H);
+    if (waveformPeaks.length === 0 || detectedDurationMs <= 0) return;
+
+    const startIdx = Math.floor((startMs / detectedDurationMs) * waveformPeaks.length);
+    const endIdx = Math.max(startIdx + 1, Math.ceil((endMs / detectedDurationMs) * waveformPeaks.length));
+    const slice = waveformPeaks.slice(startIdx, endIdx);
+    const barW = W / Math.max(slice.length, 1);
+
+    slice.forEach((p, i) => {
+      const barH = Math.max(3, p * (H - 8));
+      ctx.fillStyle = "#ffd54f";
+      ctx.fillRect(i * barW, (H - barH) / 2, Math.max(1.5, barW - 1), barH);
+    });
+  }
+
+  function initWaveformInteractions() {
+    const canvas = document.getElementById("masterWaveform");
+    const player = document.getElementById("audioPlayer");
+
+    canvas.addEventListener("mousedown", (e) => {
+      const rect = canvas.getBoundingClientRect();
+      const clickX = ((e.clientX - rect.left) / rect.width) * canvas.width;
+      const dur = Math.max(detectedDurationMs, 1000);
+      const boxes = [...document.querySelectorAll(".page-box")];
+
+      for (let i = 0; i < boxes.length - 1; i++) {
+        const eMs = parseInt(boxes[i].querySelector(".p-end-ms").value, 10) || 0;
+        const divX = (eMs / dur) * canvas.width;
+        if (Math.abs(clickX - divX) <= 12) {
+          draggingDividerIdx = i;
+          return;
+        }
+      }
+
+      if (player.duration > 0) {
+        const targetSec = ((clickX / canvas.width) * dur) / 1000;
+        player.currentTime = Math.max(0, Math.min(player.duration, targetSec));
+        drawMasterWaveform();
+      }
+    });
+
+    window.addEventListener("mousemove", (e) => {
+      if (draggingDividerIdx < 0) return;
+      const rect = canvas.getBoundingClientRect();
+      const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+      const newMs = Math.round(ratio * detectedDurationMs);
+      const boxes = [...document.querySelectorAll(".page-box")];
+      const curBox = boxes[draggingDividerIdx];
+      const nextBox = boxes[draggingDividerIdx + 1];
+      if (!curBox || !nextBox) return;
+
+      const minMs = (parseInt(curBox.querySelector(".p-start-ms").value, 10) || 0) + 300;
+      const maxMs = (parseInt(nextBox.querySelector(".p-end-ms").value, 10) || detectedDurationMs) - 300;
+      const clampedMs = Math.max(minMs, Math.min(maxMs, newMs));
+
+      curBox.querySelector(".p-end-ms").value = clampedMs;
+      nextBox.querySelector(".p-start-ms").value = clampedMs;
+      curBox._importedWords = null;
+      nextBox._importedWords = null;
+      drawMasterWaveform();
+    });
+
+    window.addEventListener("mouseup", () => {
+      if (draggingDividerIdx >= 0) {
+        draggingDividerIdx = -1;
+        refreshAllPageSlices();
+      }
+    });
+
+    setInterval(() => {
+      if (!player.paused) drawMasterWaveform();
+    }, 60);
+  }
+
+  window.smartSilenceSplit = () => {
+    if (!decodedMasterBuffer) return showToast("اختر الملف الصوتي الرئيسي أولاً", "err");
+    const boxes = [...document.querySelectorAll(".page-box")];
+    if (boxes.length < 2) return showToast("تحتاج إلى صفحتين على الأقل للتقسيم", "err");
+
+    const data = decodedMasterBuffer.getChannelData(0);
+    const sr = decodedMasterBuffer.sampleRate;
+    const winSamples = Math.floor(sr * 0.05);
+    const rmsList = [];
+
+    for (let i = 0; i < data.length; i += winSamples) {
+      let sum = 0, count = 0;
+      for (let j = 0; j < winSamples && i + j < data.length; j += 2) {
+        const s = data[i + j];
+        sum += s * s;
+        count++;
+      }
+      rmsList.push(Math.sqrt(sum / Math.max(1, count)));
+    }
+
+    const totalWindows = rmsList.length;
+    const splitsCount = boxes.length - 1;
+
+    for (let s = 1; s <= splitsCount; s++) {
+      const centerWin = Math.floor((s / boxes.length) * totalWindows);
+      const searchRadius = Math.floor((0.35 / boxes.length) * totalWindows);
+      const fromW = Math.max(4, centerWin - searchRadius);
+      const toW = Math.min(totalWindows - 4, centerWin + searchRadius);
+
+      let quietestWin = centerWin;
+      let minEnergy = Infinity;
+      for (let w = fromW; w <= toW; w++) {
+        const avgEnergy = (rmsList[w - 1] + rmsList[w] + rmsList[w + 1]) / 3;
+        if (avgEnergy < minEnergy) { minEnergy = avgEnergy; quietestWin = w; }
+      }
+      const splitMs = Math.round(((quietestWin * winSamples) / sr) * 1000);
+      boxes[s - 1].querySelector(".p-end-ms").value = splitMs;
+      boxes[s - 1]._importedWords = null;
+    }
+
+    refreshAllPageSlices();
+    showToast("✨ تم اقتراح فواصل الصفحات عند لحظات السكون", "ok");
+  };
+
+  function encodeAudioBufferSliceToWav(audioBuffer, startMs, endMs) {
+    const sampleRate = audioBuffer.sampleRate;
+    const numChannels = audioBuffer.numberOfChannels;
+    const startSec = Math.max(0, startMs / 1000);
+    const endSec = Math.min(audioBuffer.duration, endMs / 1000);
+    if (endSec <= startSec + 0.05) return null;
+
+    const startFrame = Math.floor(startSec * sampleRate);
+    const endFrame = Math.floor(endSec * sampleRate);
+    const frameCount = endFrame - startFrame;
+    const blockAlign = numChannels * 2;
+    const dataSize = frameCount * blockAlign;
+    const buffer = new ArrayBuffer(44 + dataSize);
+    const view = new DataView(buffer);
+
+    const writeStr = (offset, str) => {
+      for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
+    };
+
+    writeStr(0, "RIFF");
+    view.setUint32(4, 36 + dataSize, true);
+    writeStr(8, "WAVE");
+    writeStr(12, "fmt ");
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, numChannels, true);
+    view.setUint32(24, sampleRate, true);
+    view.setUint32(28, sampleRate * blockAlign, true);
+    view.setUint16(32, blockAlign, true);
+    view.setUint16(34, 16, true);
+    writeStr(36, "data");
+    view.setUint32(40, dataSize, true);
+
+    const channels = [];
+    for (let c = 0; c < numChannels; c++) channels.push(audioBuffer.getChannelData(c));
+
+    let offset = 44;
+    for (let i = 0; i < frameCount; i++) {
+      for (let c = 0; c < numChannels; c++) {
+        const sample = Math.max(-1, Math.min(1, channels[c][startFrame + i]));
+        view.setInt16(offset, sample < 0 ? sample * 0x8000 : sample * 0x7FFF, true);
+        offset += 2;
+      }
+    }
+    return new Blob([buffer], { type: "audio/wav" });
+  }
+
+  // --- Multilingual Words & SFX Parsing ---
+  function parseWordsWithSfx(rawText) {
+    const normalized = rawText.replace(/\[sfx:([a-zA-Z0-9_\-]+)\]\s*/gi, "[sfx:$1]");
+    const rawTokens = normalized.split(/\s+/).filter(Boolean);
+    const result = [];
+    let pendingSfx = null;
+
+    for (const tok of rawTokens) {
+      const soloTag = tok.match(/^\[sfx:([a-zA-Z0-9_\-]+)\]$/i);
+      if (soloTag) { pendingSfx = soloTag[1].toLowerCase(); continue; }
+      const attachedTag = tok.match(/^\[sfx:([a-zA-Z0-9_\-]+)\](.+)$/i);
+      if (attachedTag) {
+        const cleaned = attachedTag[2].replace(/\[.*?\]/g, "");
+        if (cleaned) result.push({ text: cleaned, sfx: attachedTag[1].toLowerCase() });
+        pendingSfx = null;
+      } else {
+        const cleaned = tok.replace(/\[.*?\]/g, "");
+        if (cleaned) result.push({ text: cleaned, sfx: pendingSfx });
+        pendingSfx = null;
+      }
+    }
+    return result;
+  }
+
+  function computeWeightedWords(parsedWords, pageStart, pageEnd) {
+    const pageDuration = Math.max(pageEnd - pageStart, 400);
+    if (parsedWords.length === 0) return [];
+
+    const weights = parsedWords.map((w) => {
+      const lettersCount = w.text.replace(/[^\p{L}\p{N}]/gu, "").length;
+      let weight = Math.max(2.2, lettersCount);
+      if (/(\.\.\.|—|–)/.test(w.text)) weight += 5.5;
+      else if (/[.!?؟]$/.test(w.text)) weight += 4.2;
+      else if (/[,;:،؛]$/.test(w.text)) weight += 2.4;
+      return weight;
+    });
+
+    const totalWeight = weights.reduce((a, b) => a + b, 0);
+    let cursor = pageStart;
+
+    return parsedWords.map((w, idx) => {
+      const dur = (weights[idx] / totalWeight) * pageDuration;
+      const wStart = idx === 0 ? pageStart : Math.round(cursor);
+      const wEnd = idx === parsedWords.length - 1
+        ? pageEnd
+        : Math.max(wStart + 40, Math.min(pageEnd - (parsedWords.length - 1 - idx) * 40, Math.round(cursor + dur)));
+      cursor = wEnd;
+      return { text: w.text, startMs: wStart, endMs: wEnd, sfxId: w.sfx || null };
+    });
+  }
+
+  window.renderWordPills = (textareaEl) => {
+    const box = textareaEl.closest(".page-box");
+    const pillsWrap = box.querySelector(".word-pills");
+    const words = parseWordsWithSfx(textareaEl.value.trim());
+    pillsWrap.textContent = "";
+
+    if (words.length === 0) {
+      const hint = document.createElement("span");
+      hint.style.cssText = "font-size:11px;color:#8b949e;";
+      hint.textContent = "اكتب نص الصفحة بالأعلى لمعاينة الكلمات والمؤثرات...";
+      pillsWrap.appendChild(hint);
+      return;
+    }
+
+    words.forEach((w) => {
+      if (w.sfx) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "sfx-pill-btn";
+        btn.dataset.sfx = w.sfx;
+        btn.title = `اضغط لسماع المؤثر: ${w.sfx}`;
+        btn.textContent = `🔊 ${w.sfx} → ${w.text}`;
+        pillsWrap.appendChild(btn);
+      } else {
+        const span = document.createElement("span");
+        span.className = "w-pill";
+        span.textContent = w.text;
+        pillsWrap.appendChild(span);
+      }
+    });
+  };
+
+  window.insertSfxTagAtCursor = (btn, sfxName) => {
+    const box = btn.closest(".page-box");
+    const ta = box.querySelector(".p-text");
+    const tag = `[sfx:${sfxName}]`;
+    const start = ta.selectionStart ?? ta.value.length;
+    const end = ta.selectionEnd ?? ta.value.length;
+    ta.value = ta.value.slice(0, start) + tag + ta.value.slice(end);
+    ta.focus();
+    ta.selectionStart = ta.selectionEnd = start + tag.length;
+    box._importedWords = null;
+    renderWordPills(ta);
+    refreshAllPageSlices();
+    refreshSfxManager();
+    playSynthSfx(sfxName, btn);
+  };
+
+  window.refreshSfxManager = async () => {
+    const listEl = document.getElementById("sfxAssetList");
+    const boxes = [...document.querySelectorAll(".page-box")];
+    const counts = new Map();
+    boxes.forEach((box) => {
+      const parsed = parseWordsWithSfx(box.querySelector(".p-text").value.trim());
+      parsed.forEach((w) => {
+        if (w.sfx) counts.set(w.sfx, (counts.get(w.sfx) || 0) + 1);
+      });
+    });
+
+    listEl.textContent = "";
+    if (counts.size === 0) {
+      const empty = document.createElement("span");
+      empty.style.cssText = "font-size:12px;color:var(--muted);";
+      empty.textContent = "لا توجد مؤثرات [sfx:...] مستخدمة في النص بعد.";
+      listEl.appendChild(empty);
+      return;
+    }
+
+    for (const [sfxId, count] of counts.entries()) {
+      const row = document.createElement("div");
+      row.className = "sfx-row";
+
+      const left = document.createElement("div");
+      const title = document.createElement("strong");
+      title.style.color = "var(--gold)";
+      title.textContent = `[sfx:${sfxId}] `;
+      const badge = document.createElement("span");
+      badge.className = "badge";
+      const custom = customSfxFiles.get(sfxId);
+      badge.textContent = custom
+        ? `ملف مخصص (${custom.file.name}) • مستخدم ${count}×`
+        : `توليد WAV حتمي (OfflineAudioContext) • مستخدم ${count}×`;
+      left.append(title, badge);
+
+      const right = document.createElement("div");
+      right.className = "row";
+
+      const playBtn = document.createElement("button");
+      playBtn.type = "button";
+      playBtn.className = "secondary tiny";
+      playBtn.textContent = "▶ سماع";
+      playBtn.addEventListener("click", () => playSynthSfx(sfxId, playBtn));
+
+      const uploadInp = document.createElement("input");
+      uploadInp.type = "file";
+      uploadInp.accept = ".mp3,.ogg,.wav,.m4a,audio/*";
+      uploadInp.style.display = "none";
+      uploadInp.addEventListener("change", async () => {
+        const f = uploadInp.files[0];
+        if (!f) return;
+        if (!SFX_EXT_RE.test(f.name)) {
+          return showToast("صيغة SFX غير مدعومة (mp3, ogg, wav, m4a فقط)", "err");
+        }
+        const prev = customSfxFiles.get(sfxId);
+        if (prev?.previewUrl) URL.revokeObjectURL(prev.previewUrl);
+        const bytes = new Uint8Array(await f.arrayBuffer());
+        const sha256 = await sha256Hex(bytes);
+        const ext = f.name.split(".").pop().toLowerCase();
+        customSfxFiles.set(sfxId, {
+          file: f,
+          bytes,
+          ext,
+          sha256,
+          sizeBytes: bytes.byteLength,
+          previewUrl: URL.createObjectURL(f)
+        });
+        refreshSfxManager();
+        showToast(`تم تعيين ملف مخصص للمؤثر ${sfxId}`, "ok");
+      });
+
+      const uploadBtn = document.createElement("button");
+      uploadBtn.type = "button";
+      uploadBtn.className = "secondary tiny";
+      uploadBtn.textContent = "رفع ملف بديل";
+      uploadBtn.addEventListener("click", () => uploadInp.click());
+
+      right.append(playBtn, uploadBtn, uploadInp);
+
+      if (custom) {
+        const clearBtn = document.createElement("button");
+        clearBtn.type = "button";
+        clearBtn.className = "danger tiny";
+        clearBtn.textContent = "استخدام التوليد المدمج";
+        clearBtn.addEventListener("click", () => {
+          if (custom.previewUrl) URL.revokeObjectURL(custom.previewUrl);
+          customSfxFiles.delete(sfxId);
+          refreshSfxManager();
+        });
+        right.appendChild(clearBtn);
+      }
+
+      row.append(left, right);
+      listEl.appendChild(row);
+    }
+  };
+
+  window.refreshAllPageSlices = () => {
+    const boxes = [...document.querySelectorAll(".page-box")];
+    if (boxes.length === 0) return;
+
+    const weights = boxes.map((box) => Math.max(box.querySelector(".p-text").value.trim().length, 10));
+    const totalWeight = weights.reduce((a, b) => a + b, 0);
+
+    let cursorMs = 0;
+    boxes.forEach((box, idx) => {
+      const pageId = box.dataset.pageId;
+      box.querySelector(".page-title-label").textContent = `الصفحة ${idx + 1}`;
+      const startInput = box.querySelector(".p-start-ms");
+      const endInput = box.querySelector(".p-end-ms");
+      const audioEl = box.querySelector(".p-audio-clip");
+      const statusBadge = box.querySelector(".p-clip-status");
+      const dlLink = box.querySelector(".p-clip-download");
+      const miniCanvas = box.querySelector(".mini-wave");
+
+      startInput.value = cursorMs;
+      let manualEnd = parseInt(endInput.value, 10);
+      if (isNaN(manualEnd) || manualEnd <= cursorMs) {
+        const estDur = Math.round((weights[idx] / totalWeight) * detectedDurationMs);
+        manualEnd = idx === boxes.length - 1 ? detectedDurationMs : Math.min(detectedDurationMs, cursorMs + estDur);
+        endInput.value = manualEnd;
+      }
+
+      const sliceStart = cursorMs;
+      const sliceEnd = manualEnd;
+      cursorMs = sliceEnd;
+
+      drawMiniWaveform(miniCanvas, sliceStart, sliceEnd);
+
+      if (!decodedMasterBuffer) {
+        statusBadge.textContent = "معاينة محلية: بانتظار فك تشفير الصوت الرئيسي...";
+        statusBadge.className = "badge p-clip-status";
+        return;
+      }
+
+      const prevUrl = pagePreviewClipUrls.get(pageId);
+      if (prevUrl) URL.revokeObjectURL(prevUrl);
+
+      const wavBlob = encodeAudioBufferSliceToWav(decodedMasterBuffer, sliceStart, sliceEnd);
+      if (wavBlob) {
+        const clipUrl = URL.createObjectURL(wavBlob);
+        pagePreviewClipUrls.set(pageId, clipUrl);
+        audioEl.src = clipUrl;
+        const durSec = ((sliceEnd - sliceStart) / 1000).toFixed(2);
+        statusBadge.textContent = `معاينة محلية فقط (${durSec}s: ${(sliceStart/1000).toFixed(2)}s → ${(sliceEnd/1000).toFixed(2)}s)`;
+        statusBadge.className = "badge gold p-clip-status";
+        dlLink.href = clipUrl;
+        dlLink.download = `preview_page_${idx + 1}.wav`;
+        dlLink.style.display = "inline-flex";
+      }
+    });
+
+    drawMasterWaveform();
+  };
+
+  window.autoDistributeAndSlice = () => {
+    document.querySelectorAll(".page-box").forEach((box) => {
+      box._importedWords = null;
+      box.querySelector(".p-end-ms").value = "";
+    });
+    refreshAllPageSlices();
+    showToast("تم توزيع المقاطع حسب طول النص (توقيت تقديري)", "ok");
+  };
+
+  window.nudgePageEnd = (btn, deltaMs) => {
+    const box = btn.closest(".page-box");
+    const endInput = box.querySelector(".p-end-ms");
+    const startVal = parseInt(box.querySelector(".p-start-ms").value, 10) || 0;
+    const currentEnd = parseInt(endInput.value, 10) || (startVal + 1000);
+    endInput.value = Math.min(detectedDurationMs, Math.max(startVal + 250, currentEnd + deltaMs));
+    box._importedWords = null;
+    refreshAllPageSlices();
+  };
+
+  window.addPage = (text = "", startMs = "", endMs = "", existingImg1Url = "", existingImg2Url = "", swapAtMs = "") => {
+    const container = document.getElementById("pagesContainer");
+    const pageId = `p_${pageIdCounter++}`;
+    const idx = container.children.length + 1;
+    const langDir = document.getElementById("storyLanguage")?.value === "ar" ? "rtl" : "ltr";
+
+    const div = document.createElement("div");
+    div.className = "page-box";
+    div.dataset.pageId = pageId;
+
+    const header = document.createElement("div");
+    header.className = "row";
+    header.style.cssText = "justify-content:space-between;margin-bottom:12px;";
+    const titleLabel = document.createElement("strong");
+    titleLabel.className = "page-title-label";
+    titleLabel.style.cssText = "color:var(--gold);font-size:15px;";
+    titleLabel.textContent = `الصفحة ${idx}`;
+
+    const removeBtn = document.createElement("button");
+    removeBtn.type = "button";
+    removeBtn.className = "danger tiny";
+    removeBtn.textContent = "حذف الصفحة";
+    removeBtn.addEventListener("click", () => {
+      const clipUrl = pagePreviewClipUrls.get(pageId);
+      if (clipUrl) { URL.revokeObjectURL(clipUrl); pagePreviewClipUrls.delete(pageId); }
+      const imgs = pageImageObjectUrls.get(pageId);
+      if (imgs) {
+        if (imgs.img1) URL.revokeObjectURL(imgs.img1);
+        if (imgs.img2) URL.revokeObjectURL(imgs.img2);
+        pageImageObjectUrls.delete(pageId);
+      }
+      div.remove();
+      refreshAllPageSlices();
+      refreshSfxManager();
+    });
+    header.append(titleLabel, removeBtn);
+
+    const grid = document.createElement("div");
+    grid.className = "page-grid";
+
+    // Left Column: Dropzones
+    const imgsCol = document.createElement("div");
+    imgsCol.style.cssText = "display:grid;gap:10px;";
+
+    function buildImgDropzone(cls, minHeight, defaultLabel, existingUrl, slotKey) {
+      const dz = document.createElement("div");
+      dz.className = `img-dropzone ${cls}`;
+      if (minHeight) dz.style.minHeight = minHeight;
+
+      const prev = document.createElement("img");
+      prev.className = `preview-img ${slotKey === "img1" ? "p-prev-1" : "p-prev-2"}`;
+      const safeSrc = safeUrlOrEmpty(existingUrl);
+      if (safeSrc) {
+        prev.src = safeSrc;
+        prev.style.display = "block";
+      } else {
+        prev.style.display = "none";
+      }
+      prev.alt = `Page ${idx} ${slotKey}`;
+
+      const lbl = document.createElement("span");
+      lbl.className = "dz-label";
+      lbl.textContent = safeSrc ? `✓ صورة محفوظة` : defaultLabel;
+
+      const inp = document.createElement("input");
+      inp.type = "file";
+      inp.accept = "image/webp,image/png,image/jpeg";
+      inp.className = slotKey === "img1" ? "p-img1" : "p-img2";
+
+      const setImg = (f) => {
+        if (!IMAGE_EXT_RE.test(f.name)) {
+          showToast("صيغة الصورة يجب أن تكون webp أو png أو jpg", "err");
+          return;
+        }
+        const pair = pageImageObjectUrls.get(pageId) || {};
+        if (pair[slotKey]) URL.revokeObjectURL(pair[slotKey]);
+        const url = URL.createObjectURL(f);
+        pair[slotKey] = url;
+        pageImageObjectUrls.set(pageId, pair);
+        prev.src = url;
+        prev.style.display = "block";
+        lbl.textContent = `✓ ${f.name}`;
+      };
+
+      dz.addEventListener("click", () => inp.click());
+      inp.addEventListener("change", () => inp.files[0] && setImg(inp.files[0]));
+      bindDropzone(dz, inp, setImg);
+      dz.append(prev, lbl, inp);
+      return dz;
+    }
+
+    const dz1 = buildImgDropzone("dz-primary", null, "🖼️ الصورة الأساسية", existingImg1Url, "img1");
+    const dz2 = buildImgDropzone("dz-secondary", "85px", "+ مشهد ثاني (اختياري)", existingImg2Url, "img2");
+    imgsCol.append(dz1, dz2);
+
+    // Right Column: Text + SFX + Preview Audio
+    const rightCol = document.createElement("div");
+
+    const sfxBar = document.createElement("div");
+    sfxBar.className = "sfx-insert-bar";
+    const sfxBarLabel = document.createElement("span");
+    sfxBarLabel.style.cssText = "font-size:11px;color:var(--muted);";
+    sfxBarLabel.textContent = "إدراج وسماع مؤثر:";
+    sfxBar.appendChild(sfxBarLabel);
+    [
+      ["wind", "+ wind 🌬️"],
+      ["door_creak", "+ door_creak 🚪"],
+      ["footsteps", "+ footsteps 👣"],
+      ["thunder", "+ thunder ⚡"],
+      ["telegraph", "+ telegraph 📟"]
+    ].forEach(([sfxId, label]) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "sfx-quick-btn";
+      b.textContent = label;
+      b.addEventListener("click", () => insertSfxTagAtCursor(b, sfxId));
+      sfxBar.appendChild(b);
+    });
+
+    const ta = document.createElement("textarea");
+    ta.className = "p-text";
+    ta.style.direction = langDir;
+    ta.value = text;
+    ta.addEventListener("input", () => {
+      div._importedWords = null;
+      renderWordPills(ta);
+      refreshAllPageSlices();
+      refreshSfxManager();
+    });
+
+    const pills = document.createElement("div");
+    pills.className = "word-pills";
+    pills.style.direction = langDir;
+
+    const audioBox = document.createElement("div");
+    audioBox.className = "page-audio-box";
+
+    const audioTop = document.createElement("div");
+    audioTop.className = "row";
+    audioTop.style.cssText = "justify-content:space-between;margin-bottom:6px;";
+    const clipLabel = document.createElement("span");
+    clipLabel.style.cssText = "font-size:12px;font-weight:700;color:var(--gold);";
+    clipLabel.textContent = "🎧 مقطع معاينة الصفحة (محلي فقط — لا يُرفع):";
+    const statusBadge = document.createElement("span");
+    statusBadge.className = "badge p-clip-status";
+    statusBadge.textContent = "بانتظار الصوت الرئيسي...";
+    audioTop.append(clipLabel, statusBadge);
+
+    const miniWave = document.createElement("canvas");
+    miniWave.className = "mini-wave";
+    miniWave.width = 600;
+    miniWave.height = 42;
+
+    const playerRow = document.createElement("div");
+    playerRow.className = "row";
+    const audioEl = document.createElement("audio");
+    audioEl.controls = true;
+    audioEl.className = "p-audio-clip";
+    audioEl.style.cssText = "flex:1;height:34px;";
+    const dlLink = document.createElement("a");
+    dlLink.className = "btn-link secondary tiny p-clip-download";
+    dlLink.style.display = "none";
+    dlLink.textContent = "⬇ تحميل معاينة WAV";
+    playerRow.append(audioEl, dlLink);
+
+    const timingRow = document.createElement("div");
+    timingRow.className = "row";
+    timingRow.style.cssText = "margin-top:8px;justify-content:space-between;";
+
+    const timingInputs = document.createElement("div");
+    timingInputs.className = "row";
+
+    const lblS = document.createElement("label");
+    lblS.style.margin = "0"; lblS.textContent = "البداية:";
+    const inpS = document.createElement("input");
+    inpS.type = "number"; inpS.className = "p-start-ms"; inpS.readOnly = true;
+    inpS.value = startMs === "" ? "" : String(startMs);
+    inpS.style.cssText = "width:86px;padding:4px 7px;opacity:0.75;";
+
+    const lblE = document.createElement("label");
+    lblE.style.margin = "0"; lblE.textContent = "النهاية:";
+    const inpE = document.createElement("input");
+    inpE.type = "number"; inpE.className = "p-end-ms";
+    inpE.value = endMs === "" ? "" : String(endMs);
+    inpE.style.cssText = "width:86px;padding:4px 7px;";
+    inpE.addEventListener("change", () => { div._importedWords = null; refreshAllPageSlices(); });
+
+    const nudgeMinus = document.createElement("button");
+    nudgeMinus.type = "button"; nudgeMinus.className = "secondary tiny"; nudgeMinus.textContent = "-0.25s";
+    nudgeMinus.addEventListener("click", () => nudgePageEnd(nudgeMinus, -250));
+
+    const nudgePlus = document.createElement("button");
+    nudgePlus.type = "button"; nudgePlus.className = "secondary tiny"; nudgePlus.textContent = "+0.25s";
+    nudgePlus.addEventListener("click", () => nudgePageEnd(nudgePlus, 250));
+
+    const lblSwap = document.createElement("label");
+    lblSwap.style.margin = "0"; lblSwap.textContent = "تبديل المشهد (ms):";
+    const inpSwap = document.createElement("input");
+    inpSwap.type = "number"; inpSwap.className = "p-swap-ms"; inpSwap.placeholder = "اختياري";
+    inpSwap.value = swapAtMs === "" || swapAtMs === null || swapAtMs === undefined ? "" : String(swapAtMs);
+    inpSwap.style.cssText = "width:92px;padding:4px 7px;";
+
+    timingInputs.append(lblS, inpS, lblE, inpE, nudgeMinus, nudgePlus, lblSwap, inpSwap);
+    timingRow.appendChild(timingInputs);
+
+    audioBox.append(audioTop, miniWave, playerRow, timingRow);
+    rightCol.append(sfxBar, ta, pills, audioBox);
+    grid.append(imgsCol, rightCol);
+    div.append(header, grid);
+    container.appendChild(div);
+
+    renderWordPills(ta);
+    return div;
+  };
+
+  window.loadDemoTemplate = () => {
+    editState = null;
+    pendingFirestoreRetryState = null;
+    document.getElementById("btnRetryFirestore").style.display = "none";
+    clearPagesContainer();
+    document.getElementById("storySlug").value = "lighthouse_signal";
+    document.getElementById("storyTitle").value = "The Signal at Blackrock";
+    document.getElementById("storyLanguage").value = "en";
+    onLanguageChanged();
+    addPage("The [sfx:wind]wind howled across the jagged cliffs of Blackrock Island as Julian climbed the spiral iron stairs.");
+    addPage("Inside the lantern room, the massive brass lens was dark, yet a [sfx:footsteps]steady rhythm echoed from the locked cellar below.");
+    addPage("He pushed open the heavy oak [sfx:door_creak]door and froze—the old telegraph machine was printing a message dated tomorrow.");
+    resetSyncTapper();
+    refreshAllPageSlices();
+    refreshSfxManager();
+  };
+
+  // --- Schema v2 Validation (mirrors schema/validate-story-bundle.mjs 1:1) ---
+  function validateManifestV2(manifest, durationToleranceMs = 1500) {
+    const errors = [];
+    if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
+      return ["Manifest must be a JSON object."];
+    }
+    if (manifest.schemaVersion !== 2) errors.push(`schemaVersion must be 2 (got ${manifest.schemaVersion}).`);
+    if (typeof manifest.storyId !== "string" || !SLUG_RE.test(manifest.storyId) || manifest.storyId.length < 2 || manifest.storyId.length > 64) {
+      errors.push("storyId must be a lowercase snake_case slug (2-64 chars).");
+    }
+    if (!Number.isInteger(manifest.version) || manifest.version < 1) errors.push("version must be an integer >= 1.");
+    if (typeof manifest.title !== "string" || manifest.title.trim().length === 0 || manifest.title.length > 120) {
+      errors.push("title must be a non-empty string up to 120 chars.");
+    }
+    if (!["en", "ar"].includes(manifest.language)) errors.push(`language must be 'en' or 'ar' (got ${manifest.language}).`);
+    if (!Number.isInteger(manifest.totalDurationMs) || manifest.totalDurationMs <= 0) {
+      errors.push("totalDurationMs must be a positive integer.");
+    }
+
+    const n = manifest.narration;
+    if (!n || typeof n !== "object") errors.push("narration object is required.");
+    else {
+      if (typeof n.file !== "string" || !RELATIVE_SAFE_RE.test(n.file) || !NARRATION_EXT_RE.test(n.file)) {
+        errors.push("narration.file must be a safe relative audio path (.mp3, .m4a, .ogg, .aac).");
+      }
+      if (!SHA256_RE.test(n.sha256 || "")) errors.push("narration.sha256 must be 64 lowercase hex chars.");
+      if (!Number.isInteger(n.sizeBytes) || n.sizeBytes <= 0) errors.push("narration.sizeBytes must be > 0.");
+    }
+
+    const c = manifest.cover;
+    if (!c || typeof c !== "object") errors.push("cover object is required.");
+    else {
+      if (typeof c.file !== "string" || !RELATIVE_SAFE_RE.test(c.file) || !IMAGE_EXT_RE.test(c.file)) {
+        errors.push("cover.file must be a safe relative image path (.webp, .png, .jpg, .jpeg).");
+      }
+      if (!SHA256_RE.test(c.sha256 || "")) errors.push("cover.sha256 must be 64 lowercase hex chars.");
+      if (!Number.isInteger(c.sizeBytes) || c.sizeBytes <= 0) errors.push("cover.sizeBytes must be > 0.");
+      if (!Number.isInteger(c.width) || c.width < 100 || !Number.isInteger(c.height) || c.height < 100) {
+        errors.push("cover width and height must be integers >= 100.");
+      }
+    }
+
+    if (!Array.isArray(manifest.pages) || manifest.pages.length === 0) {
+      errors.push("pages must be a non-empty array.");
+    } else {
+      let prevPageEnd = 0;
+      manifest.pages.forEach((page, idx) => {
+        const expectedNum = idx + 1;
+        if (page.pageNumber !== expectedNum) errors.push(`Page ${idx} must have pageNumber ${expectedNum}.`);
+        if (!Number.isInteger(page.startTimeMs) || page.startTimeMs < 0) errors.push(`Page ${expectedNum}: invalid startTimeMs.`);
+        if (!Number.isInteger(page.endTimeMs) || page.endTimeMs <= page.startTimeMs) errors.push(`Page ${expectedNum}: endTimeMs must be > startTimeMs.`);
+        if (idx > 0 && page.startTimeMs < prevPageEnd) errors.push(`Page ${expectedNum}: overlaps previous page.`);
+        prevPageEnd = page.endTimeMs;
+
+        if (typeof page.primaryImage !== "string" || !RELATIVE_SAFE_RE.test(page.primaryImage) || !page.primaryImage.startsWith("images/") || !IMAGE_EXT_RE.test(page.primaryImage)) {
+          errors.push(`Page ${expectedNum}: primaryImage must be images/*.webp|png|jpg|jpeg.`);
+        }
+        if (page.secondaryImage !== undefined && (typeof page.secondaryImage !== "string" || !RELATIVE_SAFE_RE.test(page.secondaryImage) || !page.secondaryImage.startsWith("images/") || !IMAGE_EXT_RE.test(page.secondaryImage))) {
+          errors.push(`Page ${expectedNum}: secondaryImage invalid.`);
+        }
+        if (page.swapAtMs !== undefined) {
+          if (!page.secondaryImage) errors.push(`Page ${expectedNum}: swapAtMs requires secondaryImage.`);
+          if (!Number.isInteger(page.swapAtMs) || page.swapAtMs < page.startTimeMs || page.swapAtMs > page.endTimeMs) {
+            errors.push(`Page ${expectedNum}: swapAtMs out of page bounds.`);
+          }
+        }
+        if (!Array.isArray(page.words) || page.words.length === 0) {
+          errors.push(`Page ${expectedNum}: words must be non-empty.`);
+        } else {
+          let prevWordEnd = page.startTimeMs;
+          page.words.forEach((w, wIdx) => {
+            if (typeof w.text !== "string" || !w.text.trim()) errors.push(`Page ${expectedNum} word ${wIdx}: empty text.`);
+            if (!Number.isInteger(w.startMs) || w.startMs < page.startTimeMs || !Number.isInteger(w.endMs) || w.endMs <= w.startMs || w.endMs > page.endTimeMs) {
+              errors.push(`Page ${expectedNum} word ${wIdx}: invalid word timing.`);
+            }
+            if (w.startMs < prevWordEnd) errors.push(`Page ${expectedNum} word ${wIdx}: overlaps previous word.`);
+            prevWordEnd = w.endMs;
+            if (w.sfx !== undefined) {
+              if (!SFX_ID_RE.test(w.sfx.id || "") || !RELATIVE_SAFE_RE.test(w.sfx.file || "") || !w.sfx.file.startsWith("sfx/") || !SFX_EXT_RE.test(w.sfx.file) || !SHA256_RE.test(w.sfx.sha256 || "")) {
+                errors.push(`Page ${expectedNum} word ${wIdx}: invalid sfx descriptor.`);
+              }
+            }
+          });
+        }
+      });
+
+      const lastPageEnd = manifest.pages[manifest.pages.length - 1]?.endTimeMs;
+      if (Number.isInteger(manifest.totalDurationMs) && Number.isInteger(lastPageEnd) && Math.abs(manifest.totalDurationMs - lastPageEnd) > durationToleranceMs) {
+        errors.push(`totalDurationMs (${manifest.totalDurationMs}) diverges from last page endTimeMs (${lastPageEnd}).`);
+      }
+    }
+    return errors;
+  }
+
+  async function buildBundleDraftAndAssets({ forPreviewOnly = false, targetVersion = 1 } = {}) {
+    refreshAllPageSlices();
+    const storyId = document.getElementById("storySlug").value.trim();
+    const title = document.getElementById("storyTitle").value.trim();
+    const language = document.getElementById("storyLanguage").value;
+    const boxes = [...document.querySelectorAll(".page-box")];
+
+    const filesToStage = []; // { bundleRelPath, bytes, sha256, previousRelPath? }
+    const sfxDescriptors = new Map();
+
+    // Cover metadata
+    const coverFile = document.getElementById("coverFile").files[0];
+    let coverMeta;
+    if (coverFile) {
+      const bytes = new Uint8Array(await coverFile.arrayBuffer());
+      const sha = await sha256Hex(bytes);
+      const ext = coverFile.name.split(".").pop().toLowerCase();
+      const rel = `cover.${ext}`;
+      const dims = await getImageDimensions(coverObjectUrl);
+      coverMeta = { file: rel, sha256: sha, sizeBytes: bytes.byteLength, width: dims.width, height: dims.height };
+      const prevCov = remoteAssetMeta.get("cover");
+      filesToStage.push({
+        bundleRelPath: rel,
+        bytes,
+        sha256: sha,
+        previousRelPath: prevCov && prevCov.sha256 === sha ? prevCov.file : undefined
+      });
+    } else if (remoteAssetMeta.has("cover")) {
+      const prev = remoteAssetMeta.get("cover");
+      coverMeta = { file: prev.file, sha256: prev.sha256, sizeBytes: prev.sizeBytes, width: prev.width, height: prev.height };
+      filesToStage.push({ bundleRelPath: prev.file, reuseSha256: prev.sha256, previousRelPath: prev.file });
+    } else {
+      const dummySha = forPreviewOnly ? "0".repeat(64) : "";
+      coverMeta = { file: "cover.webp", sha256: dummySha, sizeBytes: 1, width: 700, height: 1000 };
+    }
+
+    // Narration metadata
+    const audioFile = document.getElementById("audioFile").files[0];
+    let narrationMeta;
+    if (audioFile) {
+      const bytes = new Uint8Array(await audioFile.arrayBuffer());
+      const sha = await sha256Hex(bytes);
+      const ext = audioFile.name.split(".").pop().toLowerCase();
+      const rel = `narration.${ext}`;
+      narrationMeta = { file: rel, sha256: sha, sizeBytes: bytes.byteLength };
+      const prevNar = remoteAssetMeta.get("narration");
+      filesToStage.push({
+        bundleRelPath: rel,
+        bytes,
+        sha256: sha,
+        previousRelPath: prevNar && prevNar.sha256 === sha ? prevNar.file : undefined
+      });
+    } else if (remoteAssetMeta.has("narration")) {
+      const prev = remoteAssetMeta.get("narration");
+      narrationMeta = { file: prev.file, sha256: prev.sha256, sizeBytes: prev.sizeBytes };
+      filesToStage.push({ bundleRelPath: prev.file, reuseSha256: prev.sha256, previousRelPath: prev.file });
+    } else {
+      narrationMeta = { file: "narration.mp3", sha256: forPreviewOnly ? "0".repeat(64) : "", sizeBytes: 1 };
+    }
+
+    // Collect & prepare unique SFX assets once per ID
+    const uniqueSfxIds = new Set();
+    boxes.forEach((box) => {
+      parseWordsWithSfx(box.querySelector(".p-text").value.trim()).forEach((w) => {
+        if (w.sfx) uniqueSfxIds.add(w.sfx);
+      });
+    });
+
+    for (const sfxId of uniqueSfxIds) {
+      const custom = customSfxFiles.get(sfxId);
+      const prevSfx = (editState?.previousManifest?.pages || [])
+        .flatMap((p) => p.words || [])
+        .map((w) => w.sfx)
+        .find((s) => s && s.id === sfxId);
+      if (custom) {
+        const rel = `sfx/${sfxId}.${custom.ext}`;
+        sfxDescriptors.set(sfxId, { id: sfxId, file: rel, sha256: custom.sha256 });
+        filesToStage.push({
+          bundleRelPath: rel,
+          bytes: custom.bytes,
+          sha256: custom.sha256,
+          previousRelPath: prevSfx && prevSfx.sha256 === custom.sha256 ? prevSfx.file : undefined
+        });
+      } else {
+        const prevSfx = (editState?.previousManifest?.pages || [])
+          .flatMap((p) => p.words || [])
+          .map((w) => w.sfx)
+          .find((s) => s && s.id === sfxId);
+
+        const rendered = await renderSynthSfxToWavBlob(sfxId);
+        const rel = `sfx/${sfxId}.wav`;
+        sfxDescriptors.set(sfxId, { id: sfxId, file: rel, sha256: rendered.sha256 });
+        filesToStage.push({
+          bundleRelPath: rel,
+          bytes: rendered.bytes,
+          sha256: rendered.sha256,
+          previousRelPath: prevSfx && prevSfx.sha256 === rendered.sha256 ? prevSfx.file : undefined
+        });
+      }
+    }
+
+    // Build Schema v2 pages
+    const pages = [];
+    for (let idx = 0; idx < boxes.length; idx++) {
+      const box = boxes[idx];
+      const pageNum = idx + 1;
+      const padded = String(pageNum).padStart(3, "0");
+      const pageStart = parseInt(box.querySelector(".p-start-ms").value, 10) || 0;
+      const pageEnd = parseInt(box.querySelector(".p-end-ms").value, 10) || detectedDurationMs;
+
+      const img1File = box.querySelector(".p-img1").files[0];
+      let primaryImage;
+      if (img1File) {
+        const ext1 = img1File.name.split(".").pop().toLowerCase();
+        primaryImage = `images/page_${padded}_a.${ext1}`;
+        const bytes1 = new Uint8Array(await img1File.arrayBuffer());
+        filesToStage.push({ bundleRelPath: primaryImage, bytes: bytes1, sha256: await sha256Hex(bytes1) });
+      } else if (box.dataset.prevPrimaryImage) {
+        primaryImage = box.dataset.prevPrimaryImage;
+        filesToStage.push({ bundleRelPath: primaryImage, previousRelPath: primaryImage });
+      } else {
+        primaryImage = `images/page_${padded}_a.webp`;
+      }
+
+      const img2File = box.querySelector(".p-img2").files[0];
+      let secondaryImage;
+      if (img2File) {
+        const ext2 = img2File.name.split(".").pop().toLowerCase();
+        secondaryImage = `images/page_${padded}_b.${ext2}`;
+        const bytes2 = new Uint8Array(await img2File.arrayBuffer());
+        filesToStage.push({ bundleRelPath: secondaryImage, bytes: bytes2, sha256: await sha256Hex(bytes2) });
+      } else if (box.dataset.prevSecondaryImage) {
+        secondaryImage = box.dataset.prevSecondaryImage;
+        filesToStage.push({ bundleRelPath: secondaryImage, previousRelPath: secondaryImage });
+      }
+
+      const rawSwap = box.querySelector(".p-swap-ms").value.trim();
+      let swapAtMs;
+      if (secondaryImage) {
+        swapAtMs = rawSwap !== "" ? parseInt(rawSwap, 10) : Math.round((pageStart + pageEnd) / 2);
+      }
+
+      const parsedWords = parseWordsWithSfx(box.querySelector(".p-text").value.trim());
+      const imported = Array.isArray(box._importedWords) ? box._importedWords : null;
+      const canReuseImported = imported &&
+        imported.length === parsedWords.length &&
+        imported.every((iw, wi) => iw.text === parsedWords[wi].text && (iw.sfx?.id || null) === (parsedWords[wi].sfx || null));
+
+      const words = canReuseImported
+        ? imported.map((iw) => {
+            const out = { text: iw.text, startMs: iw.startMs, endMs: iw.endMs };
+            const sfxId = iw.sfx?.id || null;
+            if (sfxId && sfxDescriptors.has(sfxId)) out.sfx = sfxDescriptors.get(sfxId);
+            return out;
+          })
+        : computeWeightedWords(parsedWords, pageStart, pageEnd).map((w) => {
+            const out = { text: w.text, startMs: w.startMs, endMs: w.endMs };
+            if (w.sfxId && sfxDescriptors.has(w.sfxId)) out.sfx = sfxDescriptors.get(w.sfxId);
+            return out;
+          });
+
+      const pageObj = {
+        pageNumber: pageNum,
+        startTimeMs: pageStart,
+        endTimeMs: pageEnd,
+        primaryImage,
+        words
+      };
+      if (secondaryImage) {
+        pageObj.secondaryImage = secondaryImage;
+        pageObj.swapAtMs = swapAtMs;
+      }
+      pages.push(pageObj);
+    }
+
+    const totalDurationMs = pages.length > 0 ? Math.max(detectedDurationMs, pages[pages.length - 1].endTimeMs) : detectedDurationMs;
+    const manifest = {
+      schemaVersion: 2,
+      storyId,
+      version: targetVersion,
+      title,
+      language,
+      totalDurationMs,
+      narration: narrationMeta,
+      cover: coverMeta,
+      pages
+    };
+
+    return { manifest, filesToStage };
+  }
+
+  window.previewJson = async () => {
+    const pre = document.getElementById("jsonPreview");
+    const statusBox = document.getElementById("schemaValidationStatus");
+    const nextVersion = editState?.previousManifest?.version ? editState.previousManifest.version + 1 : 1;
+    const { manifest } = await buildBundleDraftAndAssets({ forPreviewOnly: true, targetVersion: nextVersion });
+
+    pre.style.display = "block";
+    pre.textContent = JSON.stringify(manifest, null, 2);
+
+    const errs = validateManifestV2(manifest);
+    statusBox.style.display = "block";
+    if (errs.length === 0) {
+      statusBox.className = "notice-box ok";
+      statusBox.textContent = "✓ البنية متوافقة مبدئياً مع Story JSON Schema v2 (تتحقق البصمات النهائية عند النشر).";
+    } else {
+      statusBox.className = "notice-box warn";
+      statusBox.textContent = "⚠️ ملاحظات التحقق الحالية: " + errs.join(" | ");
+    }
+  };
+
+  // --- Pure 2D Phone Simulator ---
+  window.openLivePreview = async () => {
+    const player = document.getElementById("audioPlayer");
+    if (!player.src) return showToast("اختر الملف الصوتي أولاً لبدء المعاينة الحية", "err");
+
+    getAudioContext();
+    const { manifest } = await buildBundleDraftAndAssets({ forPreviewOnly: true, targetVersion: 1 });
+    activeSimScript = manifest;
+
+    const boxes = [...document.querySelectorAll(".page-box")];
+    const modal = document.getElementById("previewModal");
+    const seekBar = document.getElementById("simSeekBar");
+    const wordsBox = document.getElementById("simWordsBox");
+    wordsBox.style.direction = manifest.language === "ar" ? "rtl" : "ltr";
+    modal.style.display = "flex";
+
+    player.currentTime = 0;
+    player.play();
+    document.getElementById("simPlayBtn").textContent = "⏸";
+
+    let lastRenderedPage = -1;
+    let lastActiveWordIdx = -1;
+    let lastSfxTriggerKey = "";
+    let sfxBannerTimer = null;
+
+    const triggerSfxBanner = (sfxId) => {
+      const banner = document.getElementById("simSfxBanner");
+      banner.textContent = `🔊 SFX: ${sfxId}`;
+      banner.classList.add("visible");
+      clearTimeout(sfxBannerTimer);
+      sfxBannerTimer = setTimeout(() => banner.classList.remove("visible"), 1300);
+    };
+
+    const renderSimFrame = () => {
+      const posMs = player.currentTime * 1000;
+      const durMs = Math.max(detectedDurationMs, (player.duration || 1) * 1000);
+      seekBar.value = Math.round((posMs / durMs) * 1000);
+      document.getElementById("simPlayBtn").textContent = player.paused ? "▶" : "⏸";
+
+      let pIdx = activeSimScript.pages.findIndex((p) => posMs >= p.startTimeMs && posMs < p.endTimeMs);
+      if (pIdx < 0) {
+        pIdx = posMs >= activeSimScript.pages[activeSimScript.pages.length - 1].endTimeMs
+          ? activeSimScript.pages.length - 1
+          : 0;
+      }
+
+      const page = activeSimScript.pages[pIdx];
+      const box = boxes[pIdx];
+
+      if (pIdx !== lastRenderedPage) {
+        lastRenderedPage = pIdx;
+        lastActiveWordIdx = -1;
+
+        const stage = document.getElementById("simPageStage");
+        stage.classList.add("turning");
+        setTimeout(() => stage.classList.remove("turning"), 240);
+
+        document.getElementById("simPageBadge").textContent = `Page ${pIdx + 1} of ${activeSimScript.pages.length}`;
+        document.getElementById("simImg").src = safeUrlOrEmpty(box?.querySelector(".p-prev-1")?.src);
+
+        document.getElementById("simWordsViewport").scrollTop = 0;
+        wordsBox.textContent = "";
+        page.words.forEach((w, wi) => {
+          const span = document.createElement("span");
+          span.className = "sim-word";
+          span.dataset.wi = String(wi);
+          span.textContent = w.text;
+          wordsBox.appendChild(span);
+        });
+      }
+
+      if (page.secondaryImage && page.swapAtMs !== undefined && posMs >= page.swapAtMs) {
+        const img2Src = safeUrlOrEmpty(box?.querySelector(".p-prev-2")?.src);
+        const simImg = document.getElementById("simImg");
+        if (img2Src && simImg.src !== img2Src) simImg.src = img2Src;
+      }
+
+      const wordEls = wordsBox.querySelectorAll(".sim-word");
+      let currentActiveIdx = -1;
+
+      page.words.forEach((w, wi) => {
+        const el = wordEls[wi];
+        if (!el) return;
+        const isActive = posMs >= w.startMs && posMs <= w.endMs;
+        const isSpoken = posMs > w.endMs;
+        el.classList.toggle("active", isActive);
+        el.classList.toggle("spoken", isSpoken);
+        if (isActive) currentActiveIdx = wi;
+      });
+
+      if (currentActiveIdx >= 0 && currentActiveIdx !== lastActiveWordIdx) {
+        lastActiveWordIdx = currentActiveIdx;
+        const activeEl = wordEls[currentActiveIdx];
+        if (activeEl) activeEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
+
+        const activeWordObj = page.words[currentActiveIdx];
+        const sfxKey = `${pIdx}_${currentActiveIdx}`;
+        if (activeWordObj.sfx && sfxKey !== lastSfxTriggerKey && !player.paused) {
+          lastSfxTriggerKey = sfxKey;
+          playSynthSfx(activeWordObj.sfx.id);
+          triggerSfxBanner(activeWordObj.sfx.id);
+        }
+      }
+
+      simAnimFrame = requestAnimationFrame(renderSimFrame);
+    };
+    simAnimFrame = requestAnimationFrame(renderSimFrame);
+  };
+
+  window.toggleSimPlay = () => {
+    const player = document.getElementById("audioPlayer");
+    if (player.paused) player.play(); else player.pause();
+  };
+
+  window.replaySimPage = () => {
+    if (!activeSimScript) return;
+    const player = document.getElementById("audioPlayer");
+    const posMs = player.currentTime * 1000;
+    const pIdx = Math.max(0, activeSimScript.pages.findIndex((p) => posMs >= p.startTimeMs && posMs < p.endTimeMs));
+    player.currentTime = activeSimScript.pages[pIdx].startTimeMs / 1000;
+    player.play();
+  };
+
+  window.seekSimAudio = (val) => {
+    const player = document.getElementById("audioPlayer");
+    const durSec = player.duration || (detectedDurationMs / 1000);
+    player.currentTime = (Number(val) / 1000) * durSec;
+  };
+
+  window.closeLivePreview = () => {
+    document.getElementById("previewModal").style.display = "none";
+    document.getElementById("audioPlayer").pause();
+    if (simAnimFrame) cancelAnimationFrame(simAnimFrame);
+  };
+
+  // --- Atomic Git Data API Publisher with Blob Reuse ---
+  function uint8ToBase64(bytes) {
+    let binary = "";
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+    }
+    return btoa(binary);
+  }
+
+  async function ghApi(owner, repo, token, endpoint, method = "GET", body = null) {
+    const res = await fetch(`https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${endpoint}`, {
+      method,
+      headers: {
+        "Authorization": `Bearer ${token}`,
+        "Accept": "application/vnd.github+json",
+        "Content-Type": "application/json"
+      },
+      body: body ? JSON.stringify(body) : undefined
+    });
+    const text = await res.text();
+    let json = null;
+    try { json = text ? JSON.parse(text) : null; } catch (_) {}
+    if (!res.ok) {
+      throw new Error(`GitHub API ${method} ${endpoint} (${res.status}): ${json?.message || text}`);
+    }
+    return json;
+  }
+
+  async function computeGitBlobSha1(bytes) {
+    const header = new TextEncoder().encode(`blob ${bytes.byteLength}\0`);
+    const combined = new Uint8Array(header.length + bytes.byteLength);
+    combined.set(header, 0);
+    combined.set(bytes, header.length);
+    const digest = await crypto.subtle.digest("SHA-1", combined);
+    return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  }
+
+  async function commitVersionBundleAtomically({ owner, repo, token, storyId, targetVersion, prevVersion, sourceVersionDir, manifest, filesToStage }) {
+    const refData = await ghApi(owner, repo, token, "git/ref/heads/main");
+    const baseCommitSha = refData.object.sha;
+    const commitData = await ghApi(owner, repo, token, `git/commits/${baseCommitSha}`);
+    const baseTreeSha = commitData.tree.sha;
+    const fullTree = await ghApi(owner, repo, token, `git/trees/${baseTreeSha}?recursive=1`);
+
+    const pathToGitBlobSha = new Map();
+    const existingBlobShaSet = new Set();
+    const legacyArtifacts = [];
+    for (const entry of fullTree.tree || []) {
+      if (entry.type === "blob") {
+        pathToGitBlobSha.set(entry.path, { sha: entry.sha, size: entry.size || 0 });
+        existingBlobShaSet.add(entry.sha);
+        if (entry.path.startsWith(`stories/${storyId}/`) && !entry.path.startsWith(`stories/${storyId}/versions/`)) {
+          legacyArtifacts.push(entry.path);
+        }
+      }
+    }
+    if (legacyArtifacts.length > 0) {
+      log(`ℹ️ ملفات قديمة مرصودة في stories/${storyId}/ (لن يُعاد رفعها): ${legacyArtifacts.join(", ")}`);
+    }
+
+    const versionDir = `stories/${storyId}/versions/v${String(targetVersion).padStart(3, "0")}`;
+    const prevVersionDir = sourceVersionDir || (prevVersion ? `stories/${storyId}/versions/v${String(prevVersion).padStart(3, "0")}` : null);
+
+    const treeEntries = [];
+    let reusedCount = 0;
+    let uploadedBytes = 0;
+    let uploadedCount = 0;
+
+    for (const item of filesToStage) {
+      const targetRepoPath = `${versionDir}/${item.bundleRelPath}`;
+      const candidatePrevPath = item.previousRelPath && prevVersionDir ? `${prevVersionDir}/${item.previousRelPath}` : null;
+      const existingPrevBlob = candidatePrevPath ? pathToGitBlobSha.get(candidatePrevPath) : null;
+
+      if (item.bytes) {
+        const localBlobSha = await computeGitBlobSha1(item.bytes);
+        if (existingBlobShaSet.has(localBlobSha)) {
+          treeEntries.push({ path: targetRepoPath, mode: "100644", type: "blob", sha: localBlobSha });
+          reusedCount++;
+          continue;
+        }
+      } else if (existingPrevBlob) {
+        treeEntries.push({ path: targetRepoPath, mode: "100644", type: "blob", sha: existingPrevBlob.sha });
+        reusedCount++;
+        continue;
+      }
+
+      if (!item.bytes) {
+        throw new Error(`تعذر العثور على الملف السابق (${candidatePrevPath || item.bundleRelPath}) في المستودع لإعادة استخدامه؛ يرجى اختيار الملف محلياً.`);
+      }
+
+      const b64 = uint8ToBase64(item.bytes);
+      const blobResp = await ghApi(owner, repo, token, "git/blobs", "POST", { content: b64, encoding: "base64" });
+      existingBlobShaSet.add(blobResp.sha);
+      treeEntries.push({ path: targetRepoPath, mode: "100644", type: "blob", sha: blobResp.sha });
+      uploadedBytes += item.bytes.byteLength;
+      uploadedCount++;
+    }
+
+    const manifestBytes = new TextEncoder().encode(JSON.stringify(manifest, null, 2));
+    const manifestLocalBlobSha = await computeGitBlobSha1(manifestBytes);
+    if (existingBlobShaSet.has(manifestLocalBlobSha)) {
+      treeEntries.push({ path: `${versionDir}/manifest.json`, mode: "100644", type: "blob", sha: manifestLocalBlobSha });
+      reusedCount++;
+    } else {
+      const manifestBlob = await ghApi(owner, repo, token, "git/blobs", "POST", {
+        content: uint8ToBase64(manifestBytes),
+        encoding: "base64"
+      });
+      treeEntries.push({ path: `${versionDir}/manifest.json`, mode: "100644", type: "blob", sha: manifestBlob.sha });
+      uploadedBytes += manifestBytes.byteLength;
+      uploadedCount++;
+    }
+
+    const newTree = await ghApi(owner, repo, token, "git/trees", "POST", {
+      base_tree: baseTreeSha,
+      tree: treeEntries
+    });
+    const newCommit = await ghApi(owner, repo, token, "git/commits", "POST", {
+      message: `Publish ${storyId} v${String(targetVersion).padStart(3, "0")} (Schema v2)`,
+      tree: newTree.sha,
+      parents: [baseCommitSha]
+    });
+    await ghApi(owner, repo, token, "git/refs/heads/main", "PATCH", {
+      sha: newCommit.sha,
+      force: false
+    });
+
+    const rawBase = `https://raw.githubusercontent.com/${owner}/${repo}/main/${versionDir}`;
+    return {
+      commitSha: newCommit.sha,
+      coverUrl: `${rawBase}/${manifest.cover.file}`,
+      manifestUrl: `${rawBase}/manifest.json`,
+      reusedCount,
+      uploadedCount,
+      uploadedBytes
+    };
+  }
+
+  async function commitFirestoreCatalogMetadata({ storyId, existingDoc, title, category, language, coverUrl, manifestUrl, version, pageCount, durationMs, isPublished }) {
+    const docName = `projects/${activeConfig.projectId}/databases/${NAMED_DATABASE_ID}/documents/stories/${storyId}`;
+    const existingFields = existingDoc?.fields || null;
+    const isLegacy = existingFields && isLegacySnakeCaseStory(existingFields);
+
+    if (isLegacy) {
+      const legacyRatingCount = Number(existingFields.ratingCount ?? existingFields.rating_count ?? 0);
+      const legacyRatingSum = Number(existingFields.ratingSum ?? existingFields.rating_sum ?? 0);
+      if (legacyRatingCount > 0 || legacyRatingSum > 0) {
+        throw new Error(`المستند القديم stories/${storyId} يحتوي على تقييمات غير صفرية (ratingCount=${legacyRatingCount}, ratingSum=${legacyRatingSum}). لا يمكن حذفه تلقائياً دون فقدان التقييمات؛ راجع المستند في Firebase Console أولاً.`);
+      }
+      log(`⚠️ تم رصد مستند Legacy v1 في stories/${storyId}. سيتم حذفه واستبداله بمستند Schema v2 نظيف (تجنباً للاحتفاظ بحقول snake_case عبر merge:true).`);
+      await firestoreRestRequest({
+        operation: "DELETE_LEGACY_STORY_BEFORE_V2_CREATE",
+        path: `/stories/${encodeURIComponent(storyId)}`,
+        method: "DELETE"
+      });
+    }
+
+    if (!existingFields || isLegacy) {
+      await firestoreRestRequest({
+        operation: "COMMIT_CREATE_STORY_V2",
+        path: ":commit",
+        method: "POST",
+        body: {
+          writes: [
+            {
+              currentDocument: { exists: false },
+              update: {
+                name: docName,
+                fields: {
+                  title: encodeFirestoreValue(title),
+                  category: encodeFirestoreValue(category),
+                  language: encodeFirestoreValue(language),
+                  coverUrl: encodeFirestoreValue(coverUrl),
+                  manifestUrl: encodeFirestoreValue(manifestUrl),
+                  version: encodeFirestoreValue(version),
+                  pageCount: encodeFirestoreValue(pageCount),
+                  durationMs: encodeFirestoreValue(durationMs),
+                  isPublished: encodeFirestoreValue(isPublished),
+                  ratingSum: encodeFirestoreValue(0),
+                  ratingCount: encodeFirestoreValue(0),
+                  averageRating: { doubleValue: 0.0 }
+                }
+              },
+              updateTransforms: [
+                { fieldPath: "createdAt", setToServerValue: "REQUEST_TIME" },
+                { fieldPath: "updatedAt", setToServerValue: "REQUEST_TIME" }
+              ]
+            }
+          ]
+        }
+      });
+    } else {
+      await firestoreRestRequest({
+        operation: "COMMIT_UPDATE_STORY_V2",
+        path: ":commit",
+        method: "POST",
+        body: {
+          writes: [
+            {
+              currentDocument: { exists: true },
+              updateMask: {
+                fieldPaths: [
+                  "title", "category", "language", "coverUrl", "manifestUrl",
+                  "version", "pageCount", "durationMs", "isPublished"
+                ]
+              },
+              update: {
+                name: docName,
+                fields: {
+                  title: encodeFirestoreValue(title),
+                  category: encodeFirestoreValue(category),
+                  language: encodeFirestoreValue(language),
+                  coverUrl: encodeFirestoreValue(coverUrl),
+                  manifestUrl: encodeFirestoreValue(manifestUrl),
+                  version: encodeFirestoreValue(version),
+                  pageCount: encodeFirestoreValue(pageCount),
+                  durationMs: encodeFirestoreValue(durationMs),
+                  isPublished: encodeFirestoreValue(isPublished)
+                }
+              },
+              updateTransforms: [
+                { fieldPath: "updatedAt", setToServerValue: "REQUEST_TIME" }
+              ]
+            }
+          ]
+        }
+      });
+    }
+  }
+
+  window.retryFirestoreOnly = async () => {
+    if (!pendingFirestoreRetryState) return;
+    const btn = document.getElementById("btnRetryFirestore");
+    btn.disabled = true;
+    try {
+      await commitFirestoreCatalogMetadata(pendingFirestoreRetryState);
+      pendingFirestoreRetryState = null;
+      btn.style.display = "none";
+      log("🎉 نجحت إعادة محاولة تحديث Firestore دون إعادة رفع أي ملفات!");
+      showToast("تم تحديث كتالوج Firestore بنجاح", "ok");
+      await loadPublishedStories();
+    } catch (e) {
+      showToast("فشل تحديث Firestore: " + e.message, "err");
+    } finally {
+      btn.disabled = false;
+    }
+  };
+
+  window.publishStory = async () => {
+    const btn = document.getElementById("btnPublish");
+    try {
+      if (!auth?.currentUser) throw new Error("يرجى تسجيل الدخول بحساب Google أولاً.");
+      if (!adminVerified) {
+        const ok = await verifyAdminAccess(auth.currentUser);
+        if (!ok) throw new Error(`الحساب غير مصرح له بالنشر في القاعدة ${NAMED_DATABASE_ID}.`);
+      }
+
+      const owner = document.getElementById("ghOwner").value.trim();
+      const repo = document.getElementById("ghRepo").value.trim();
+      const token = githubPatMemory || document.getElementById("ghToken").value.trim();
+      githubPatMemory = token;
+
+      const storyId = document.getElementById("storySlug").value.trim();
+      const title = document.getElementById("storyTitle").value.trim();
+      const category = document.getElementById("storyCategory").value;
+      const language = document.getElementById("storyLanguage").value;
+      const isPublished = document.getElementById("storyIsPublished").checked;
+
+      if (!owner || !repo || !token) throw new Error("أدخل بيانات GitHub (بما فيها PAT في الذاكرة) قبل النشر.");
+      if (!SLUG_RE.test(storyId)) throw new Error("معرّف القصة (storyId) يجب أن يكون أحرفاً صغيرة وأرقاماً و _ فقط.");
+      if (needsTimingReview) throw new Error("تغيّر الصوت الرئيسي: اضغط '✓ تم مراجعة التوقيت' بعد التحقق من الفواصل.");
+
+      const coverFile = document.getElementById("coverFile").files[0];
+      if (!coverFile && !remoteAssetMeta.has("cover")) {
+        throw new Error("اختر صورة الغلاف أولاً.");
+      }
+
+      const audioFile = document.getElementById("audioFile").files[0];
+      if (audioFile && !NARRATION_EXT_RE.test(audioFile.name)) {
+        throw new Error("ملف الصوت الرئيسي يجب أن يكون بصيغة MP3 أو M4A أو OGG أو AAC حسب Schema v2.");
+      }
+      if (!audioFile && !remoteAssetMeta.has("narration")) {
+        throw new Error("اختر ملف السرد الصوتي الرئيسي (MP3 / M4A / OGG / AAC).");
+      }
+
+      const boxes = [...document.querySelectorAll(".page-box")];
+      if (boxes.length === 0) throw new Error("أضف صفحة واحدة على الأقل.");
+      for (let i = 0; i < boxes.length; i++) {
+        const f1 = boxes[i].querySelector(".p-img1").files[0];
+        if (!f1 && !boxes[i].dataset.prevPrimaryImage) {
+          throw new Error(`اختر الصورة الأساسية للصفحة ${i + 1}.`);
+        }
+      }
+
+      btn.disabled = true;
+      setProgress(10);
+
+      // Step 1: Check existing Firestore document (determines version & legacy migration)
+      let existingDoc = null;
+      try {
+        const rawDoc = await firestoreRestRequest({
+          operation: "GET_STORY_PREFLIGHT",
+          path: `/stories/${encodeURIComponent(storyId)}`,
+          method: "GET"
+        });
+        existingDoc = decodeFirestoreDoc(rawDoc);
+      } catch (e) {
+        if (e.httpStatus !== 404) throw e;
+      }
+
+      const existingIsLegacy = existingDoc && isLegacySnakeCaseStory(existingDoc.fields);
+      const prevVersion = existingDoc && !existingIsLegacy && Number.isInteger(existingDoc.fields.version)
+        ? existingDoc.fields.version
+        : null;
+      const targetVersion = prevVersion ? prevVersion + 1 : 1;
+
+      setProgress(25);
+
+      // Step 2: Build Schema v2 manifest + SHA-256 hashes + preflight validate
+      const { manifest, filesToStage } = await buildBundleDraftAndAssets({
+        forPreviewOnly: false,
+        targetVersion
+      });
+      const validationErrors = validateManifestV2(manifest);
+      if (validationErrors.length > 0) {
+        throw new Error(`فشل التحقق من Schema v2:\n- ${validationErrors.join("\n- ")}`);
+      }
+      log(`✓ اجتاز manifest.json التحقق من Schema v2 (v${String(targetVersion).padStart(3, "0")})`);
+      setProgress(45);
+
+      const sourceVersionDir = editState?.previousManifest
+        ? `stories/${editState.slug}/versions/v${String(editState.previousManifest.version).padStart(3, "0")}`
+        : null;
+
+      // Step 3: Single Atomic Git Data API commit (reusing unchanged blobs)
+      const gitResult = await commitVersionBundleAtomically({
+        owner, repo, token, storyId, targetVersion, prevVersion, sourceVersionDir, manifest, filesToStage
+      });
+      log(
+        `✓ التزام ذري على GitHub (commit=${gitResult.commitSha.slice(0, 8)}): ` +
+        `تم رفع ${gitResult.uploadedCount} ملفات (${(gitResult.uploadedBytes / 1024).toFixed(1)} KB)، ` +
+        `وإعادة استخدام ${gitResult.reusedCount} blobs غير معدلة`
+      );
+      setProgress(78);
+
+      // Step 4: Firestore Named DB Catalog Update ONLY after CDN commit succeeds
+      const firestoreArgs = {
+        storyId,
+        existingDoc,
+        title,
+        category,
+        language,
+        coverUrl: gitResult.coverUrl,
+        manifestUrl: gitResult.manifestUrl,
+        version: targetVersion,
+        pageCount: manifest.pages.length,
+        durationMs: manifest.totalDurationMs,
+        isPublished
+      };
+
+      try {
+        await commitFirestoreCatalogMetadata(firestoreArgs);
+        pendingFirestoreRetryState = null;
+        document.getElementById("btnRetryFirestore").style.display = "none";
+      } catch (fsErr) {
+        pendingFirestoreRetryState = firestoreArgs;
+        document.getElementById("btnRetryFirestore").style.display = "inline-flex";
+        throw new Error(`تم حفظ حزمة GitHub (${gitResult.commitSha.slice(0, 8)}) لكن فشل تحديث Firestore. يمكنك إعادة محاولة Firestore فقط دون إعادة رفع الملفات. التفاصيل: ${fsErr.message}`);
+      }
+
+      setProgress(100);
+      log(`🎉 تم النشر بالكامل في القاعدة ${NAMED_DATABASE_ID} (stories/${storyId} → v${String(targetVersion).padStart(3, "0")})`);
+      showToast("🎉 تم نشر القصة وتحديث الكتالوج بنجاح!", "ok");
+      await loadPublishedStories();
+      setTimeout(() => setProgress(0), 2000);
+    } catch (e) {
+      setProgress(0);
+      log("❌ " + e.message);
+      showToast(e.message, "err");
+    } finally {
+      btn.disabled = false;
+    }
+  };
+
+  window.addEventListener("DOMContentLoaded", () => {
+    // Scrub any legacy plaintext GitHub token persisted by older Studio versions
+    localStorage.removeItem("sm_gh_token");
+
+    document.getElementById("ghOwner").value = localStorage.getItem("sm_gh_owner") || "Mina990";
+    document.getElementById("ghRepo").value = localStorage.getItem("sm_gh_repo") || "storymotion-cdn";
+    updateGhBadge();
+
+    document.getElementById("pagesContainer").addEventListener("click", (e) => {
+      const sfxBtn = e.target.closest(".sfx-pill-btn");
+      if (sfxBtn) {
+        const sfxName = sfxBtn.dataset.sfx;
+        playSynthSfx(sfxName, sfxBtn);
+        showToast(`🔊 تشغيل مؤثر: ${sfxName}`, "ok");
+      }
+    });
+
+    bindDropzone(
+      document.getElementById("coverDropzone"),
+      document.getElementById("coverFile"),
+      handleCoverSelect
+    );
+    initWaveformInteractions();
+
+    const savedCfg = localStorage.getItem("sm_fb_cfg");
+    if (savedCfg) {
+      try {
+        document.getElementById("fbConfigRaw").value = savedCfg;
+        bootFirebase(JSON.parse(savedCfg));
+      } catch (_) {}
+    }
+    loadDemoTemplate();
+    drawMasterWaveform();
+  });
+</script>
+</body>
+</html>
