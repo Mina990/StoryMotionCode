@@ -1269,21 +1269,27 @@
         const right = document.createElement("div");
         right.className = "row";
 
-        // Keep publisher controls available. Firestore Security Rules
-        // remain the authority for whether an edit or delete is permitted.
-        const editBtn = document.createElement("button");
-        editBtn.type = "button";
-        editBtn.className = "secondary tiny";
-        editBtn.textContent = isLegacy ? "ترحيل وتعديل" : "تعديل";
-        editBtn.addEventListener("click", () => editStory(slug, f));
+        // Published-only fallback is intentionally read-only.
+        if (usedPublishedFallback) {
+          const readOnlyBadge = document.createElement("span");
+          readOnlyBadge.className = "badge";
+          readOnlyBadge.textContent = "عرض فقط";
+          right.appendChild(readOnlyBadge);
+        } else {
+          const editBtn = document.createElement("button");
+          editBtn.type = "button";
+          editBtn.className = "secondary tiny";
+          editBtn.textContent = isLegacy ? "ترحيل وتعديل" : "تعديل";
+          editBtn.addEventListener("click", () => editStory(slug, f));
 
-        const delBtn = document.createElement("button");
-        delBtn.type = "button";
-        delBtn.className = "danger tiny";
-        delBtn.textContent = "حذف";
-        delBtn.addEventListener("click", () => deleteStory(slug));
+          const delBtn = document.createElement("button");
+          delBtn.type = "button";
+          delBtn.className = "danger tiny";
+          delBtn.textContent = "حذف";
+          delBtn.addEventListener("click", () => deleteStory(slug));
 
-        right.append(editBtn, delBtn);
+          right.append(editBtn, delBtn);
+        }
         rowDiv.append(left, right);
         listEl.appendChild(rowDiv);
       });
