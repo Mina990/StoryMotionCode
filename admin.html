@@ -510,7 +510,7 @@
 
 <script type="module">
   import { initializeApp, getApps } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
-  import { getAuth, signInWithPopup, signOut, GoogleAuthProvider, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
+  import { getAuth, signInWithPopup, signOut, GoogleAuthProvider, onAuthStateChanged, getIdTokenResult } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
 
   const EXPECTED_PROJECT_ID = "storymotion-1d8cb";
   const NAMED_DATABASE_ID = "ai-studio-android-storymot-65b8753a-4916-4fea-ac52-592a6599b2c3";
@@ -969,56 +969,82 @@
       return false;
     }
 
-    const email = (user.email || "").toLowerCase();
-    if (email !== AUTHORIZED_PUBLISHER_EMAIL || !user.emailVerified) {
-      gateBadge.textContent = "Admin: حساب غير مخول";
-      gateBadge.className = "badge err";
-      renderPublisherDiagnostic(
-        false,
-        "رفض صلاحية الناشر",
-        `الحساب الحالي (${user.email || "unknown"}, emailVerified=${user.emailVerified}) غير مطابق للناشر الوحيد المعتمد (${AUTHORIZED_PUBLISHER_EMAIL}).`
-      );
-      log(`❌ [Authorization] op=VERIFY_ADMIN | db=${NAMED_DATABASE_ID} | uid=${user.uid} | email=${user.email} | emailVerified=${user.emailVerified}`);
-      return false;
-    }
-
     try {
+      // Read the actual claims used by Firestore Security Rules.
+      const tokenResult = await getIdTokenResult(user, true);
+      const claims = tokenResult.claims || {};
+      const tokenEmail = typeof claims.email === "string" ? claims.email : "";
+      const tokenEmailVerified = claims.email_verified === true;
+      const authEmail = user.email || "";
+
+      if (
+        authEmail !== AUTHORIZED_PUBLISHER_EMAIL ||
+        !user.emailVerified ||
+        tokenEmail !== AUTHORIZED_PUBLISHER_EMAIL ||
+        !tokenEmailVerified
+      ) {
+        gateBadge.textContent = "Admin: بيانات رمز الدخول غير مطابقة";
+        gateBadge.className = "badge err";
+        const details =
+          "Auth email=" + authEmail +
+          " | token.email=" + tokenEmail +
+          " | user.emailVerified=" + user.emailVerified +
+          " | token.email_verified=" + tokenEmailVerified;
+        renderPublisherDiagnostic(
+          false,
+          "رفض صلاحية الناشر",
+          "يجب أن تتطابق بيانات المستخدم وclaims حرفياً مع البريد المعتمد. " + details
+        );
+        log("❌ [Authorization] op=VERIFY_ADMIN | db=" + NAMED_DATABASE_ID + " | uid=" + user.uid + " | " + details);
+        return false;
+      }
+
       const adminDoc = await firestoreRestRequest({
         operation: "GET_ADMIN_ALLOWLIST",
-        path: `/admins/${encodeURIComponent(user.uid)}`,
+        path: "/admins/" + encodeURIComponent(user.uid),
         method: "GET"
       });
       const decoded = decodeFirestoreDoc(adminDoc);
-      const docEmail = (decoded.fields.email || "").toLowerCase();
+      const docEmail = typeof decoded.fields.email === "string" ? decoded.fields.email : "";
+
+      // Rules compare this value case-sensitively; do not lowercase it here.
       if (docEmail !== AUTHORIZED_PUBLISHER_EMAIL) {
         gateBadge.textContent = "Admin: بريد /admins غير متطابق";
         gateBadge.className = "badge err";
         renderPublisherDiagnostic(
           false,
           "عدم تطابق مستند الصلاحيات",
-          `المستند admins/${user.uid} في القاعدة ${NAMED_DATABASE_ID} يحتوي email="${decoded.fields.email || ""}" بدلاً من ${AUTHORIZED_PUBLISHER_EMAIL}.`
+          "المستند admins/" + user.uid + " يحتوي email=\"" + docEmail +
+          "\"، بينما قواعد Firestore تتطلب التطابق الحرفي مع " +
+          AUTHORIZED_PUBLISHER_EMAIL + "."
         );
+        log("❌ [Authorization] op=VERIFY_ADMIN_DOC | uid=" + user.uid + " | storedEmail=" + docEmail);
         return false;
       }
 
       adminVerified = true;
-      gateBadge.textContent = `Admin: مصرح (${user.email})`;
+      gateBadge.textContent = "Admin: مصرح (" + authEmail + ")";
       gateBadge.className = "badge ok";
       renderPublisherDiagnostic(
         true,
-        "✓ تم التحقق من صلاحية الناشر الوحيد",
-        `UID: ${user.uid} | Email: ${user.email} | Database: ${NAMED_DATABASE_ID}`
+        "✓ تم التحقق من الناشر وclaims ووثيقة /admins",
+        "UID: " + user.uid + " | Email claim: " + tokenEmail +
+        " | email_verified: true | Database: " + NAMED_DATABASE_ID
       );
-      log(`✓ تم التحقق من /admins/${user.uid} بنجاح في القاعدة ${NAMED_DATABASE_ID}`);
+      log("✓ تم التحقق حرفياً من token claims ووثيقة /admins/" + user.uid +
+          " في القاعدة " + NAMED_DATABASE_ID);
       return true;
     } catch (e) {
-      gateBadge.textContent = "Admin: غير مفعل في /admins";
+      gateBadge.textContent = "Admin: تعذر التحقق";
       gateBadge.className = "badge err";
       renderPublisherDiagnostic(
         false,
-        "تعذر التحقق من مستند /admins/{uid}",
-        `أنشئ المستند admins/${user.uid} داخل القاعدة ${NAMED_DATABASE_ID} بالحقول { email: "${AUTHORIZED_PUBLISHER_EMAIL}", createdAt: <ServerTimestamp> }. السبب: ${e.message}`
+        "تعذر التحقق من token claims أو مستند /admins/{uid}",
+        "تأكد من وجود admins/" + user.uid + " داخل القاعدة " + NAMED_DATABASE_ID +
+        ' بالحقول { email: "' + AUTHORIZED_PUBLISHER_EMAIL +
+        '", createdAt: <ServerTimestamp> }. السبب: ' + e.message
       );
+      log("❌ [Authorization] op=VERIFY_ADMIN | uid=" + user.uid + " | " + e.message);
       return false;
     }
   }
