@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { validateManifestV2 } from "./validate-story-bundle.mjs";
+import { validateManifestV2, computePageTimingFingerprint } from "./validate-story-bundle.mjs";
 
 const FIXTURES_DIR = path.resolve("schema/fixtures");
 
@@ -104,7 +104,14 @@ test("accepts optional hybrid SFX fields (offsetMs, onsetTrimMs, gain, sfxEvents
       status: "APPROVED",
       method: "manual_word_editor",
       algorithmVersion: "sm-provenance-v1",
-      sourceFingerprint: "f".repeat(64),
+      sourceFingerprint: computePageTimingFingerprint({
+        algorithmVersion: "sm-provenance-v1",
+        narrationSha256: manifest.narration.sha256,
+        pageNumber: p.pageNumber,
+        pageStartMs: p.startTimeMs,
+        pageEndMs: p.endTimeMs,
+        words: p.words,
+      }),
       approvedAt: "2026-11-29T15:00:00Z",
       approvedBy: "PHA14vbeWyQHeUWPArrnNoDTBYq1",
     })),
@@ -150,4 +157,37 @@ test("rejects ESTIMATED timingProvenance, narrationSha256 mismatch, out-of-bound
   assert.ok(errors.some((e) => e.includes("duplicate eventId")));
   assert.ok(errors.some((e) => e.includes("narrationSha256 does not match")));
   assert.ok(errors.some((e) => e.includes("status must be IMPORTED or APPROVED")));
+  assert.ok(errors.some((e) => e.includes("untrusted method")));
+});
+
+test("rejects word-anchored vs sfxEvents eventId collisions, unsupported algorithmVersion, and tampered sourceFingerprint", () => {
+  const manifest = loadFixture("valid_en_story_v2.json");
+  const word3Sfx = manifest.pages[0].words[3].sfx;
+  manifest.sfxEvents = [
+    {
+      eventId: `w_p1_w3_${word3Sfx.id}`,
+      id: word3Sfx.id,
+      file: word3Sfx.file,
+      sha256: word3Sfx.sha256,
+      startMs: 500,
+    },
+  ];
+  manifest.timingProvenance = {
+    schemaVersion: 1,
+    algorithmVersion: "sm-provenance-v99",
+    narrationSha256: manifest.narration.sha256,
+    pages: manifest.pages.map((p) => ({
+      pageNumber: p.pageNumber,
+      status: "APPROVED",
+      method: "manual_word_editor",
+      algorithmVersion: "sm-provenance-v1",
+      sourceFingerprint: "a".repeat(64),
+      approvedAt: "2026-11-29T15:00:00Z",
+    })),
+  };
+  const errors = validateManifestV2(manifest);
+  assert.ok(errors.some((e) => e.includes("collides with generated word-anchored SFX eventId")));
+  assert.ok(errors.some((e) => e.includes("is not supported")));
+  assert.ok(errors.some((e) => e.includes("unsupported or mismatched algorithmVersion")));
+  assert.ok(errors.some((e) => e.includes("sourceFingerprint mismatch")));
 });

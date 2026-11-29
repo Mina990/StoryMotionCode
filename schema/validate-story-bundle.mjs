@@ -4,6 +4,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import crypto from "node:crypto";
 
 const SLUG_RE = /^[a-z0-9]+(?:_[a-z0-9]+)*$/;
 const SFX_ID_RE = /^[a-z0-9_\-]+$/;
@@ -12,6 +13,35 @@ const RELATIVE_SAFE_RE = /^(?!\/)(?!.*\.\.)[a-zA-Z0-9_\-/]+\.[a-zA-Z0-9]+$/;
 const AUDIO_EXT_RE = /\.(mp3|m4a|ogg|aac)$/i;
 const SFX_EXT_RE = /\.(mp3|ogg|wav|m4a)$/i;
 const IMAGE_EXT_RE = /\.(webp|png|jpg|jpeg)$/i;
+const SUPPORTED_ALGORITHM_VERSIONS = new Set(["sm-provenance-v1"]);
+const VERIFIED_PROVENANCE_METHODS = new Set(["imported_json", "manual_word_editor", "interactive_tapper"]);
+
+export function wordSfxEventId(pageNumber, wordIndex, sfxId) {
+  return `w_p${pageNumber}_w${wordIndex}_${sfxId}`;
+}
+
+export function computePageTimingFingerprint({
+  algorithmVersion = "sm-provenance-v1",
+  narrationSha256,
+  pageNumber = 1,
+  pageStartMs,
+  pageEndMs,
+  words = []
+}) {
+  const canonical = JSON.stringify({
+    algorithmVersion: String(algorithmVersion || "sm-provenance-v1"),
+    narrationSha256: String(narrationSha256 || "").toLowerCase(),
+    pageNumber: Math.round(Number(pageNumber) || 1),
+    pageStartMs: Math.round(Number(pageStartMs) || 0),
+    pageEndMs: Math.round(Number(pageEndMs) || 0),
+    words: (words || []).map((w) => ({
+      text: String(w.text || "").trim(),
+      startMs: Math.round(Number(w.startMs) || 0),
+      endMs: Math.round(Number(w.endMs) || 0)
+    }))
+  });
+  return crypto.createHash("sha256").update(canonical, "utf8").digest("hex");
+}
 
 export function validateManifestV2(manifest, { durationToleranceMs = 1500 } = {}) {
   const errors = [];
@@ -74,6 +104,7 @@ export function validateManifestV2(manifest, { durationToleranceMs = 1500 } = {}
   }
 
   // Pages & Words
+  const wordEventIds = new Set();
   if (!Array.isArray(manifest.pages) || manifest.pages.length === 0) {
     errors.push("pages must be a non-empty array.");
   } else {
@@ -175,6 +206,7 @@ export function validateManifestV2(manifest, { durationToleranceMs = 1500 } = {}
             ) {
               errors.push(`Page ${expectedNum} word ${wIdx}: invalid sfx descriptor.`);
             } else {
+              wordEventIds.add(wordSfxEventId(expectedNum, wIdx, w.sfx.id));
               if (w.sfx.offsetMs !== undefined) {
                 if (!Number.isInteger(w.sfx.offsetMs) || w.sfx.offsetMs < -60000 || w.sfx.offsetMs > 60000) {
                   errors.push(`Page ${expectedNum} word ${wIdx}: sfx.offsetMs must be an integer in [-60000, 60000].`);
@@ -211,7 +243,7 @@ export function validateManifestV2(manifest, { durationToleranceMs = 1500 } = {}
     if (!Array.isArray(manifest.sfxEvents)) {
       errors.push("sfxEvents must be an array when provided.");
     } else {
-      const seenEventIds = new Set();
+      const seenEventIds = new Set(wordEventIds);
       manifest.sfxEvents.forEach((evt, eIdx) => {
         if (!evt || typeof evt !== "object" || Array.isArray(evt)) {
           errors.push(`sfxEvents[${eIdx}] must be an object.`);
@@ -219,6 +251,8 @@ export function validateManifestV2(manifest, { durationToleranceMs = 1500 } = {}
         }
         if (typeof evt.eventId !== "string" || evt.eventId.length === 0 || evt.eventId.length > 96 || !/^[a-zA-Z0-9_\-]+$/.test(evt.eventId)) {
           errors.push(`sfxEvents[${eIdx}]: invalid eventId.`);
+        } else if (wordEventIds.has(evt.eventId)) {
+          errors.push(`sfxEvents[${eIdx}]: eventId '${evt.eventId}' collides with generated word-anchored SFX eventId.`);
         } else if (seenEventIds.has(evt.eventId)) {
           errors.push(`sfxEvents[${eIdx}]: duplicate eventId '${evt.eventId}'.`);
         } else {
@@ -253,7 +287,9 @@ export function validateManifestV2(manifest, { durationToleranceMs = 1500 } = {}
       errors.push("timingProvenance must be an object when provided.");
     } else {
       if (tp.schemaVersion !== 1) errors.push("timingProvenance.schemaVersion must be 1.");
-      if (typeof tp.algorithmVersion !== "string" || !tp.algorithmVersion.trim()) errors.push("timingProvenance.algorithmVersion is required.");
+      if (!SUPPORTED_ALGORITHM_VERSIONS.has(tp.algorithmVersion)) {
+        errors.push(`timingProvenance.algorithmVersion '${tp.algorithmVersion || ""}' is not supported.`);
+      }
       if (typeof tp.narrationSha256 !== "string" || !SHA256_RE.test(tp.narrationSha256)) {
         errors.push("timingProvenance.narrationSha256 must be 64 lowercase hex chars.");
       } else if (n && typeof n.sha256 === "string" && tp.narrationSha256 !== n.sha256) {
@@ -272,10 +308,27 @@ export function validateManifestV2(manifest, { durationToleranceMs = 1500 } = {}
           if (!["IMPORTED", "APPROVED"].includes(pp.status)) {
             errors.push(`timingProvenance.pages[${idx}]: status must be IMPORTED or APPROVED (got ${pp.status}).`);
           }
-          if (typeof pp.method !== "string" || !pp.method.trim()) errors.push(`timingProvenance.pages[${idx}]: method is required.`);
-          if (typeof pp.algorithmVersion !== "string" || !pp.algorithmVersion.trim()) errors.push(`timingProvenance.pages[${idx}]: algorithmVersion is required.`);
+          if (!VERIFIED_PROVENANCE_METHODS.has(pp.method)) {
+            errors.push(`timingProvenance.pages[${idx}]: untrusted method '${pp.method || ""}'.`);
+          }
+          if (!SUPPORTED_ALGORITHM_VERSIONS.has(pp.algorithmVersion) || pp.algorithmVersion !== tp.algorithmVersion) {
+            errors.push(`timingProvenance.pages[${idx}]: unsupported or mismatched algorithmVersion '${pp.algorithmVersion || ""}'.`);
+          }
           if (typeof pp.sourceFingerprint !== "string" || !SHA256_RE.test(pp.sourceFingerprint)) {
             errors.push(`timingProvenance.pages[${idx}]: sourceFingerprint must be 64 lowercase hex chars.`);
+          } else if (Array.isArray(manifest.pages) && manifest.pages[idx] && SHA256_RE.test(tp.narrationSha256 || "")) {
+            const page = manifest.pages[idx];
+            const expectedFp = computePageTimingFingerprint({
+              algorithmVersion: pp.algorithmVersion,
+              narrationSha256: tp.narrationSha256,
+              pageNumber: expectedNum,
+              pageStartMs: page.startTimeMs,
+              pageEndMs: page.endTimeMs,
+              words: page.words || []
+            });
+            if (pp.sourceFingerprint !== expectedFp) {
+              errors.push(`timingProvenance.pages[${idx}]: sourceFingerprint mismatch (timing or page identity tampered).`);
+            }
           }
           if (typeof pp.approvedAt !== "string" || pp.approvedAt.length < 10) {
             errors.push(`timingProvenance.pages[${idx}]: approvedAt ISO timestamp is required.`);

@@ -44,7 +44,9 @@ async function loadStudioCoreFromAdminHtml() {
       AUTHORIZED_PUBLISHER_UID,
       TIMING_STATUS,
       TIMING_ALGORITHM_VERSION,
+      SUPPORTED_TIMING_ALGORITHM_VERSIONS,
       PROVENANCE_METHODS,
+      VERIFIED_PROVENANCE_METHODS,
       PREVIEW_STATES,
       STORY_CLASSIFICATION,
       sanitizeLogText,
@@ -62,8 +64,11 @@ async function loadStudioCoreFromAdminHtml() {
       base64ToUint8,
       parseWordsWithSfx,
       computeWeightedWords,
+      wordSfxEventId,
       computePageTimingFingerprint,
       evaluateLoadedPageProvenance,
+      verifyManifestTimingProvenance,
+      fetchAndVerifyRemoteAudioBytes,
       normalizeManifestSfxEvents,
       estimateAudioOnsetMs,
       createPreviewScheduler,
@@ -1526,7 +1531,7 @@ test("12. Strict JWT claim check (no uid fallback) & catalog maxPages truncation
   assert.ok(truncatedRes.warningLabel);
 });
 
-test("13. Explicit timing provenance & narration SHA-256 fingerprint prevent silent ESTIMATED->IMPORTED promotion", async () => {
+test("13. Explicit timing provenance rejects untrusted methods, unsupported algorithms, and pageNumber mismatches", async () => {
   const core = await loadStudioCoreFromAdminHtml();
   const narSha = "a".repeat(64);
   const page = {
@@ -1546,9 +1551,10 @@ test("13. Explicit timing provenance & narration SHA-256 fingerprint prevent sil
   assert.equal(noProv.verified, false);
   assert.equal(noProv.timingStatus, core.TIMING_STATUS.ESTIMATED);
 
-  // Valid fingerprint verifies cleanly
+  // Valid fingerprint with pageNumber identity verifies cleanly
   const fp = await core.computePageTimingFingerprint({
     narrationSha256: narSha,
+    pageNumber: 1,
     pageStartMs: page.startTimeMs,
     pageEndMs: page.endTimeMs,
     words: page.words
@@ -1565,6 +1571,56 @@ test("13. Explicit timing provenance & narration SHA-256 fingerprint prevent sil
   const okEval = await core.evaluateLoadedPageProvenance({ page, pageProvenance: prov, narrationSha256: narSha });
   assert.equal(okEval.verified, true);
   assert.equal(okEval.timingStatus, core.TIMING_STATUS.APPROVED);
+
+  // Untrusted method (weighted_estimate) MUST be rejected even with matching SHA-256
+  const estMethodFp = await core.computePageTimingFingerprint({
+    narrationSha256: narSha,
+    pageNumber: 1,
+    pageStartMs: page.startTimeMs,
+    pageEndMs: page.endTimeMs,
+    words: page.words,
+    algorithmVersion: core.TIMING_ALGORITHM_VERSION
+  });
+  const untrustedMethodEval = await core.evaluateLoadedPageProvenance({
+    page,
+    pageProvenance: { ...prov, method: core.PROVENANCE_METHODS.ESTIMATED, sourceFingerprint: estMethodFp },
+    narrationSha256: narSha
+  });
+  assert.equal(untrustedMethodEval.verified, false);
+  assert.match(untrustedMethodEval.reason, /^untrusted_method:/);
+
+  // Unsupported algorithmVersion MUST be rejected even if fingerprint uses that string
+  const unknownAlgoFp = await core.computePageTimingFingerprint({
+    narrationSha256: narSha,
+    pageNumber: 1,
+    pageStartMs: page.startTimeMs,
+    pageEndMs: page.endTimeMs,
+    words: page.words,
+    algorithmVersion: "sm-provenance-v99"
+  });
+  const badAlgoEval = await core.evaluateLoadedPageProvenance({
+    page,
+    pageProvenance: { ...prov, algorithmVersion: "sm-provenance-v99", sourceFingerprint: unknownAlgoFp },
+    narrationSha256: narSha
+  });
+  assert.equal(badAlgoEval.verified, false);
+  assert.match(badAlgoEval.reason, /^unsupported_algorithm:/);
+
+  // Page identity mismatch (page 2 provenance placed on page 1) MUST be rejected
+  const page2Fp = await core.computePageTimingFingerprint({
+    narrationSha256: narSha,
+    pageNumber: 2,
+    pageStartMs: page.startTimeMs,
+    pageEndMs: page.endTimeMs,
+    words: page.words
+  });
+  const swappedPageEval = await core.evaluateLoadedPageProvenance({
+    page,
+    pageProvenance: { ...prov, pageNumber: 2, sourceFingerprint: page2Fp },
+    narrationSha256: narSha
+  });
+  assert.equal(swappedPageEval.verified, false);
+  assert.match(swappedPageEval.reason, /^page_number_mismatch:/);
 
   // Narration audio change invalidates provenance
   const changedAudio = await core.evaluateLoadedPageProvenance({ page, pageProvenance: prov, narrationSha256: "b".repeat(64) });
@@ -1585,23 +1641,38 @@ test("13. Explicit timing provenance & narration SHA-256 fingerprint prevent sil
   assert.equal(gateErrs.length, 1);
 });
 
-test("14. Hybrid SFX (@offsetMs + sfxEvents + onsetTrimMs + gain), onset detector, & Schema v2 validation", async () => {
+test("14. Hybrid SFX (@offsetMs*gain round-trip + sfxEvents + onsetTrimMs), unified eventId collision rejection, & Schema v2 verification", async () => {
   const core = await loadStudioCoreFromAdminHtml();
 
-  const parsed = core.parseWordsWithSfx("The [sfx:wind@-300]wind [sfx:footsteps@+250]echoed.");
+  // Verify word-anchored @offsetMs and *gain parse & preserve across weighted + imported alignment
+  const parsed = core.parseWordsWithSfx("The [sfx:wind@-300*0.65]wind [sfx:footsteps@+250]echoed.");
   assert.equal(parsed.length, 3);
   assert.equal(parsed[1].sfx, "wind");
   assert.equal(parsed[1].sfxOffsetMs, -300);
+  assert.equal(parsed[1].sfxGain, 0.65);
   assert.equal(parsed[2].sfx, "footsteps");
   assert.equal(parsed[2].sfxOffsetMs, 250);
+  assert.equal(parsed[2].sfxGain, undefined);
+
+  const weighted = core.computeWeightedWords(parsed, 0, 3000);
+  assert.equal(weighted[1].sfxGain, 0.65);
+
+  const imported = core.applyImportedWordTimings(parsed, 0, 3000, [
+    { text: "The", startMs: 0, endMs: 400 },
+    { text: "wind", startMs: 400, endMs: 1200 },
+    { text: "echoed.", startMs: 1200, endMs: 3000 }
+  ]);
+  assert.equal(imported.ok, true);
+  assert.equal(imported.words[1].sfxOffsetMs, -300);
+  assert.equal(imported.words[1].sfxGain, 0.65);
 
   const narSha = "c".repeat(64);
   const wordsP1 = [
     { text: "The", startMs: 0, endMs: 400 },
-    { text: "wind", startMs: 400, endMs: 1200, sfx: { id: "wind", file: "sfx/wind.wav", sha256: "d".repeat(64), offsetMs: -250, onsetTrimMs: 60, gain: 0.9 } },
-    { text: "howled.", startMs: 1200, endMs: 3000 }
+    { text: "wind", startMs: 400, endMs: 1200, sfx: { id: "wind", file: "sfx/wind.wav", sha256: "d".repeat(64), offsetMs: -300, onsetTrimMs: 60, gain: 0.65 } },
+    { text: "echoed.", startMs: 1200, endMs: 3000 }
   ];
-  const fp1 = await core.computePageTimingFingerprint({ narrationSha256: narSha, pageStartMs: 0, pageEndMs: 3000, words: wordsP1 });
+  const fp1 = await core.computePageTimingFingerprint({ narrationSha256: narSha, pageNumber: 1, pageStartMs: 0, pageEndMs: 3000, words: wordsP1 });
 
   const manifest = {
     schemaVersion: 2,
@@ -1636,19 +1707,41 @@ test("14. Hybrid SFX (@offsetMs + sfxEvents + onsetTrimMs + gain), onset detecto
   };
 
   assert.deepEqual(core.validateManifestV2(manifest), []);
+  assert.deepEqual(await core.verifyManifestTimingProvenance(manifest), []);
   assert.deepEqual(canonicalValidateManifestV2(manifest), []);
+
+  // Reopen reconstruction (matching editStory tag formatting) -> re-parse -> rebuild preserves gain & offsetMs
+  const reconstructedText = manifest.pages[0].words.map((w) => {
+    if (!w.sfx?.id) return w.text;
+    const off = Number.isInteger(w.sfx.offsetMs) && w.sfx.offsetMs !== 0 ? `@${w.sfx.offsetMs > 0 ? `+${w.sfx.offsetMs}` : w.sfx.offsetMs}` : "";
+    const gainPart = typeof w.sfx.gain === "number" && w.sfx.gain !== 1 ? `*${w.sfx.gain}` : "";
+    return `[sfx:${w.sfx.id}${off}${gainPart}]${w.text}`;
+  }).join(" ");
+  assert.equal(reconstructedText, "The [sfx:wind@-300*0.65]wind echoed.");
+  const reparsed = core.parseWordsWithSfx(reconstructedText);
+  assert.equal(reparsed[1].sfxOffsetMs, -300);
+  assert.equal(reparsed[1].sfxGain, 0.65);
 
   const timeline = core.normalizeManifestSfxEvents(manifest);
   assert.equal(timeline.length, 2);
-  // Word wind triggerMs=150 (400 - 250), onsetTrimMs=60 -> effectiveStartMs=90
   assert.equal(timeline[0].sfxId, "wind");
-  assert.equal(timeline[0].triggerMs, 150);
-  assert.equal(timeline[0].effectiveStartMs, 90);
-  assert.equal(timeline[0].gain, 0.9);
-  // Timeline thunder startMs=1100, onsetTrimMs=40 -> effectiveStartMs=1060
+  assert.equal(timeline[0].triggerMs, 100);
+  assert.equal(timeline[0].effectiveStartMs, 40);
+  assert.equal(timeline[0].gain, 0.65);
   assert.equal(timeline[1].sfxId, "thunder");
   assert.equal(timeline[1].effectiveStartMs, 1060);
   assert.equal(timeline[1].gain, 1.2);
+
+  // Unified eventId namespace: sfxEvents entry colliding with generated word eventId MUST fail validation & normalization
+  const collidingManifest = {
+    ...manifest,
+    sfxEvents: [
+      { eventId: core.wordSfxEventId(1, 1, "wind"), id: "thunder", file: "sfx/thunder.wav", sha256: "f".repeat(64), startMs: 1100 }
+    ]
+  };
+  assert.ok(core.validateManifestV2(collidingManifest).some((e) => e.includes("collides with generated word-anchored SFX eventId")));
+  assert.ok(canonicalValidateManifestV2(collidingManifest).some((e) => e.includes("collides with generated word-anchored SFX eventId")));
+  assert.throws(() => core.normalizeManifestSfxEvents(collidingManifest), /Colliding or duplicate SFX eventId/);
 
   // Leading silence onset detector test (100ms of silence at 1000Hz then loud impulse)
   const samples = new Float32Array(500);
@@ -1656,7 +1749,9 @@ test("14. Hybrid SFX (@offsetMs + sfxEvents + onsetTrimMs + gain), onset detecto
   assert.equal(core.estimateAudioOnsetMs(samples, 1000), 100);
 });
 
-test("15. AudioBuffer look-ahead scheduler precision (< 50 ms), overlaps, pause/resume, forward/backward seek, & replay", async () => {
+test("15. Deterministic look-ahead scheduler state machine (mocked clock mapping, overlaps, pause/resume, forward/backward seek, & replay)", async () => {
+  // Note: Exercises pure scheduler timestamp arithmetic & state transitions with mocked clocks;
+  // real browser <audio> vs Web Audio output drift requires live browser telemetry.
   const core = await loadStudioCoreFromAdminHtml();
 
   const scheduledCalls = [];
@@ -1705,7 +1800,7 @@ test("15. AudioBuffer look-ahead scheduler precision (< 50 ms), overlaps, pause/
     stopAllFn: () => { stopCalls++; }
   });
 
-  // 15a. At posMs=410ms (ctx=10.0s, rate=1.0), wind (500ms) is inside 120ms look-ahead -> scheduled for 10.090s (error = 0ms)
+  // 15a. At posMs=410ms (ctx=10.0s, rate=1.0), wind (500ms) is inside 120ms look-ahead -> mapped targetCtxTimeSec=10.090s
   const hit1 = scheduler.onTick({ posMs: 410, ctxTimeSec: 10.0, playbackRate: 1.0, isPlaying: true });
   assert.equal(hit1.length, 1);
   assert.equal(hit1[0].sfxId, "wind");
@@ -1714,7 +1809,6 @@ test("15. AudioBuffer look-ahead scheduler precision (< 50 ms), overlaps, pause/
   // 15b. Overlapping cues at 4300ms (footsteps 4500-200=4300 AND overlap_rain 4300) at 1.25x playback rate
   const hitOverlap = scheduler.onTick({ posMs: 4220, ctxTimeSec: 20.0, playbackRate: 1.25, isPlaying: true });
   assert.equal(hitOverlap.length, 2);
-  // deltaMs=80ms at 1.25x => 80 / (1000 * 1.25) = 0.064s -> targetCtxTimeSec = 20.064s
   assert.ok(Math.abs(hitOverlap[0].targetCtxTimeSec - 20.064) < 0.001);
   assert.ok(Math.abs(hitOverlap[1].targetCtxTimeSec - 20.064) < 0.001);
 
@@ -1737,6 +1831,58 @@ test("15. AudioBuffer look-ahead scheduler precision (< 50 ms), overlaps, pause/
   const afterReplay = scheduler.onTick({ posMs: 400, ctxTimeSec: 50.0, playbackRate: 1.0, isPlaying: true });
   assert.equal(afterReplay.length, 1);
   assert.equal(afterReplay[0].sfxId, "wind");
+});
+
+test("16. Remote SFX & narration SHA-256 verification fails closed before decodeAudioData", async () => {
+  const core = await loadStudioCoreFromAdminHtml();
+  const validBytes = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x24, 0x00, 0x00, 0x00]);
+  const validSha = sha256Hex(validBytes);
+  const tamperedBytes = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x99, 0x00, 0x00, 0x00]);
+
+  const mockFetch = async (url) => {
+    if (url.includes("tampered")) {
+      return new Response(tamperedBytes, { status: 200 });
+    }
+    return new Response(validBytes, { status: 200 });
+  };
+
+  // Matching SHA-256 returns verified bytes
+  const verified = await core.fetchAndVerifyRemoteAudioBytes({
+    url: "https://raw.githubusercontent.com/Mina990/storymotion-cdn/main/stories/s1/versions/v001/sfx/wind.wav",
+    expectedSha256: validSha,
+    label: "SFX wind",
+    fetchImpl: mockFetch
+  });
+  assert.deepEqual(verified, validBytes);
+
+  // Tampered payload rejects before decodeAudioData
+  await assert.rejects(
+    () => core.fetchAndVerifyRemoteAudioBytes({
+      url: "https://raw.githubusercontent.com/Mina990/storymotion-cdn/main/stories/s1/versions/v001/sfx/tampered.wav",
+      expectedSha256: validSha,
+      label: "SFX tampered",
+      fetchImpl: mockFetch
+    }),
+    /فشل التحقق من سلامة SHA-256/
+  );
+
+  // Missing expectedSha256 or non-https URL rejects
+  await assert.rejects(
+    () => core.fetchAndVerifyRemoteAudioBytes({
+      url: "http://insecure.example/wind.wav",
+      expectedSha256: validSha,
+      fetchImpl: mockFetch
+    }),
+    /https:\/\//
+  );
+  await assert.rejects(
+    () => core.fetchAndVerifyRemoteAudioBytes({
+      url: "https://raw.githubusercontent.com/Mina990/storymotion-cdn/main/stories/s1/versions/v001/sfx/wind.wav",
+      expectedSha256: "",
+      fetchImpl: mockFetch
+    }),
+    /SHA-256/
+  );
 });
 
 

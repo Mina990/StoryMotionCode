@@ -256,8 +256,7 @@
         },
         "algorithmVersion": {
           "type": "string",
-          "minLength": 1,
-          "maxLength": 64
+          "enum": ["sm-provenance-v1"]
         },
         "narrationSha256": {
           "type": "string",
@@ -288,13 +287,11 @@
               },
               "method": {
                 "type": "string",
-                "minLength": 1,
-                "maxLength": 64
+                "enum": ["imported_json", "manual_word_editor", "interactive_tapper"]
               },
               "algorithmVersion": {
                 "type": "string",
-                "minLength": 1,
-                "maxLength": 64
+                "enum": ["sm-provenance-v1"]
               },
               "sourceFingerprint": {
                 "type": "string",

@@ -3,6 +3,7 @@ package com.storymotion.app.model
 import com.squareup.moshi.JsonClass
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
+import java.security.MessageDigest
 import kotlin.math.abs
 
 @JsonClass(generateAdapter = true)
@@ -130,6 +131,63 @@ object StoryManifestValidator {
     private val SFX_EXT_REGEX = Regex(".*\\.(mp3|ogg|wav|m4a)$", RegexOption.IGNORE_CASE)
     private val IMAGE_EXT_REGEX = Regex(".*\\.(webp|png|jpg|jpeg)$", RegexOption.IGNORE_CASE)
     private val SUPPORTED_LANGUAGES = setOf("en", "ar")
+    private val SUPPORTED_ALGORITHM_VERSIONS = setOf("sm-provenance-v1")
+    private val VERIFIED_PROVENANCE_METHODS = setOf("imported_json", "manual_word_editor", "interactive_tapper")
+
+    fun wordSfxEventId(pageNumber: Int, wordIndex: Int, sfxId: String): String =
+        "w_p${pageNumber}_w${wordIndex}_$sfxId"
+
+    fun computePageTimingFingerprint(
+        algorithmVersion: String = "sm-provenance-v1",
+        narrationSha256: String,
+        pageNumber: Int,
+        pageStartMs: Long,
+        pageEndMs: Long,
+        words: List<ManifestWord>
+    ): String {
+        val sb = StringBuilder(256)
+        sb.append("{\"algorithmVersion\":")
+        appendJsonString(sb, algorithmVersion)
+        sb.append(",\"narrationSha256\":")
+        appendJsonString(sb, narrationSha256.lowercase())
+        sb.append(",\"pageNumber\":").append(pageNumber)
+        sb.append(",\"pageStartMs\":").append(pageStartMs)
+        sb.append(",\"pageEndMs\":").append(pageEndMs)
+        sb.append(",\"words\":[")
+        words.forEachIndexed { idx, w ->
+            if (idx > 0) sb.append(',')
+            sb.append("{\"text\":")
+            appendJsonString(sb, w.text.trim())
+            sb.append(",\"startMs\":").append(w.startMs)
+            sb.append(",\"endMs\":").append(w.endMs)
+            sb.append('}')
+        }
+        sb.append("]}")
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(sb.toString().toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { b -> "%02x".format(b.toInt() and 0xff) }
+    }
+
+    private fun appendJsonString(sb: StringBuilder, value: String) {
+        sb.append('"')
+        for (ch in value) {
+            when (ch) {
+                '"' -> sb.append("\\\"")
+                '\\' -> sb.append("\\\\")
+                '\b' -> sb.append("\\b")
+                '\u000C' -> sb.append("\\f")
+                '\n' -> sb.append("\\n")
+                '\r' -> sb.append("\\r")
+                '\t' -> sb.append("\\t")
+                else -> if (ch.code < 0x20) {
+                    sb.append("\\u%04x".format(ch.code))
+                } else {
+                    sb.append(ch)
+                }
+            }
+        }
+        sb.append('"')
+    }
 
     fun validate(
         manifest: StoryManifestV2,
@@ -178,6 +236,7 @@ object StoryManifestValidator {
             return errors
         }
 
+        val wordEventIds = mutableSetOf<String>()
         var prevPageEnd = 0L
         manifest.pages.forEachIndexed { index, page ->
             val expectedNum = index + 1
@@ -245,6 +304,7 @@ object StoryManifestValidator {
                         ) {
                             errors += "Page $expectedNum word $wIndex has invalid sfx descriptor"
                         } else {
+                            wordEventIds += wordSfxEventId(expectedNum, wIndex, sfx.id)
                             sfx.offsetMs?.let { offsetMs ->
                                 if (offsetMs !in -60_000L..60_000L) {
                                     errors += "Page $expectedNum word $wIndex sfx.offsetMs out of range"
@@ -277,10 +337,12 @@ object StoryManifestValidator {
         }
 
         manifest.sfxEvents?.let { events ->
-            val seenIds = mutableSetOf<String>()
+            val seenIds = wordEventIds.toMutableSet()
             events.forEachIndexed { eIdx, evt ->
                 if (evt.eventId.isBlank() || evt.eventId.length > 96 || !SFX_ID_REGEX.matches(evt.eventId)) {
                     errors += "sfxEvents[$eIdx] has invalid eventId"
+                } else if (evt.eventId in wordEventIds) {
+                    errors += "sfxEvents[$eIdx] eventId ${evt.eventId} collides with generated word-anchored SFX eventId"
                 } else if (!seenIds.add(evt.eventId)) {
                     errors += "sfxEvents[$eIdx] duplicates eventId ${evt.eventId}"
                 }
@@ -311,7 +373,9 @@ object StoryManifestValidator {
 
         manifest.timingProvenance?.let { tp ->
             if (tp.schemaVersion != 1) errors += "timingProvenance.schemaVersion must be 1"
-            if (tp.algorithmVersion.isBlank()) errors += "timingProvenance.algorithmVersion is required"
+            if (tp.algorithmVersion !in SUPPORTED_ALGORITHM_VERSIONS) {
+                errors += "timingProvenance.algorithmVersion '${tp.algorithmVersion}' is not supported"
+            }
             if (!SHA256_REGEX.matches(tp.narrationSha256)) {
                 errors += "timingProvenance.narrationSha256 must be 64 hex chars"
             } else if (tp.narrationSha256 != manifest.narration.sha256) {
@@ -322,13 +386,32 @@ object StoryManifestValidator {
             } else {
                 tp.pages.forEachIndexed { idx, pp ->
                     val expectedNum = idx + 1
+                    val page = manifest.pages[idx]
                     if (pp.pageNumber != expectedNum) errors += "timingProvenance.pages[$idx] expected pageNumber $expectedNum"
                     if (pp.status !in setOf("IMPORTED", "APPROVED")) {
                         errors += "timingProvenance.pages[$idx] status must be IMPORTED or APPROVED"
                     }
-                    if (pp.method.isBlank()) errors += "timingProvenance.pages[$idx] method is required"
-                    if (pp.algorithmVersion.isBlank()) errors += "timingProvenance.pages[$idx] algorithmVersion is required"
-                    if (!SHA256_REGEX.matches(pp.sourceFingerprint)) errors += "timingProvenance.pages[$idx] sourceFingerprint invalid"
+                    if (pp.method !in VERIFIED_PROVENANCE_METHODS) {
+                        errors += "timingProvenance.pages[$idx] untrusted method '${pp.method}'"
+                    }
+                    if (pp.algorithmVersion !in SUPPORTED_ALGORITHM_VERSIONS || pp.algorithmVersion != tp.algorithmVersion) {
+                        errors += "timingProvenance.pages[$idx] unsupported or mismatched algorithmVersion '${pp.algorithmVersion}'"
+                    }
+                    if (!SHA256_REGEX.matches(pp.sourceFingerprint)) {
+                        errors += "timingProvenance.pages[$idx] sourceFingerprint invalid"
+                    } else if (SHA256_REGEX.matches(tp.narrationSha256)) {
+                        val expectedFp = computePageTimingFingerprint(
+                            algorithmVersion = pp.algorithmVersion,
+                            narrationSha256 = tp.narrationSha256,
+                            pageNumber = expectedNum,
+                            pageStartMs = page.startTimeMs,
+                            pageEndMs = page.endTimeMs,
+                            words = page.words
+                        )
+                        if (pp.sourceFingerprint != expectedFp) {
+                            errors += "timingProvenance.pages[$idx] sourceFingerprint mismatch"
+                        }
+                    }
                     if (pp.approvedAt.length < 10) errors += "timingProvenance.pages[$idx] approvedAt invalid"
                 }
             }

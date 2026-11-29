@@ -569,6 +569,7 @@
   });
 
   const TIMING_ALGORITHM_VERSION = "sm-provenance-v1";
+  const SUPPORTED_TIMING_ALGORITHM_VERSIONS = Object.freeze([TIMING_ALGORITHM_VERSION]);
 
   const PROVENANCE_METHODS = Object.freeze({
     ESTIMATED: "weighted_estimate",
@@ -577,6 +578,12 @@
     INTERACTIVE_TAPPER: "interactive_tapper",
     LEGACY_UNVERIFIED: "legacy_unverified"
   });
+
+  const VERIFIED_PROVENANCE_METHODS = Object.freeze([
+    PROVENANCE_METHODS.IMPORTED_JSON,
+    PROVENANCE_METHODS.MANUAL_EDITOR,
+    PROVENANCE_METHODS.INTERACTIVE_TAPPER
+  ]);
 
   const PREVIEW_STATES = Object.freeze({
     IDLE: "IDLE",
@@ -781,25 +788,32 @@
   }
 
   function parseWordsWithSfx(rawText) {
-    const normalized = String(rawText || "").replace(/\[sfx:([a-zA-Z0-9_\-]+(?:@[+-]?\d+)?)\]\s*/gi, "[sfx:$1]");
+    const tagPattern = "\\[sfx:([a-zA-Z0-9_\\-]+(?:@[+-]?\\d+)?(?:\\*\\d+(?:\\.\\d+)?)?)\\]";
+    const normalized = String(rawText || "").replace(new RegExp(`${tagPattern}\\s*`, "gi"), "[sfx:$1]");
     const rawTokens = normalized.split(/\s+/).filter(Boolean);
     const result = [];
     let pending = null;
 
     const parseTagSpec = (spec) => {
-      const m = String(spec || "").match(/^([a-zA-Z0-9_\-]+)(?:@([+-]?\d+))?$/);
+      const m = String(spec || "").match(/^([a-zA-Z0-9_\-]+)(?:@([+-]?\d+))?(?:\*(\d+(?:\.\d+)?))?$/);
       if (!m) return null;
       const offsetMs = m[2] !== undefined ? parseInt(m[2], 10) : 0;
+      const rawGain = m[3] !== undefined ? Number(m[3]) : 1;
+      const gain = Number.isFinite(rawGain) ? Math.round(Math.max(0, Math.min(2, rawGain)) * 1000) / 1000 : 1;
       return {
         sfx: m[1].toLowerCase(),
-        offsetMs: Number.isInteger(offsetMs) ? Math.max(-60000, Math.min(60000, offsetMs)) : 0
+        offsetMs: Number.isInteger(offsetMs) ? Math.max(-60000, Math.min(60000, offsetMs)) : 0,
+        gain
       };
     };
 
+    const soloRe = new RegExp(`^${tagPattern}$`, "i");
+    const attachedRe = new RegExp(`^${tagPattern}(.+)$`, "i");
+
     for (const tok of rawTokens) {
-      const soloTag = tok.match(/^\[sfx:([a-zA-Z0-9_\-]+(?:@[+-]?\d+)?)\]$/i);
+      const soloTag = tok.match(soloRe);
       if (soloTag) { pending = parseTagSpec(soloTag[1]); continue; }
-      const attachedTag = tok.match(/^\[sfx:([a-zA-Z0-9_\-]+(?:@[+-]?\d+)?)\](.+)$/i);
+      const attachedTag = tok.match(attachedRe);
       if (attachedTag) {
         const spec = parseTagSpec(attachedTag[1]);
         const cleaned = attachedTag[2].replace(/\[.*?\]/g, "");
@@ -807,7 +821,8 @@
           result.push({
             text: cleaned,
             sfx: spec?.sfx || null,
-            ...(spec && spec.offsetMs !== 0 ? { sfxOffsetMs: spec.offsetMs } : {})
+            ...(spec && spec.offsetMs !== 0 ? { sfxOffsetMs: spec.offsetMs } : {}),
+            ...(spec && spec.gain !== 1 ? { sfxGain: spec.gain } : {})
           });
         }
         pending = null;
@@ -817,7 +832,8 @@
           result.push({
             text: cleaned,
             sfx: pending?.sfx || null,
-            ...(pending && pending.offsetMs !== 0 ? { sfxOffsetMs: pending.offsetMs } : {})
+            ...(pending && pending.offsetMs !== 0 ? { sfxOffsetMs: pending.offsetMs } : {}),
+            ...(pending && pending.gain !== 1 ? { sfxGain: pending.gain } : {})
           });
         }
         pending = null;
@@ -854,13 +870,19 @@
         startMs: wStart,
         endMs: wEnd,
         sfxId: w.sfx || null,
-        ...(w.sfxOffsetMs ? { sfxOffsetMs: w.sfxOffsetMs } : {})
+        ...(w.sfxOffsetMs ? { sfxOffsetMs: w.sfxOffsetMs } : {}),
+        ...(typeof w.sfxGain === "number" && w.sfxGain !== 1 ? { sfxGain: w.sfxGain } : {})
       };
     });
   }
 
+  function wordSfxEventId(pageNumber, wordIndex, sfxId) {
+    return `w_p${pageNumber}_w${wordIndex}_${sfxId}`;
+  }
+
   async function computePageTimingFingerprint({
     narrationSha256,
+    pageNumber = 1,
     pageStartMs,
     pageEndMs,
     words,
@@ -869,6 +891,7 @@
     const canonical = JSON.stringify({
       algorithmVersion: String(algorithmVersion || TIMING_ALGORITHM_VERSION),
       narrationSha256: String(narrationSha256 || "").toLowerCase(),
+      pageNumber: Math.round(Number(pageNumber) || 1),
       pageStartMs: Math.round(Number(pageStartMs) || 0),
       pageEndMs: Math.round(Number(pageEndMs) || 0),
       words: (words || []).map((w) => ({
@@ -902,6 +925,38 @@
         provenance: null
       };
     }
+    if (!VERIFIED_PROVENANCE_METHODS.includes(pageProvenance.method)) {
+      return {
+        timingStatus: TIMING_STATUS.ESTIMATED,
+        verified: false,
+        reason: `untrusted_method:${pageProvenance.method || "missing"}`,
+        provenance: null
+      };
+    }
+    if (!SUPPORTED_TIMING_ALGORITHM_VERSIONS.includes(pageProvenance.algorithmVersion)) {
+      return {
+        timingStatus: TIMING_STATUS.ESTIMATED,
+        verified: false,
+        reason: `unsupported_algorithm:${pageProvenance.algorithmVersion || "missing"}`,
+        provenance: null
+      };
+    }
+    if (!Number.isInteger(pageProvenance.pageNumber) || pageProvenance.pageNumber < 1) {
+      return {
+        timingStatus: TIMING_STATUS.ESTIMATED,
+        verified: false,
+        reason: "invalid_provenance_page_number",
+        provenance: null
+      };
+    }
+    if (Number.isInteger(page?.pageNumber) && pageProvenance.pageNumber !== page.pageNumber) {
+      return {
+        timingStatus: TIMING_STATUS.ESTIMATED,
+        verified: false,
+        reason: `page_number_mismatch:${pageProvenance.pageNumber}!=${page.pageNumber}`,
+        provenance: null
+      };
+    }
     if (!narrationSha256 || !SHA256_RE.test(narrationSha256)) {
       return {
         timingStatus: TIMING_STATUS.ESTIMATED,
@@ -910,12 +965,21 @@
         provenance: null
       };
     }
+    if (pageProvenance.narrationSha256 && pageProvenance.narrationSha256 !== narrationSha256) {
+      return {
+        timingStatus: TIMING_STATUS.ESTIMATED,
+        verified: false,
+        reason: "narration_sha_mismatch",
+        provenance: null
+      };
+    }
     const expectedFp = await computePageTimingFingerprint({
       narrationSha256,
+      pageNumber: Number.isInteger(page?.pageNumber) ? page.pageNumber : pageProvenance.pageNumber,
       pageStartMs: page.startTimeMs,
       pageEndMs: page.endTimeMs,
       words: page.words || [],
-      algorithmVersion: pageProvenance.algorithmVersion || TIMING_ALGORITHM_VERSION
+      algorithmVersion: pageProvenance.algorithmVersion
     });
     if (expectedFp !== pageProvenance.sourceFingerprint) {
       return {
@@ -937,6 +1001,64 @@
     };
   }
 
+  async function verifyManifestTimingProvenance(manifest) {
+    const errors = [];
+    const tp = manifest?.timingProvenance;
+    if (tp === undefined) return errors;
+    if (!tp || typeof tp !== "object") return ["timingProvenance must be an object."];
+    if (!SUPPORTED_TIMING_ALGORITHM_VERSIONS.includes(tp.algorithmVersion)) {
+      errors.push(`Unsupported timingProvenance.algorithmVersion '${tp.algorithmVersion}'.`);
+    }
+    const narSha = manifest?.narration?.sha256 || "";
+    if (!SHA256_RE.test(narSha) || tp.narrationSha256 !== narSha) {
+      errors.push("timingProvenance.narrationSha256 does not match narration.sha256.");
+    }
+    if (!Array.isArray(tp.pages) || !Array.isArray(manifest?.pages) || tp.pages.length !== manifest.pages.length) {
+      errors.push("timingProvenance.pages length must match manifest.pages length.");
+      return errors;
+    }
+    for (let i = 0; i < manifest.pages.length; i++) {
+      const page = manifest.pages[i];
+      const pp = tp.pages[i];
+      if (pp?.algorithmVersion !== tp.algorithmVersion) {
+        errors.push(`timingProvenance.pages[${i}].algorithmVersion (${pp?.algorithmVersion}) does not match root algorithmVersion (${tp.algorithmVersion}).`);
+        continue;
+      }
+      const res = await evaluateLoadedPageProvenance({ page, pageProvenance: pp, narrationSha256: narSha });
+      if (!res.verified) {
+        errors.push(`timingProvenance.pages[${i}] failed verification (${res.reason}).`);
+      }
+    }
+    return errors;
+  }
+
+  async function fetchAndVerifyRemoteAudioBytes({
+    url,
+    expectedSha256,
+    label = "audio",
+    fetchImpl = fetch
+  }) {
+    const safeUrl = safeUrlOrEmpty(url);
+    if (!safeUrl || !safeUrl.startsWith("https://")) {
+      throw new Error(`رابط ${label} غير آمن أو غير صالح (يجب أن يبدأ بـ https://).`);
+    }
+    if (!SHA256_RE.test(expectedSha256 || "")) {
+      throw new Error(`بصمة SHA-256 المتوقعة لملف ${label} مفقودة أو غير صالحة.`);
+    }
+    const resp = await fetchImpl(safeUrl);
+    if (!resp.ok) {
+      throw new Error(`تعذر جلب ${label} عن بُعد (HTTP ${resp.status}).`);
+    }
+    const bytes = new Uint8Array(await resp.arrayBuffer());
+    const actualSha = await sha256HexBytes(bytes);
+    if (actualSha !== expectedSha256) {
+      throw new Error(
+        `فشل التحقق من سلامة SHA-256 لملف ${label}: المتوقع ${expectedSha256.slice(0, 12)}... والمستلم ${actualSha.slice(0, 12)}...`
+      );
+    }
+    return bytes;
+  }
+
   function normalizeManifestSfxEvents(manifest) {
     if (!manifest || !Array.isArray(manifest.pages)) return [];
     const totalDur = Number.isInteger(manifest.totalDurationMs) ? manifest.totalDurationMs : Number.MAX_SAFE_INTEGER;
@@ -951,7 +1073,7 @@
         const gain = typeof w.sfx.gain === "number" && Number.isFinite(w.sfx.gain) ? Math.max(0, Math.min(2, w.sfx.gain)) : 1;
         const triggerMs = Math.max(0, Math.min(totalDur, (Number(w.startMs) || 0) + offsetMs));
         const effectiveStartMs = Math.max(0, triggerMs - onsetTrimMs);
-        const eventId = `w_p${pageNum}_w${wIdx}_${w.sfx.id}`;
+        const eventId = wordSfxEventId(pageNum, wIdx, w.sfx.id);
         eventsById.set(eventId, {
           eventId,
           sourceType: "word",
@@ -971,6 +1093,9 @@
 
     (manifest.sfxEvents || []).forEach((evt) => {
       if (!evt || !evt.eventId || !evt.id) return;
+      if (eventsById.has(evt.eventId)) {
+        throw new Error(`Colliding or duplicate SFX eventId '${evt.eventId}' across normalized timeline.`);
+      }
       const onsetTrimMs = Number.isInteger(evt.onsetTrimMs) ? Math.max(0, evt.onsetTrimMs) : 0;
       const gain = typeof evt.gain === "number" && Number.isFinite(evt.gain) ? Math.max(0, Math.min(2, evt.gain)) : 1;
       const triggerMs = Math.max(0, Math.min(totalDur, Number(evt.startMs) || 0));
@@ -1115,7 +1240,8 @@
         startMs,
         endMs,
         ...(expected.sfx ? { sfxId: expected.sfx } : {}),
-        ...(expected.sfxOffsetMs ? { sfxOffsetMs: expected.sfxOffsetMs } : {})
+        ...(expected.sfxOffsetMs ? { sfxOffsetMs: expected.sfxOffsetMs } : {}),
+        ...(typeof expected.sfxGain === "number" && expected.sfxGain !== 1 ? { sfxGain: expected.sfxGain } : {})
       });
     }
 
@@ -1184,6 +1310,7 @@
       }
     }
 
+    const wordEventIds = new Set();
     if (!Array.isArray(manifest.pages) || manifest.pages.length === 0) {
       errors.push("pages must be a non-empty array.");
     } else {
@@ -1223,6 +1350,7 @@
               if (!SFX_ID_RE.test(w.sfx.id || "") || !RELATIVE_SAFE_RE.test(w.sfx.file || "") || !w.sfx.file.startsWith("sfx/") || !SFX_EXT_RE.test(w.sfx.file) || !SHA256_RE.test(w.sfx.sha256 || "")) {
                 errors.push(`Page ${expectedNum} word ${wIdx}: invalid sfx descriptor.`);
               } else {
+                wordEventIds.add(wordSfxEventId(expectedNum, wIdx, w.sfx.id));
                 if (w.sfx.offsetMs !== undefined) {
                   if (!Number.isInteger(w.sfx.offsetMs) || w.sfx.offsetMs < -60000 || w.sfx.offsetMs > 60000) {
                     errors.push(`Page ${expectedNum} word ${wIdx}: sfx.offsetMs invalid.`);
@@ -1255,7 +1383,7 @@
       if (!Array.isArray(manifest.sfxEvents)) {
         errors.push("sfxEvents must be an array when provided.");
       } else {
-        const seenEventIds = new Set();
+        const seenEventIds = new Set(wordEventIds);
         manifest.sfxEvents.forEach((evt, eIdx) => {
           if (!evt || typeof evt !== "object") {
             errors.push(`sfxEvents[${eIdx}] must be an object.`);
@@ -1263,6 +1391,8 @@
           }
           if (!evt.eventId || typeof evt.eventId !== "string" || !/^[a-zA-Z0-9_\-]+$/.test(evt.eventId) || evt.eventId.length > 96) {
             errors.push(`sfxEvents[${eIdx}]: invalid eventId.`);
+          } else if (wordEventIds.has(evt.eventId)) {
+            errors.push(`sfxEvents[${eIdx}]: eventId '${evt.eventId}' collides with generated word-anchored SFX eventId.`);
           } else if (seenEventIds.has(evt.eventId)) {
             errors.push(`sfxEvents[${eIdx}]: duplicate eventId '${evt.eventId}'.`);
           } else {
@@ -1293,7 +1423,9 @@
         errors.push("timingProvenance must be an object when provided.");
       } else {
         if (tp.schemaVersion !== 1) errors.push("timingProvenance.schemaVersion must be 1.");
-        if (!tp.algorithmVersion || typeof tp.algorithmVersion !== "string") errors.push("timingProvenance.algorithmVersion is required.");
+        if (!SUPPORTED_TIMING_ALGORITHM_VERSIONS.includes(tp.algorithmVersion)) {
+          errors.push(`timingProvenance.algorithmVersion '${tp.algorithmVersion || ""}' is not supported.`);
+        }
         if (!SHA256_RE.test(tp.narrationSha256 || "")) errors.push("timingProvenance.narrationSha256 invalid.");
         else if (n?.sha256 && tp.narrationSha256 !== n.sha256) errors.push("timingProvenance.narrationSha256 does not match narration.sha256.");
         if (!Array.isArray(tp.pages) || (Array.isArray(manifest.pages) && tp.pages.length !== manifest.pages.length)) {
@@ -1302,8 +1434,12 @@
           tp.pages.forEach((pp, idx) => {
             if (pp?.pageNumber !== idx + 1) errors.push(`timingProvenance.pages[${idx}]: invalid pageNumber.`);
             if (!["IMPORTED", "APPROVED"].includes(pp?.status)) errors.push(`timingProvenance.pages[${idx}]: status must be IMPORTED or APPROVED.`);
-            if (!pp?.method || typeof pp.method !== "string") errors.push(`timingProvenance.pages[${idx}]: method is required.`);
-            if (!pp?.algorithmVersion || typeof pp.algorithmVersion !== "string") errors.push(`timingProvenance.pages[${idx}]: algorithmVersion is required.`);
+            if (!VERIFIED_PROVENANCE_METHODS.includes(pp?.method)) {
+              errors.push(`timingProvenance.pages[${idx}]: untrusted method '${pp?.method || ""}'.`);
+            }
+            if (!SUPPORTED_TIMING_ALGORITHM_VERSIONS.includes(pp?.algorithmVersion) || pp?.algorithmVersion !== tp.algorithmVersion) {
+              errors.push(`timingProvenance.pages[${idx}]: unsupported or mismatched algorithmVersion '${pp?.algorithmVersion || ""}'.`);
+            }
             if (!SHA256_RE.test(pp?.sourceFingerprint || "")) errors.push(`timingProvenance.pages[${idx}]: sourceFingerprint invalid.`);
             if (!pp?.approvedAt || typeof pp.approvedAt !== "string") errors.push(`timingProvenance.pages[${idx}]: approvedAt invalid.`);
           });
@@ -2469,8 +2605,10 @@
       : await buildManifestAndAssetsFn(targetVersion);
 
     const validationErrors = validateManifestV2(manifest);
-    if (validationErrors.length > 0) {
-      throw new Error(`فشل التحقق من Schema v2:\n- ${validationErrors.join("\n- ")}`);
+    const provenanceErrors = await verifyManifestTimingProvenance(manifest);
+    const allManifestErrors = [...validationErrors, ...provenanceErrors];
+    if (allManifestErrors.length > 0) {
+      throw new Error(`فشل التحقق من Schema v2:\n- ${allManifestErrors.join("\n- ")}`);
     }
     logFn(`✓ اجتاز manifest.json التحقق من Schema v2 (v${String(targetVersion).padStart(3, "0")})`);
     onProgress(45);
@@ -3394,33 +3532,43 @@
         // Preserve existing custom or bundled SFX descriptors across edits (both word-anchored & timeline sfxEvents)
         (manifest.pages || []).forEach((p) => {
           (p.words || []).forEach((w) => {
-            if (w.sfx && w.sfx.id && !remoteSfxMeta.has(w.sfx.id)) {
-              remoteSfxMeta.set(w.sfx.id, {
-                id: w.sfx.id,
-                file: w.sfx.file,
-                sha256: w.sfx.sha256,
-                onsetTrimMs: Number.isInteger(w.sfx.onsetTrimMs) ? w.sfx.onsetTrimMs : 0,
-                remoteUrl: `${baseDir}/${w.sfx.file}`
-              });
+            if (w.sfx && w.sfx.id) {
+              const existing = remoteSfxMeta.get(w.sfx.id);
+              const trimMs = Number.isInteger(w.sfx.onsetTrimMs) ? w.sfx.onsetTrimMs : 0;
+              if (!existing) {
+                remoteSfxMeta.set(w.sfx.id, {
+                  id: w.sfx.id,
+                  file: w.sfx.file,
+                  sha256: w.sfx.sha256,
+                  onsetTrimMs: trimMs,
+                  remoteUrl: `${baseDir}/${w.sfx.file}`
+                });
+              } else if (existing.onsetTrimMs === 0 && trimMs > 0) {
+                existing.onsetTrimMs = trimMs;
+              }
             }
           });
         });
         (manifest.sfxEvents || []).forEach((evt) => {
-          if (evt?.id && !remoteSfxMeta.has(evt.id)) {
-            remoteSfxMeta.set(evt.id, {
-              id: evt.id,
-              file: evt.file,
-              sha256: evt.sha256,
-              onsetTrimMs: Number.isInteger(evt.onsetTrimMs) ? evt.onsetTrimMs : 0,
-              remoteUrl: `${baseDir}/${evt.file}`
-            });
-          }
           if (evt?.id) {
+            const existing = remoteSfxMeta.get(evt.id);
+            const trimMs = Number.isInteger(evt.onsetTrimMs) ? evt.onsetTrimMs : 0;
+            if (!existing) {
+              remoteSfxMeta.set(evt.id, {
+                id: evt.id,
+                file: evt.file,
+                sha256: evt.sha256,
+                onsetTrimMs: trimMs,
+                remoteUrl: `${baseDir}/${evt.file}`
+              });
+            } else if (existing.onsetTrimMs === 0 && trimMs > 0) {
+              existing.onsetTrimMs = trimMs;
+            }
             independentSfxEvents.push({
               eventId: evt.eventId || `evt_${timelineSfxCounter++}`,
               id: evt.id,
               startMs: Number.isInteger(evt.startMs) ? evt.startMs : 0,
-              onsetTrimMs: Number.isInteger(evt.onsetTrimMs) ? evt.onsetTrimMs : 0,
+              onsetTrimMs: trimMs,
               gain: typeof evt.gain === "number" ? evt.gain : 1,
               pageNumber: Number.isInteger(evt.pageNumber) ? evt.pageNumber : null
             });
@@ -3428,16 +3576,20 @@
         });
 
         try {
-          const audioRes = await fetch(narrationUrl);
-          const arrayBuf = await audioRes.arrayBuffer();
+          const audioBytes = await fetchAndVerifyRemoteAudioBytes({
+            url: narrationUrl,
+            expectedSha256: manifest.narration?.sha256 || "",
+            label: "السرد الصوتي"
+          });
+          const arrayBuf = audioBytes.buffer.slice(audioBytes.byteOffset, audioBytes.byteOffset + audioBytes.byteLength);
           const tmpCtx = getAudioContext();
           decodedMasterBuffer = await tmpCtx.decodeAudioData(arrayBuf);
           detectedDurationMs = manifest.totalDurationMs || Math.round(decodedMasterBuffer.duration * 1000);
           waveformPeaks = computePeaks(decodedMasterBuffer);
           document.getElementById("audioInfo").textContent = `المدة الكلية: ${(detectedDurationMs / 1000).toFixed(2)} ثانية (${detectedDurationMs} ms) — مسار معتمد`;
-        } catch (_) {
+        } catch (audioErr) {
           detectedDurationMs = manifest.totalDurationMs || fields.durationMs || 24000;
-          log("ملاحظة: تعذر فك تشفير الصوت عن بُعد للمعاينة البصرية؛ أعد اختيار الملف المحلي لتعديل الموجة.");
+          log(`ملاحظة: تعذر التحقق/فك التشفير للصوت عن بُعد (${audioErr.message})؛ أعد اختيار الملف المحلي لتعديل الموجة.`);
         }
 
         clearPagesContainer();
@@ -3449,7 +3601,10 @@
             const off = Number.isInteger(w.sfx.offsetMs) && w.sfx.offsetMs !== 0
               ? `@${w.sfx.offsetMs > 0 ? `+${w.sfx.offsetMs}` : w.sfx.offsetMs}`
               : "";
-            return `[sfx:${w.sfx.id}${off}]${w.text}`;
+            const gainPart = typeof w.sfx.gain === "number" && Number.isFinite(w.sfx.gain) && w.sfx.gain !== 1
+              ? `*${Math.round(Math.max(0, Math.min(2, w.sfx.gain)) * 1000) / 1000}`
+              : "";
+            return `[sfx:${w.sfx.id}${off}${gainPart}]${w.text}`;
           }).join(" ");
           const img1Url = `${baseDir}/${p.primaryImage}`;
           const img2Url = p.secondaryImage ? `${baseDir}/${p.secondaryImage}` : "";
@@ -3585,11 +3740,12 @@
       if (draft.narrationSha256) currentNarrationSha256 = draft.narrationSha256;
 
       clearPagesContainer();
-      for (const p of (draft.pages || [])) {
+      for (let pIdx = 0; pIdx < (draft.pages || []).length; pIdx++) {
+        const p = draft.pages[pIdx];
         const box = addPage(p.text || "", p.startTimeMs ?? "", p.endTimeMs ?? "", "", "", p.swapAtMs ?? "");
         if (Array.isArray(p.words) && (p.timingStatus === TIMING_STATUS.IMPORTED || p.timingStatus === TIMING_STATUS.APPROVED)) {
           const evalRes = await evaluateLoadedPageProvenance({
-            page: { startTimeMs: p.startTimeMs ?? 0, endTimeMs: p.endTimeMs ?? 0, words: p.words },
+            page: { pageNumber: pIdx + 1, startTimeMs: p.startTimeMs ?? 0, endTimeMs: p.endTimeMs ?? 0, words: p.words },
             pageProvenance: p.provenance || null,
             narrationSha256: currentNarrationSha256 || p.provenance?.narrationSha256 || ""
           });
@@ -4141,8 +4297,9 @@
         btn.className = "sfx-pill-btn";
         btn.dataset.sfx = w.sfx;
         const offStr = w.sfxOffsetMs ? `@${w.sfxOffsetMs > 0 ? `+${w.sfxOffsetMs}` : w.sfxOffsetMs}ms` : "";
-        btn.title = `اضغط لسماع المؤثر: ${w.sfx}${offStr}`;
-        btn.textContent = `🔊 ${w.sfx}${offStr} → ${w.text}`;
+        const gainStr = typeof w.sfxGain === "number" && w.sfxGain !== 1 ? `*${w.sfxGain}` : "";
+        btn.title = `اضغط لسماع المؤثر: ${w.sfx}${offStr}${gainStr}`;
+        btn.textContent = `🔊 ${w.sfx}${offStr}${gainStr} → ${w.text}`;
         pillsWrap.appendChild(btn);
       } else {
         const span = document.createElement("span");
@@ -4178,9 +4335,12 @@
     }
     const preservedRemote = !switchedToSynthIds.has(sfxId) ? remoteSfxMeta.get(sfxId) : null;
     if (preservedRemote?.remoteUrl) {
-      const resp = await fetch(preservedRemote.remoteUrl);
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      return ctx.decodeAudioData(await resp.arrayBuffer());
+      const bytes = await fetchAndVerifyRemoteAudioBytes({
+        url: preservedRemote.remoteUrl,
+        expectedSha256: preservedRemote.sha256,
+        label: `SFX ${sfxId}`
+      });
+      return ctx.decodeAudioData(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
     }
     const synthMeta = await renderSynthSfxToWavBlob(sfxId);
     return ctx.decodeAudioData(synthMeta.bytes.buffer.slice(synthMeta.bytes.byteOffset, synthMeta.bytes.byteOffset + synthMeta.bytes.byteLength));
@@ -4251,7 +4411,16 @@
       evtIdInp.title = "معرّف الحدث الفريد";
       evtIdInp.style.cssText = "width:110px;padding:4px 6px;font-size:12px;";
       evtIdInp.addEventListener("change", () => {
-        const clean = evtIdInp.value.trim().replace(/[^a-zA-Z0-9_\-]/g, "_") || `evt_${idx + 1}`;
+        let clean = evtIdInp.value.trim().replace(/[^a-zA-Z0-9_\-]/g, "_") || `evt_${idx + 1}`;
+        if (/^w_p\d+_w\d+_/.test(clean)) {
+          showToast("البادئة w_p*_w*_ محجوزة لمؤثرات الكلمات المدمجة؛ تم استبدالها.", "err");
+          clean = `evt_${clean}`;
+        }
+        if (independentSfxEvents.some((other, oi) => oi !== idx && other.eventId === clean)) {
+          showToast(`المعرّف "${clean}" مستخدم بالفعل في حدث آخر.`, "err");
+          evtIdInp.value = evt.eventId;
+          return;
+        }
         evt.eventId = clean;
         evtIdInp.value = clean;
       });
@@ -4566,12 +4735,15 @@
       box._alignedWords = alignedWords.map((w) => {
         const sfxId = w.sfx?.id || w.sfxId || null;
         const sfxOffsetMs = w.sfx?.offsetMs ?? w.sfxOffsetMs ?? 0;
+        const rawGain = typeof w.sfx?.gain === "number" ? w.sfx.gain : (typeof w.sfxGain === "number" ? w.sfxGain : 1);
+        const sfxGain = Number.isFinite(rawGain) ? Math.round(Math.max(0, Math.min(2, rawGain)) * 1000) / 1000 : 1;
         return {
           text: w.text,
           startMs: Math.round(Number(w.startMs)),
           endMs: Math.round(Number(w.endMs)),
           ...(sfxId ? { sfxId } : {}),
-          ...(sfxOffsetMs ? { sfxOffsetMs } : {})
+          ...(sfxOffsetMs ? { sfxOffsetMs } : {}),
+          ...(sfxId && sfxGain !== 1 ? { sfxGain } : {})
         };
       });
     } else {
@@ -4599,22 +4771,26 @@
   }
 
   function stampBoxProvenanceAsync(box, status, words, method) {
+    const allBoxes = [...document.querySelectorAll(".page-box")];
+    const pageNumber = Math.max(1, allBoxes.indexOf(box) + 1);
     const pageStart = parseInt(box.querySelector(".p-start-ms").value, 10) || 0;
     const pageEnd = parseInt(box.querySelector(".p-end-ms").value, 10) || detectedDurationMs;
     const narSha = currentNarrationSha256 || remoteAssetMeta.get("narration")?.sha256 || "";
     const p = (async () => {
-      if (!SHA256_RE.test(narSha)) {
+      if (!SHA256_RE.test(narSha) || !VERIFIED_PROVENANCE_METHODS.includes(method)) {
         box._provenance = null;
         return null;
       }
       const fp = await computePageTimingFingerprint({
         narrationSha256: narSha,
+        pageNumber,
         pageStartMs: pageStart,
         pageEndMs: pageEnd,
         words,
         algorithmVersion: TIMING_ALGORITHM_VERSION
       });
       const prov = {
+        pageNumber,
         status: status === TIMING_STATUS.APPROVED ? "APPROVED" : "IMPORTED",
         method,
         algorithmVersion: TIMING_ALGORITHM_VERSION,
@@ -4640,14 +4816,18 @@
     const boxes = [...document.querySelectorAll(".page-box")];
     const activeNarSha = currentNarrationSha256 || remoteAssetMeta.get("narration")?.sha256 || "";
     const report = boxes.map((b, idx) => {
+      const pageNum = idx + 1;
       const status = b.dataset.timingStatus || TIMING_STATUS.ESTIMATED;
       const hasProv = Boolean(
         b._provenance &&
+        b._provenance.pageNumber === pageNum &&
+        VERIFIED_PROVENANCE_METHODS.includes(b._provenance.method) &&
+        SUPPORTED_TIMING_ALGORITHM_VERSIONS.includes(b._provenance.algorithmVersion) &&
         SHA256_RE.test(b._provenance.sourceFingerprint || "") &&
         (!activeNarSha || b._provenance.narrationSha256 === activeNarSha)
       );
       return {
-        pageNumber: idx + 1,
+        pageNumber: pageNum,
         timingStatus: status,
         provenanceValid: (status === TIMING_STATUS.IMPORTED || status === TIMING_STATUS.APPROVED) ? hasProv : false
       };
@@ -4672,7 +4852,8 @@
       aligned.every((aw, wi) =>
         aw.text === parsedWords[wi].text &&
         (aw.sfxId || null) === (parsedWords[wi].sfx || null) &&
-        (aw.sfxOffsetMs || 0) === (parsedWords[wi].sfxOffsetMs || 0)
+        (aw.sfxOffsetMs || 0) === (parsedWords[wi].sfxOffsetMs || 0) &&
+        (typeof aw.sfxGain === "number" ? aw.sfxGain : 1) === (typeof parsedWords[wi].sfxGain === "number" ? parsedWords[wi].sfxGain : 1)
       );
 
     if (canReuseAligned) {
@@ -4681,7 +4862,8 @@
         startMs: Math.round(aw.startMs),
         endMs: Math.round(aw.endMs),
         sfxId: aw.sfxId || null,
-        ...(aw.sfxOffsetMs ? { sfxOffsetMs: aw.sfxOffsetMs } : {})
+        ...(aw.sfxOffsetMs ? { sfxOffsetMs: aw.sfxOffsetMs } : {}),
+        ...(typeof aw.sfxGain === "number" && aw.sfxGain !== 1 ? { sfxGain: aw.sfxGain } : {})
       }));
     }
     return computeWeightedWords(parsedWords, pageStart, pageEnd);
@@ -4760,7 +4942,7 @@
       const wordSpan = document.createElement("span");
       wordSpan.style.fontWeight = "700";
       wordSpan.textContent = w.sfxId
-        ? `${w.text} [🔊${w.sfxId}${w.sfxOffsetMs ? `@${w.sfxOffsetMs > 0 ? `+${w.sfxOffsetMs}` : w.sfxOffsetMs}` : ""}]`
+        ? `${w.text} [🔊${w.sfxId}${w.sfxOffsetMs ? `@${w.sfxOffsetMs > 0 ? `+${w.sfxOffsetMs}` : w.sfxOffsetMs}` : ""}${typeof w.sfxGain === "number" && w.sfxGain !== 1 ? `*${w.sfxGain}` : ""}]`
         : w.text;
 
       const sInp = document.createElement("input");
@@ -4781,7 +4963,8 @@
           startMs: parseInt(r.querySelector(".wt-start").value, 10) || 0,
           endMs: parseInt(r.querySelector(".wt-end").value, 10) || 0,
           ...(words[ri].sfxId ? { sfxId: words[ri].sfxId } : {}),
-          ...(words[ri].sfxOffsetMs ? { sfxOffsetMs: words[ri].sfxOffsetMs } : {})
+          ...(words[ri].sfxOffsetMs ? { sfxOffsetMs: words[ri].sfxOffsetMs } : {}),
+          ...(typeof words[ri].sfxGain === "number" && words[ri].sfxGain !== 1 ? { sfxGain: words[ri].sfxGain } : {})
         }));
         box._alignedWords = snapshot;
         box.dataset.timingStatus = TIMING_STATUS.APPROVED;
@@ -4888,7 +5071,8 @@
         startMs: cursorMs,
         endMs,
         ...(parsedWords[wordIdx].sfx ? { sfxId: parsedWords[wordIdx].sfx } : {}),
-        ...(parsedWords[wordIdx].sfxOffsetMs ? { sfxOffsetMs: parsedWords[wordIdx].sfxOffsetMs } : {})
+        ...(parsedWords[wordIdx].sfxOffsetMs ? { sfxOffsetMs: parsedWords[wordIdx].sfxOffsetMs } : {}),
+        ...(typeof parsedWords[wordIdx].sfxGain === "number" && parsedWords[wordIdx].sfxGain !== 1 ? { sfxGain: parsedWords[wordIdx].sfxGain } : {})
       });
       cursorMs = endMs;
       wordIdx++;
@@ -5449,7 +5633,8 @@
           const baseDesc = sfxDescriptors.get(w.sfxId);
           out.sfx = {
             ...baseDesc,
-            ...(Number.isInteger(w.sfxOffsetMs) && w.sfxOffsetMs !== 0 ? { offsetMs: w.sfxOffsetMs } : {})
+            ...(Number.isInteger(w.sfxOffsetMs) && w.sfxOffsetMs !== 0 ? { offsetMs: w.sfxOffsetMs } : {}),
+            ...(typeof w.sfxGain === "number" && Number.isFinite(w.sfxGain) && w.sfxGain !== 1 ? { gain: w.sfxGain } : {})
           };
         }
         return out;
@@ -5555,7 +5740,7 @@
     pre.style.display = "block";
     pre.textContent = JSON.stringify(manifest, null, 2);
 
-    const errs = validateManifestV2(manifest);
+    const errs = [...validateManifestV2(manifest), ...(await verifyManifestTimingProvenance(manifest))];
     const gateErrs = validatePublicationTimingGate({ pageTimingReport, needsTimingReview });
     statusBox.style.display = "block";
     if (errs.length === 0 && gateErrs.length === 0) {
@@ -5644,9 +5829,12 @@
           }
           const preservedRemote = !switchedToSynthIds.has(sfxId) ? remoteSfxMeta.get(sfxId) : null;
           if (preservedRemote?.remoteUrl) {
-            const resp = await fetch(preservedRemote.remoteUrl);
-            if (!resp.ok) throw new Error(`تعذر جلب المؤثر ${sfxId} (HTTP ${resp.status})`);
-            sessionSfxBuffers.set(sfxId, await ctx.decodeAudioData(await resp.arrayBuffer()));
+            const bytes = await fetchAndVerifyRemoteAudioBytes({
+              url: preservedRemote.remoteUrl,
+              expectedSha256: preservedRemote.sha256,
+              label: `SFX ${sfxId}`
+            });
+            sessionSfxBuffers.set(sfxId, await ctx.decodeAudioData(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)));
             return;
           }
           const synthMeta = await renderSynthSfxToWavBlob(sfxId);

@@ -710,6 +710,7 @@ The following example is illustrative. A formal JSON Schema file should be added
   ],
   "sfxEvents": [
     {
+      "eventId": "evt_1_thunder",
       "id": "thunder_bed",
       "file": "sfx/thunder.mp3",
       "sha256": "<sha256-hex>",
@@ -720,19 +721,28 @@ The following example is illustrative. A formal JSON Schema file should be added
     }
   ],
   "timingProvenance": {
-    "algorithmVersion": "sm-align-v2",
+    "schemaVersion": 1,
+    "algorithmVersion": "sm-provenance-v1",
     "narrationSha256": "<narration-sha256-hex>",
-    "verifiedPageCount": 1,
-    "estimatedPageCount": 0
+    "pages": [
+      {
+        "pageNumber": 1,
+        "status": "APPROVED",
+        "method": "manual_word_editor",
+        "algorithmVersion": "sm-provenance-v1",
+        "sourceFingerprint": "<page-sha256-hex>",
+        "approvedAt": "2026-11-29T15:00:00Z"
+      }
+    ]
   }
 }
 ```
 
 Additive Schema v2 compatibility notes:
 
-- `word.sfx` optional `offsetMs` (`-5000..5000`, default `0`), `onsetTrimMs` (`>= 0`, default `0`), and `gain` (`0.0..2.0`, default `1.0`) remain backward compatible with `v001`/`v002` manifests that omit them.
-- Optional root `sfxEvents[]` supports independent ambient/multi-word/page-spanning SFX (`startMs >= 0` within `[0, totalDurationMs]`, `onsetTrimMs`, `gain`, optional `pageNumber`), normalized alongside `word.sfx` into a single internal timeline without duplicate playback.
-- Optional root `timingProvenance` binds verified page word alignments to `algorithmVersion` and `narrationSha256` (`sha256` of per-page `(algorithmVersion, narrationSha256, startTimeMs, endTimeMs, normalizedWords)`). Missing or mismatched provenance MUST fail closed to `ESTIMATED`.
+- `word.sfx` optional `offsetMs` (`-60000..60000`, default `0`), `onsetTrimMs` (`0..30000`, default `0`), and `gain` (`0.0..2.0`, default `1.0`) remain backward compatible with `v001`/`v002` manifests that omit them. In Studio authoring, inline `[sfx:<id>@<±offsetMs>*<gain>]<word>` tags preserve `offsetMs` and `gain` cleanly through `editStory()` reopen, edit, and rebuild round-trips.
+- Optional root `sfxEvents[]` supports independent ambient/multi-word/page-spanning SFX (`startMs >= 0` within `[0, totalDurationMs]`, `onsetTrimMs`, `gain`, optional `pageNumber`). Both `word.sfx` (generated `eventId = w_p<pageNumber>_w<wordIndex>_<sfxId>`) and `sfxEvents[]` share a **single unified `eventId` namespace**: Studio (`validateManifestV2`, `normalizeManifestSfxEvents`), Schema CLI (`validate-story-bundle.mjs`), and Android (`StoryManifestValidator`) reject any collision or duplicate ID instead of silently overwriting.
+- Optional root `timingProvenance` binds verified page alignments (`status` in `IMPORTED`/`APPROVED`) to an allowlisted `algorithmVersion` (`sm-provenance-v1`), an allowlisted verified `method` (`imported_json`, `manual_word_editor`, `interactive_tapper` — rejecting `weighted_estimate`/`legacy_unverified`), `narrationSha256`, and a per-page SHA-256 `sourceFingerprint` computed over `(algorithmVersion, narrationSha256, pageNumber, pageStartMs, pageEndMs, normalizedWords)`. Note component responsibility: JSON Schema (`story-manifest-v2.schema.json`) validates structural format and allowlisted enums, whereas Studio (`evaluateLoadedPageProvenance` + `verifyManifestTimingProvenance`), Schema CLI (`validate-story-bundle.mjs`), and Android (`StoryManifestValidator.kt`) all cryptographically recompute and verify every page's `sourceFingerprint` (failing closed on mismatch or page swap).
 
 ## 8.4 Timing Rules
 
@@ -777,12 +787,12 @@ Arabic and English must both be supported. Tokenization, reading order, punctuat
 
 ## 8.6 Sound Effect Rules
 
-- SFX are optional assets inside the story's versioned CDN directory, preloaded/decoded transiently into `SoundPool` (Android) or Web Audio `AudioBuffer`s (Studio) in session memory only while the story is open (never persisted to disk).
-- Hybrid authoring model: an effect MAY be word-anchored (`word.sfx` with optional signed `offsetMs`) OR placed on the independent `sfxEvents[]` timeline; internally both normalize into one ordered runtime event list without duplicate emission.
+- SFX are optional assets inside the story's versioned CDN directory, preloaded/decoded transiently into `SoundPool` (Android, Phase 5/6) or Web Audio `AudioBuffer`s (Studio) in session memory only while the story is open (never persisted to disk). Remote SFX (and narration) bytes fetched over HTTPS MUST pass SHA-256 verification against the manifest descriptor before being passed to `decodeAudioData()` or `SoundPool`.
+- Hybrid authoring model: an effect MAY be word-anchored (`word.sfx` with optional signed `offsetMs` and `gain`) OR placed on the independent `sfxEvents[]` timeline; internally both normalize into one ordered runtime event list under a unified `eventId` namespace without duplicate emission.
 - Optional non-destructive `onsetTrimMs` seeks past leading silence in the decoded SFX buffer at playback time without altering the file's SHA-256 hash; optional `gain` (`0.0..2.0`) scales playback loudness without modifying narration volume.
 - SFX must not pause or replace the primary narration.
 - Limit simultaneous SFX voices to avoid overwhelming narration or exhausting audio resources.
-- Schedule SFX ahead of crossing using a bounded look-ahead window (`120 ms` recommended against the master narration clock, targeting `<= 50 ms` synchronization error under steady playback) and track which normalized event key + `playbackPass` has fired.
+- Schedule SFX ahead of crossing using a bounded look-ahead window (`120 ms` recommended against the master narration clock, targeting `<= 50 ms` synchronization error under steady playback) and track which normalized event key + `playbackPass` has fired. Unit tests against `createPreviewScheduler()` verify deterministic scheduler state-machine logic with mocked clocks; verifying the `<= 50 ms` audio synchronization target requires live HTML `<audio>` + Web Audio / Android `ExoPlayer` + `SoundPool` telemetry measurements.
 - Seeking forward must not replay every skipped SFX; active SFX voices and queued triggers must cancel and reconcile cleanly on seek, pause, resume, replay, or visibility loss.
 - Seeking backward and playing through an event's `triggerMs` again may trigger that SFX again.
 - Re-entering a page and replaying it must produce predictable SFX behavior.
@@ -996,10 +1006,10 @@ Arabic requirements:
 ## 11.5 SFX Playback
 
 - Use a separate SFX engine from the narration player (`SoundPool` in Android; preloaded `AudioBuffer` + Web Audio `GainNode` look-ahead scheduler in Studio).
-- Preload/decode session SFX buffers before starting synced playback, and release them cleanly when the Reader/Preview closes.
-- Normalize both word-anchored `word.sfx` (including `offsetMs`) and independent `sfxEvents[]` into one ordered runtime event timeline, respecting `onsetTrimMs`, `gain`, and active narration `playbackRate`.
+- Preload/decode session SFX buffers before starting synced playback after verifying downloaded byte digests (`sha256`) against the manifest, and release decoded buffers cleanly when the Reader/Preview closes.
+- Normalize both word-anchored `word.sfx` (including `offsetMs`, `onsetTrimMs`, `gain`) and independent `sfxEvents[]` into one ordered runtime event timeline using unique `eventId`s, respecting active narration `playbackRate`.
 - SFX must not pause or replace narration.
-- Trigger once per `playbackPass` using a look-ahead window (`120 ms` recommended, `<= 50 ms` sync error target) as continuous narration crosses `triggerMs = word.startMs + (offsetMs ?? 0)` or `event.startMs`.
+- Trigger once per `playbackPass` using a look-ahead window (`120 ms` recommended; `<= 50 ms` live playback sync target) as continuous narration crosses `triggerMs = word.startMs + (offsetMs ?? 0)` or `event.startMs`.
 - Maintain active voices and a triggered-event set for the current playback pass.
 - On pause, seek (forward or backward), replay, or visibility change, cancel active/queued SFX voices cleanly and rebuild the triggered-event set at the new narration position so skipped events do not fire and rewound events re-arm cleanly.
 - Limit concurrent SFX and release resources when Reader closes.
@@ -1353,10 +1363,10 @@ Each phase must be reviewed and accepted before the next phase expands the scope
 
 - Android project (`com.storymotion.app`) with pinned compatible toolchain (`minSdk = 26`, `targetSdk = 36`).
 - Firebase configuration (`storymotion-1d8cb` + `firebase_applet_config.xml` Named Database ID).
-- Google sign-in via Credential Manager, auth gate, profile initialization, core repositories, and navigation state.
+- Google sign-in via Credential Manager, auth gate, profile initialization, core repositories, Schema v2 manifest parser/validator (`StoryManifestV2.kt` covering hybrid `word.sfx` + `sfxEvents[]` + cryptographic `timingProvenance`), and navigation state. *(Note: Android runtime HTTPS fetching, SHA-256 verification, and `SoundPool` SFX playback belong to Phase 5 & Phase 6 and are not yet implemented.)*
 - *(Note: Phase 3 initially scaffolded Room local bundle classes that were later superseded by v2.0.0's online-only decision; those Room bundle tables/entities MUST be removed in Phase 5.)*
 
-**Exit criteria:** signed-out users cannot enter Library; signed-in users can authenticate, load published catalog metadata from Named DB, and sign out cleanly.
+**Exit criteria:** signed-out users cannot enter Library; signed-in users can authenticate, load published catalog metadata from Named DB, and sign out cleanly; Android Schema v2 manifest parser/validator tests pass.
 
 ## Phase 4 — Library, Discovery, and Story Details
 
@@ -1544,4 +1554,5 @@ Official documentation to consult during implementation:
 | 1.0.0 | 2026-11-28 | Initial consolidated baseline. Confirmed mandatory Google sign-in, rating scale 1–10 with 5-star display, user subcollections, no quota/ads, GitHub versioned content, local bundles, synchronized Reader, and phased implementation. |
 | 2.0.0 | 2026-11-29 | Superseding amendment: switched StoryMotion to strictly online-only streaming (prohibiting offline playback, persistent local story storage, `filesDir/story_bundles/`, Room bundles, `SimpleCache`, disk media caches, and `Clear Local Story Downloads`); mandated pure 2D book & page-turn animations (prohibiting `rotationY`, `cameraDistance`, 3D perspective, and mesh deformation); added interactive cover Library + dedicated Story Details (`Start Reading`) + `New` strictly for `ratingCount <= 0`; documented fixed-UID (`PHA14vbeWyQHeUWPArrnNoDTBYq1`) + verified-email publisher policy, explicit reader permission matrix, Studio `PERMISSION_DENIED`-only read-only fallback, 3-tier record classification, verified project `storymotion-1d8cb` / Named DB, and verified GitHub Raw HTTP `206` byte-range support. |
 | 2.1.0 | 2026-11-29 | Stage 1A/1B stabilization amendment: renamed zero-rating badge from `New` to `Unrated`; restricted `/admins/{uid}` `get` rule to `isAdmin()` only; documented additive Schema v2 hybrid SFX fields (`word.sfx.offsetMs`/`onsetTrimMs`/`gain`, `sfxEvents[]`) and `timingProvenance` (`narrationSha256` + `algorithmVersion` fingerprint binding); documented preloaded `AudioBuffer`/`SoundPool` look-ahead SFX scheduling (`<= 50 ms` sync target); documented Studio security hardening (strict `projectId`, `sub`/`user_id` JWT check, session scrub, fail-closed catalog error lock, `maxPages` truncation banner, disabled inline incomplete deletion). |
+| 2.1.1 | 2026-11-29 | Stage 1A/1B final review hardening: standardized `[sfx:id@offsetMs*gain]` tag round-trip preservation; enforced unified `eventId` namespace uniqueness across `word.sfx` (`w_p*_w*_*`) and `sfxEvents[]`; enforced allowlisted `algorithmVersion` (`sm-provenance-v1`), verified `method` allowlist, `pageNumber`-bound SHA-256 `sourceFingerprint` recomputation across Studio, Schema CLI, and Android `StoryManifestValidator`; mandated SHA-256 verification before `decodeAudioData()`/`SoundPool` loading; explicitly separated mocked unit scheduler tests from live browser audio telemetry and clarified Android Phase 5/6 SFX playback scope. |
 

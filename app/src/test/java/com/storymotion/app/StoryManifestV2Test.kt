@@ -1,6 +1,8 @@
 package com.storymotion.app
 
+import com.storymotion.app.model.ManifestWord
 import com.storymotion.app.model.StoryManifestParser
+import com.storymotion.app.model.StoryManifestValidator
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -210,6 +212,17 @@ class StoryManifestV2Test {
 
     @Test
     fun parsesAndValidatesHybridSfxEventsAndTimingProvenance() {
+        val page1Fingerprint = StoryManifestValidator.computePageTimingFingerprint(
+            algorithmVersion = "sm-provenance-v1",
+            narrationSha256 = "a1b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccddeeff00",
+            pageNumber = 1,
+            pageStartMs = 0L,
+            pageEndMs = 8400L,
+            words = listOf(
+                ManifestWord(text = "The", startMs = 0L, endMs = 400L),
+                ManifestWord(text = "wind", startMs = 400L, endMs = 1200L)
+            )
+        )
         val json = """
             {
               "schemaVersion": 2,
@@ -276,7 +289,7 @@ class StoryManifestV2Test {
                     "status": "APPROVED",
                     "method": "manual_word_editor",
                     "algorithmVersion": "sm-provenance-v1",
-                    "sourceFingerprint": "e1d2e3f405162738495a6b7c8d9e0f112233445566778899aabbccddeeff2233",
+                    "sourceFingerprint": "$page1Fingerprint",
                     "approvedAt": "2026-11-29T15:00:00Z",
                     "approvedBy": "PHA14vbeWyQHeUWPArrnNoDTBYq1"
                   }
@@ -286,9 +299,10 @@ class StoryManifestV2Test {
         """.trimIndent()
 
         val result = StoryManifestParser.parse(json)
-        assertTrue(result.isSuccess)
+        assertTrue("Expected manifest to parse: ${result.exceptionOrNull()?.message}", result.isSuccess)
         val manifest = result.getOrThrow()
         assertEquals(-250L, manifest.pages.first().words[1].sfx?.offsetMs)
+        assertEquals(0.9, manifest.pages.first().words[1].sfx?.gain)
         assertEquals("evt_1_door", manifest.sfxEvents?.first()?.eventId)
         assertEquals("APPROVED", manifest.timingProvenance?.pages?.first()?.status)
     }
@@ -347,5 +361,73 @@ class StoryManifestV2Test {
         """.trimIndent()
 
         assertTrue(StoryManifestParser.parse(invalidJson).isFailure)
+    }
+
+    @Test
+    fun rejectsWordVsTimelineEventIdCollisionAndTamperedFingerprintOrUnsupportedAlgorithm() {
+        val narSha = "a1b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccddeeff00"
+        val validFp = StoryManifestValidator.computePageTimingFingerprint(
+            algorithmVersion = "sm-provenance-v1",
+            narrationSha256 = narSha,
+            pageNumber = 1,
+            pageStartMs = 0L,
+            pageEndMs = 2000L,
+            words = listOf(
+                ManifestWord(text = "The", startMs = 0L, endMs = 500L),
+                ManifestWord(text = "wind", startMs = 500L, endMs = 2000L)
+            )
+        )
+        val collidingJson = """
+            {
+              "schemaVersion": 2,
+              "storyId": "collision_test",
+              "version": 1,
+              "title": "Collision Test",
+              "language": "en",
+              "totalDurationMs": 2000,
+              "narration": { "file": "narration.mp3", "sha256": "$narSha", "sizeBytes": 1000 },
+              "cover": { "file": "cover.webp", "sha256": "${"b".repeat(64)}", "sizeBytes": 1000, "width": 700, "height": 1000 },
+              "pages": [
+                {
+                  "pageNumber": 1,
+                  "startTimeMs": 0,
+                  "endTimeMs": 2000,
+                  "primaryImage": "images/p1.webp",
+                  "words": [
+                    { "text": "The", "startMs": 0, "endMs": 500 },
+                    {
+                      "text": "wind",
+                      "startMs": 500,
+                      "endMs": 1990,
+                      "sfx": { "id": "wind", "file": "sfx/wind.wav", "sha256": "${"c".repeat(64)}" }
+                    }
+                  ]
+                }
+              ],
+              "sfxEvents": [
+                { "eventId": "w_p1_w1_wind", "id": "wind", "file": "sfx/wind.wav", "sha256": "${"c".repeat(64)}", "startMs": 200 }
+              ],
+              "timingProvenance": {
+                "schemaVersion": 1,
+                "algorithmVersion": "sm-provenance-v99",
+                "narrationSha256": "$narSha",
+                "pages": [
+                  {
+                    "pageNumber": 1,
+                    "status": "APPROVED",
+                    "method": "manual_word_editor",
+                    "algorithmVersion": "sm-provenance-v1",
+                    "sourceFingerprint": "$validFp",
+                    "approvedAt": "2026-11-29T15:00:00Z"
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+
+        val err = StoryManifestParser.parse(collidingJson).exceptionOrNull()?.message.orEmpty()
+        assertTrue(err, err.contains("collides with generated word-anchored SFX eventId"))
+        assertTrue(err, err.contains("not supported"))
+        assertTrue(err, err.contains("sourceFingerprint mismatch"))
     }
 }
