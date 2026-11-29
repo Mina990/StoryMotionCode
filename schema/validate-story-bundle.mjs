@@ -174,6 +174,23 @@ export function validateManifestV2(manifest, { durationToleranceMs = 1500 } = {}
               !SHA256_RE.test(w.sfx.sha256)
             ) {
               errors.push(`Page ${expectedNum} word ${wIdx}: invalid sfx descriptor.`);
+            } else {
+              if (w.sfx.offsetMs !== undefined) {
+                if (!Number.isInteger(w.sfx.offsetMs) || w.sfx.offsetMs < -60000 || w.sfx.offsetMs > 60000) {
+                  errors.push(`Page ${expectedNum} word ${wIdx}: sfx.offsetMs must be an integer in [-60000, 60000].`);
+                } else if (Number.isInteger(w.startMs) && Number.isInteger(manifest.totalDurationMs)) {
+                  const triggerMs = w.startMs + w.sfx.offsetMs;
+                  if (triggerMs < 0 || triggerMs > manifest.totalDurationMs) {
+                    errors.push(`Page ${expectedNum} word ${wIdx}: sfx triggerMs (${triggerMs}) outside [0, ${manifest.totalDurationMs}].`);
+                  }
+                }
+              }
+              if (w.sfx.onsetTrimMs !== undefined && (!Number.isInteger(w.sfx.onsetTrimMs) || w.sfx.onsetTrimMs < 0 || w.sfx.onsetTrimMs > 30000)) {
+                errors.push(`Page ${expectedNum} word ${wIdx}: sfx.onsetTrimMs must be an integer in [0, 30000].`);
+              }
+              if (w.sfx.gain !== undefined && (typeof w.sfx.gain !== "number" || !Number.isFinite(w.sfx.gain) || w.sfx.gain < 0 || w.sfx.gain > 2)) {
+                errors.push(`Page ${expectedNum} word ${wIdx}: sfx.gain must be a number in [0, 2].`);
+              }
             }
           }
         });
@@ -187,6 +204,84 @@ export function validateManifestV2(manifest, { durationToleranceMs = 1500 } = {}
       Math.abs(manifest.totalDurationMs - lastPageEnd) > durationToleranceMs
     ) {
       errors.push(`totalDurationMs (${manifest.totalDurationMs}) diverges from last page endTimeMs (${lastPageEnd}) beyond ${durationToleranceMs}ms tolerance.`);
+    }
+  }
+
+  if (manifest.sfxEvents !== undefined) {
+    if (!Array.isArray(manifest.sfxEvents)) {
+      errors.push("sfxEvents must be an array when provided.");
+    } else {
+      const seenEventIds = new Set();
+      manifest.sfxEvents.forEach((evt, eIdx) => {
+        if (!evt || typeof evt !== "object" || Array.isArray(evt)) {
+          errors.push(`sfxEvents[${eIdx}] must be an object.`);
+          return;
+        }
+        if (typeof evt.eventId !== "string" || evt.eventId.length === 0 || evt.eventId.length > 96 || !/^[a-zA-Z0-9_\-]+$/.test(evt.eventId)) {
+          errors.push(`sfxEvents[${eIdx}]: invalid eventId.`);
+        } else if (seenEventIds.has(evt.eventId)) {
+          errors.push(`sfxEvents[${eIdx}]: duplicate eventId '${evt.eventId}'.`);
+        } else {
+          seenEventIds.add(evt.eventId);
+        }
+        if (
+          typeof evt.id !== "string" || evt.id.length === 0 || evt.id.length > 64 || !SFX_ID_RE.test(evt.id) ||
+          typeof evt.file !== "string" || evt.file.length > 128 || !evt.file.startsWith("sfx/") || !RELATIVE_SAFE_RE.test(evt.file) || !SFX_EXT_RE.test(evt.file) ||
+          typeof evt.sha256 !== "string" || !SHA256_RE.test(evt.sha256)
+        ) {
+          errors.push(`sfxEvents[${eIdx}]: invalid sfx descriptor.`);
+        }
+        if (!Number.isInteger(evt.startMs) || evt.startMs < 0 || (Number.isInteger(manifest.totalDurationMs) && evt.startMs > manifest.totalDurationMs)) {
+          errors.push(`sfxEvents[${eIdx}]: startMs must be within [0, totalDurationMs].`);
+        }
+        if (evt.onsetTrimMs !== undefined && (!Number.isInteger(evt.onsetTrimMs) || evt.onsetTrimMs < 0 || evt.onsetTrimMs > 30000)) {
+          errors.push(`sfxEvents[${eIdx}]: onsetTrimMs must be in [0, 30000].`);
+        }
+        if (evt.gain !== undefined && (typeof evt.gain !== "number" || !Number.isFinite(evt.gain) || evt.gain < 0 || evt.gain > 2)) {
+          errors.push(`sfxEvents[${eIdx}]: gain must be in [0, 2].`);
+        }
+        if (evt.pageNumber !== undefined && (!Number.isInteger(evt.pageNumber) || evt.pageNumber < 1 || (Array.isArray(manifest.pages) && evt.pageNumber > manifest.pages.length))) {
+          errors.push(`sfxEvents[${eIdx}]: invalid pageNumber.`);
+        }
+      });
+    }
+  }
+
+  if (manifest.timingProvenance !== undefined) {
+    const tp = manifest.timingProvenance;
+    if (!tp || typeof tp !== "object" || Array.isArray(tp)) {
+      errors.push("timingProvenance must be an object when provided.");
+    } else {
+      if (tp.schemaVersion !== 1) errors.push("timingProvenance.schemaVersion must be 1.");
+      if (typeof tp.algorithmVersion !== "string" || !tp.algorithmVersion.trim()) errors.push("timingProvenance.algorithmVersion is required.");
+      if (typeof tp.narrationSha256 !== "string" || !SHA256_RE.test(tp.narrationSha256)) {
+        errors.push("timingProvenance.narrationSha256 must be 64 lowercase hex chars.");
+      } else if (n && typeof n.sha256 === "string" && tp.narrationSha256 !== n.sha256) {
+        errors.push("timingProvenance.narrationSha256 does not match narration.sha256.");
+      }
+      if (!Array.isArray(tp.pages) || (Array.isArray(manifest.pages) && tp.pages.length !== manifest.pages.length)) {
+        errors.push("timingProvenance.pages must match manifest.pages length.");
+      } else {
+        tp.pages.forEach((pp, idx) => {
+          const expectedNum = idx + 1;
+          if (!pp || typeof pp !== "object") {
+            errors.push(`timingProvenance.pages[${idx}] must be an object.`);
+            return;
+          }
+          if (pp.pageNumber !== expectedNum) errors.push(`timingProvenance.pages[${idx}]: expected pageNumber ${expectedNum}.`);
+          if (!["IMPORTED", "APPROVED"].includes(pp.status)) {
+            errors.push(`timingProvenance.pages[${idx}]: status must be IMPORTED or APPROVED (got ${pp.status}).`);
+          }
+          if (typeof pp.method !== "string" || !pp.method.trim()) errors.push(`timingProvenance.pages[${idx}]: method is required.`);
+          if (typeof pp.algorithmVersion !== "string" || !pp.algorithmVersion.trim()) errors.push(`timingProvenance.pages[${idx}]: algorithmVersion is required.`);
+          if (typeof pp.sourceFingerprint !== "string" || !SHA256_RE.test(pp.sourceFingerprint)) {
+            errors.push(`timingProvenance.pages[${idx}]: sourceFingerprint must be 64 lowercase hex chars.`);
+          }
+          if (typeof pp.approvedAt !== "string" || pp.approvedAt.length < 10) {
+            errors.push(`timingProvenance.pages[${idx}]: approvedAt ISO timestamp is required.`);
+          }
+        });
+      }
     }
   }
 

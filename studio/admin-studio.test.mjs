@@ -43,6 +43,9 @@ async function loadStudioCoreFromAdminHtml() {
       AUTHORIZED_PUBLISHER_EMAIL,
       AUTHORIZED_PUBLISHER_UID,
       TIMING_STATUS,
+      TIMING_ALGORITHM_VERSION,
+      PROVENANCE_METHODS,
+      PREVIEW_STATES,
       STORY_CLASSIFICATION,
       sanitizeLogText,
       safeUrlOrEmpty,
@@ -59,6 +62,11 @@ async function loadStudioCoreFromAdminHtml() {
       base64ToUint8,
       parseWordsWithSfx,
       computeWeightedWords,
+      computePageTimingFingerprint,
+      evaluateLoadedPageProvenance,
+      normalizeManifestSfxEvents,
+      estimateAudioOnsetMs,
+      createPreviewScheduler,
       applyImportedWordTimings,
       validatePublicationTimingGate,
       validateManifestV2,
@@ -394,7 +402,7 @@ test("1. Static security, UI contract & module syntax audit of /admin.html", asy
     "https://firestore.googleapis.com/v1/projects/storymotion-1d8cb/databases/ai-studio-android-storymot-65b8753a-4916-4fea-ac52-592a6599b2c3/documents"
   );
 
-  // Security, single catalog loader, & mutation-lock assertions
+  // Security, single catalog loader, fail-closed mutation lock, & Stage 1A/1B contract assertions
   assert.doesNotMatch(adminHtml, /localStorage\.setItem\(["']sm_gh_token["']/);
   assert.match(adminHtml, /localStorage\.removeItem\(["']sm_gh_token["']\)/);
   assert.doesNotMatch(adminHtml, /\.innerHTML\s*=/);
@@ -402,6 +410,13 @@ test("1. Static security, UI contract & module syntax audit of /admin.html", asy
   assert.doesNotMatch(adminHtml, /rotateY\s*\(/i);
   assert.match(adminHtml, /setCatalogMutationLock/);
   assert.match(adminHtml, /Read-only — Published Stories Only/);
+  assert.match(adminHtml, /"Unrated"/);
+  assert.doesNotMatch(adminHtml, /: "New";/);
+  assert.match(adminHtml, /scrubAuthSessionData/);
+  assert.match(adminHtml, /id="sfxEventsTimelineList"/);
+  assert.match(adminHtml, /id="simReadinessBadge"/);
+  assert.match(adminHtml, /id="simRetryBtn"/);
+  assert.doesNotMatch(adminHtml, /cleanBtn\.addEventListener\(["']click["']/);
   assert.equal((adminHtml.match(/window\.loadPublishedStories\s*=/g) || []).length, 1, "Single loadPublishedStories definition only");
 
   // Syntax check of entire <script type="module"> in /admin.html
@@ -531,7 +546,7 @@ test("3. Word timing quality & publication gate blocks estimated timings and all
         apiOrigin,
         ghApiOrigin: gh.origin
       }),
-      /تقديرياً \(Estimated\)/
+      /تقديرياً أو غير موثق البصمة \(Estimated\/Unverified\)/
     );
     assert.equal(gh.getCommitCount(), 0, "Blocked timing gate must NOT push anything to GitHub");
 
@@ -1403,13 +1418,17 @@ test("11. Incomplete/probe records are blocked from V2 publish/update and requir
     /سجل غير مكتمل/
   );
 
-  // deleteIncompleteRecordCore requires explicit confirmed: true and refuses valid_story
+  // deleteIncompleteRecordCore is disabled by default unless allowMaintenanceDelete: true, requires confirmed: true, and refuses valid_story
   await assert.rejects(
-    () => core.deleteIncompleteRecordCore({ storyId: "admin_rules_probe", confirmed: false, authObj, apiOrigin }),
+    () => core.deleteIncompleteRecordCore({ storyId: "admin_rules_probe", confirmed: true, authObj, apiOrigin }),
+    /تم تعطيل حذف السجلات غير المكتملة/
+  );
+  await assert.rejects(
+    () => core.deleteIncompleteRecordCore({ storyId: "admin_rules_probe", confirmed: false, allowMaintenanceDelete: true, authObj, apiOrigin }),
     /تأكيد صريح/
   );
   await assert.rejects(
-    () => core.deleteIncompleteRecordCore({ storyId: "valid_story", confirmed: true, authObj, apiOrigin }),
+    () => core.deleteIncompleteRecordCore({ storyId: "valid_story", confirmed: true, allowMaintenanceDelete: true, authObj, apiOrigin }),
     /رفض الحذف عبر مسار السجل غير المكتمل/
   );
 
@@ -1418,10 +1437,11 @@ test("11. Incomplete/probe records are blocked from V2 publish/update and requir
   });
   assert.equal(probeStillExists.status, 200);
 
-  // Confirmed cleanup removes ONLY the incomplete record
+  // Confirmed maintenance cleanup removes ONLY the incomplete record
   const delRes = await core.deleteIncompleteRecordCore({
     storyId: "admin_rules_probe",
     confirmed: true,
+    allowMaintenanceDelete: true,
     authObj,
     apiOrigin
   });
@@ -1432,4 +1452,291 @@ test("11. Incomplete/probe records are blocked from V2 publish/update and requir
   });
   assert.equal(probeAfterDelete.status, 404);
 });
+
+test("12. Strict JWT claim check (no uid fallback) & catalog maxPages truncation detection", async () => {
+  const core = await loadStudioCoreFromAdminHtml();
+  const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST || "127.0.0.1:8085";
+  const apiOrigin = `http://${emulatorHost}`;
+
+  // 12a. Token claims missing both user_id and sub MUST be rejected even when user.uid matches
+  const authValid = makeAuthObj({
+    projectId: core.EXPECTED_PROJECT_ID,
+    uid: core.AUTHORIZED_PUBLISHER_UID,
+    email: core.AUTHORIZED_PUBLISHER_EMAIL,
+    emailVerified: true
+  });
+  const missingSubRes = await core.verifyAdminAccessCore({
+    user: authValid.currentUser,
+    authObj: authValid,
+    projectId: core.EXPECTED_PROJECT_ID,
+    databaseId: core.NAMED_DATABASE_ID,
+    apiOrigin,
+    getIdTokenResultFn: async () => ({
+      claims: { email: core.AUTHORIZED_PUBLISHER_EMAIL, email_verified: true }
+    })
+  });
+  assert.equal(missingSubRes.ok, false);
+  assert.equal(missingSubRes.reason, "token_claim_mismatch");
+
+  // 12b. Catalog exceeding maxPages * pageSize sets truncated: true
+  const docBase = await clearAndSeedNamedDb({
+    emulatorHost,
+    projectId: core.EXPECTED_PROJECT_ID,
+    namedDb: core.NAMED_DATABASE_ID,
+    adminUid: null,
+    adminEmail: null
+  });
+  const tsNow = new Date(Date.now() - 5000).toISOString();
+  for (let i = 1; i <= 5; i++) {
+    const res = await fetch(`${docBase}/stories?documentId=story_${i}`, {
+      method: "POST",
+      headers: { "Authorization": "Bearer owner", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        fields: {
+          title: { stringValue: `Story ${i}` },
+          category: { stringValue: "Mystery" },
+          language: { stringValue: "en" },
+          coverUrl: { stringValue: "https://raw.githubusercontent.com/Mina990/storymotion-cdn/main/c.jpg" },
+          manifestUrl: { stringValue: "https://raw.githubusercontent.com/Mina990/storymotion-cdn/main/m.json" },
+          version: { integerValue: "1" },
+          pageCount: { integerValue: "2" },
+          durationMs: { integerValue: "8000" },
+          isPublished: { booleanValue: true },
+          ratingSum: { integerValue: "0" },
+          ratingCount: { integerValue: "0" },
+          averageRating: { doubleValue: 0.0 },
+          createdAt: { timestampValue: tsNow },
+          updatedAt: { timestampValue: tsNow }
+        }
+      })
+    });
+    assert.equal(res.status, 200);
+  }
+
+  const truncatedRes = await core.loadCatalogStoriesCore({
+    authObj: authValid,
+    projectId: core.EXPECTED_PROJECT_ID,
+    databaseId: core.NAMED_DATABASE_ID,
+    apiOrigin,
+    pageSize: 2,
+    maxPages: 2
+  });
+  assert.equal(truncatedRes.docs.length, 4);
+  assert.equal(truncatedRes.truncated, true);
+  assert.ok(truncatedRes.warningLabel);
+});
+
+test("13. Explicit timing provenance & narration SHA-256 fingerprint prevent silent ESTIMATED->IMPORTED promotion", async () => {
+  const core = await loadStudioCoreFromAdminHtml();
+  const narSha = "a".repeat(64);
+  const page = {
+    pageNumber: 1,
+    startTimeMs: 0,
+    endTimeMs: 4000,
+    primaryImage: "images/page_001_a.webp",
+    words: [
+      { text: "The", startMs: 0, endMs: 500 },
+      { text: "wind", startMs: 500, endMs: 1400 },
+      { text: "howled.", startMs: 1400, endMs: 4000 }
+    ]
+  };
+
+  // Unprovenanced legacy v001/v002 manifest fails closed to ESTIMATED
+  const noProv = await core.evaluateLoadedPageProvenance({ page, pageProvenance: null, narrationSha256: narSha });
+  assert.equal(noProv.verified, false);
+  assert.equal(noProv.timingStatus, core.TIMING_STATUS.ESTIMATED);
+
+  // Valid fingerprint verifies cleanly
+  const fp = await core.computePageTimingFingerprint({
+    narrationSha256: narSha,
+    pageStartMs: page.startTimeMs,
+    pageEndMs: page.endTimeMs,
+    words: page.words
+  });
+  const prov = {
+    pageNumber: 1,
+    status: "APPROVED",
+    method: core.PROVENANCE_METHODS.MANUAL_EDITOR,
+    algorithmVersion: core.TIMING_ALGORITHM_VERSION,
+    sourceFingerprint: fp,
+    approvedAt: "2026-11-29T12:00:00Z"
+  };
+
+  const okEval = await core.evaluateLoadedPageProvenance({ page, pageProvenance: prov, narrationSha256: narSha });
+  assert.equal(okEval.verified, true);
+  assert.equal(okEval.timingStatus, core.TIMING_STATUS.APPROVED);
+
+  // Narration audio change invalidates provenance
+  const changedAudio = await core.evaluateLoadedPageProvenance({ page, pageProvenance: prov, narrationSha256: "b".repeat(64) });
+  assert.equal(changedAudio.verified, false);
+  assert.equal(changedAudio.timingStatus, core.TIMING_STATUS.ESTIMATED);
+
+  // Mutated word timestamp invalidates provenance
+  const mutatedPage = { ...page, words: [{ text: "The", startMs: 0, endMs: 600 }, page.words[1], page.words[2]] };
+  const mutatedEval = await core.evaluateLoadedPageProvenance({ page: mutatedPage, pageProvenance: prov, narrationSha256: narSha });
+  assert.equal(mutatedEval.verified, false);
+  assert.equal(mutatedEval.timingStatus, core.TIMING_STATUS.ESTIMATED);
+
+  // Publication gate blocks provenanceValid: false even if status string claims APPROVED
+  const gateErrs = core.validatePublicationTimingGate({
+    pageTimingReport: [{ pageNumber: 1, timingStatus: core.TIMING_STATUS.APPROVED, provenanceValid: false }],
+    needsTimingReview: false
+  });
+  assert.equal(gateErrs.length, 1);
+});
+
+test("14. Hybrid SFX (@offsetMs + sfxEvents + onsetTrimMs + gain), onset detector, & Schema v2 validation", async () => {
+  const core = await loadStudioCoreFromAdminHtml();
+
+  const parsed = core.parseWordsWithSfx("The [sfx:wind@-300]wind [sfx:footsteps@+250]echoed.");
+  assert.equal(parsed.length, 3);
+  assert.equal(parsed[1].sfx, "wind");
+  assert.equal(parsed[1].sfxOffsetMs, -300);
+  assert.equal(parsed[2].sfx, "footsteps");
+  assert.equal(parsed[2].sfxOffsetMs, 250);
+
+  const narSha = "c".repeat(64);
+  const wordsP1 = [
+    { text: "The", startMs: 0, endMs: 400 },
+    { text: "wind", startMs: 400, endMs: 1200, sfx: { id: "wind", file: "sfx/wind.wav", sha256: "d".repeat(64), offsetMs: -250, onsetTrimMs: 60, gain: 0.9 } },
+    { text: "howled.", startMs: 1200, endMs: 3000 }
+  ];
+  const fp1 = await core.computePageTimingFingerprint({ narrationSha256: narSha, pageStartMs: 0, pageEndMs: 3000, words: wordsP1 });
+
+  const manifest = {
+    schemaVersion: 2,
+    storyId: "hybrid_sfx_story",
+    version: 1,
+    title: "Hybrid SFX Story",
+    language: "en",
+    totalDurationMs: 3000,
+    narration: { file: "narration.mp3", sha256: narSha, sizeBytes: 1024 },
+    cover: { file: "cover.webp", sha256: "e".repeat(64), sizeBytes: 512, width: 700, height: 1000 },
+    pages: [
+      { pageNumber: 1, startTimeMs: 0, endTimeMs: 3000, primaryImage: "images/page_001_a.webp", words: wordsP1 }
+    ],
+    sfxEvents: [
+      { eventId: "evt_ambient_1", id: "thunder", file: "sfx/thunder.wav", sha256: "f".repeat(64), startMs: 1100, onsetTrimMs: 40, gain: 1.2, pageNumber: 1 }
+    ],
+    timingProvenance: {
+      schemaVersion: 1,
+      algorithmVersion: core.TIMING_ALGORITHM_VERSION,
+      narrationSha256: narSha,
+      pages: [
+        {
+          pageNumber: 1,
+          status: "IMPORTED",
+          method: core.PROVENANCE_METHODS.IMPORTED_JSON,
+          algorithmVersion: core.TIMING_ALGORITHM_VERSION,
+          sourceFingerprint: fp1,
+          approvedAt: "2026-11-29T12:00:00Z"
+        }
+      ]
+    }
+  };
+
+  assert.deepEqual(core.validateManifestV2(manifest), []);
+  assert.deepEqual(canonicalValidateManifestV2(manifest), []);
+
+  const timeline = core.normalizeManifestSfxEvents(manifest);
+  assert.equal(timeline.length, 2);
+  // Word wind triggerMs=150 (400 - 250), onsetTrimMs=60 -> effectiveStartMs=90
+  assert.equal(timeline[0].sfxId, "wind");
+  assert.equal(timeline[0].triggerMs, 150);
+  assert.equal(timeline[0].effectiveStartMs, 90);
+  assert.equal(timeline[0].gain, 0.9);
+  // Timeline thunder startMs=1100, onsetTrimMs=40 -> effectiveStartMs=1060
+  assert.equal(timeline[1].sfxId, "thunder");
+  assert.equal(timeline[1].effectiveStartMs, 1060);
+  assert.equal(timeline[1].gain, 1.2);
+
+  // Leading silence onset detector test (100ms of silence at 1000Hz then loud impulse)
+  const samples = new Float32Array(500);
+  for (let i = 100; i < 150; i++) samples[i] = 0.5;
+  assert.equal(core.estimateAudioOnsetMs(samples, 1000), 100);
+});
+
+test("15. AudioBuffer look-ahead scheduler precision (< 50 ms), overlaps, pause/resume, forward/backward seek, & replay", async () => {
+  const core = await loadStudioCoreFromAdminHtml();
+
+  const scheduledCalls = [];
+  let stopCalls = 0;
+
+  const events = core.normalizeManifestSfxEvents({
+    totalDurationMs: 12000,
+    pages: [
+      {
+        pageNumber: 1,
+        startTimeMs: 0,
+        endTimeMs: 4000,
+        words: [
+          { text: "wind", startMs: 500, endMs: 900, sfx: { id: "wind", file: "sfx/wind.wav", sha256: "a".repeat(64) } }
+        ]
+      },
+      {
+        pageNumber: 2,
+        startTimeMs: 4000,
+        endTimeMs: 8000,
+        words: [
+          { text: "footsteps", startMs: 4500, endMs: 5100, sfx: { id: "footsteps", file: "sfx/footsteps.wav", sha256: "b".repeat(64), offsetMs: -200 } }
+        ]
+      },
+      {
+        pageNumber: 3,
+        startTimeMs: 8000,
+        endTimeMs: 12000,
+        words: [
+          { text: "door", startMs: 9000, endMs: 9600, sfx: { id: "door_creak", file: "sfx/door_creak.wav", sha256: "c".repeat(64) } }
+        ]
+      }
+    ],
+    sfxEvents: [
+      { eventId: "overlap_rain", id: "thunder", file: "sfx/thunder.wav", sha256: "d".repeat(64), startMs: 4300, gain: 0.7 }
+    ]
+  });
+
+  const scheduler = core.createPreviewScheduler({
+    events,
+    lookAheadMs: 120,
+    tolerancePastMs: 45,
+    scheduleFn: (evt, targetCtxTimeSec, rate) => {
+      scheduledCalls.push({ sfxId: evt.sfxId, effectiveStartMs: evt.effectiveStartMs, targetCtxTimeSec, rate });
+    },
+    stopAllFn: () => { stopCalls++; }
+  });
+
+  // 15a. At posMs=410ms (ctx=10.0s, rate=1.0), wind (500ms) is inside 120ms look-ahead -> scheduled for 10.090s (error = 0ms)
+  const hit1 = scheduler.onTick({ posMs: 410, ctxTimeSec: 10.0, playbackRate: 1.0, isPlaying: true });
+  assert.equal(hit1.length, 1);
+  assert.equal(hit1[0].sfxId, "wind");
+  assert.ok(Math.abs(hit1[0].targetCtxTimeSec - 10.09) < 0.001);
+
+  // 15b. Overlapping cues at 4300ms (footsteps 4500-200=4300 AND overlap_rain 4300) at 1.25x playback rate
+  const hitOverlap = scheduler.onTick({ posMs: 4220, ctxTimeSec: 20.0, playbackRate: 1.25, isPlaying: true });
+  assert.equal(hitOverlap.length, 2);
+  // deltaMs=80ms at 1.25x => 80 / (1000 * 1.25) = 0.064s -> targetCtxTimeSec = 20.064s
+  assert.ok(Math.abs(hitOverlap[0].targetCtxTimeSec - 20.064) < 0.001);
+  assert.ok(Math.abs(hitOverlap[1].targetCtxTimeSec - 20.064) < 0.001);
+
+  // 15c. Pause stops active nodes; resuming before door_creak still fires door_creak once
+  scheduler.onPause();
+  assert.equal(stopCalls, 1);
+  const hitDoor = scheduler.onTick({ posMs: 8920, ctxTimeSec: 30.0, playbackRate: 1.0, isPlaying: true });
+  assert.equal(hitDoor.length, 1);
+  assert.equal(hitDoor[0].sfxId, "door_creak");
+
+  // 15d. Forward seek to 8500ms marks earlier events fired; backward seek to 4000ms re-enables page 2 cues
+  scheduler.onSeek({ posMs: 8500 });
+  assert.equal(scheduler.onTick({ posMs: 4200, ctxTimeSec: 35.0, playbackRate: 1.0, isPlaying: true }).length, 0);
+  scheduler.onSeek({ posMs: 4000 });
+  const afterBackSeek = scheduler.onTick({ posMs: 4210, ctxTimeSec: 40.0, playbackRate: 1.0, isPlaying: true });
+  assert.equal(afterBackSeek.length, 2);
+
+  // 15e. Same-page replay resets page 1 wind trigger
+  scheduler.onReplayPage({ pageStartMs: 0 });
+  const afterReplay = scheduler.onTick({ posMs: 400, ctxTimeSec: 50.0, playbackRate: 1.0, isPlaying: true });
+  assert.equal(afterReplay.length, 1);
+  assert.equal(afterReplay[0].sfxId, "wind");
+});
+
 

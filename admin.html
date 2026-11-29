@@ -464,9 +464,17 @@
       <button type="button" class="secondary tiny" onclick="refreshSfxManager()">تحديث القائمة</button>
     </h2>
     <div class="notice-box">
-      تُحفظ المؤثرات داخل الحزمة تحت مجلد <span class="mono-ltr">sfx/&lt;id&gt;.&lt;ext&gt;</span> مع <span class="mono-ltr">sha256</span>. يُعاد استخدام نفس الملف تلقائياً عند تكرار الوسم <span class="mono-ltr">[sfx:name]</span> دون تكرار الرفع.
+      تُحفظ المؤثرات داخل الحزمة تحت مجلد <span class="mono-ltr">sfx/&lt;id&gt;.&lt;ext&gt;</span> مع <span class="mono-ltr">sha256</span>. يدعم الاستوديو الوسوم المرتبطة بالكلمات مثل <span class="mono-ltr">[sfx:wind]</span> أو بإزاحة زمنية <span class="mono-ltr">[sfx:wind@-300]</span>، كما يدعم أحداث خط زمني مستقلة (<span class="mono-ltr">sfxEvents</span>).
     </div>
     <div id="sfxAssetList" style="margin-top:10px;"></div>
+
+    <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border);">
+      <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+        <strong style="font-size:13px;color:var(--gold);">🎚️ أحداث SFX المستقلة على الخط الزمني (sfxEvents — للمؤثرات المتداخلة أو الخلفية)</strong>
+        <button type="button" class="secondary tiny" onclick="addTimelineSfxEvent()">+ إضافة حدث SFX مستقل</button>
+      </div>
+      <div id="sfxEventsTimelineList"></div>
+    </div>
   </div>
 
   <!-- 5. Story Pages -->
@@ -512,8 +520,14 @@
     </div>
 
     <div class="phone-top">
-      <span class="badge gold" id="simPageBadge">Page 1 of 3</span>
-      <button type="button" class="danger tiny" onclick="closeLivePreview()">إغلاق ✕</button>
+      <div class="row" style="gap:6px;">
+        <span class="badge gold" id="simPageBadge">Page 1 of 3</span>
+        <span class="badge info" id="simReadinessBadge">IDLE</span>
+      </div>
+      <div class="row" style="gap:6px;">
+        <button type="button" class="secondary tiny" id="simRetryBtn" style="display:none;" onclick="openLivePreview()">↻ إعادة المحاولة</button>
+        <button type="button" class="danger tiny" onclick="closeLivePreview()">إغلاق ✕</button>
+      </div>
     </div>
 
     <div class="sfx-live-banner" id="simSfxBanner">🔊 SFX</div>
@@ -524,7 +538,7 @@
 
     <div class="phone-hud">
       <button type="button" class="secondary tiny" onclick="replaySimPage()" title="إعادة الصفحة">↺</button>
-      <button type="button" class="tiny" id="simPlayBtn" onclick="toggleSimPlay()">⏸</button>
+      <button type="button" class="tiny" id="simPlayBtn" onclick="toggleSimPlay()">▶</button>
       <input type="range" id="simSeekBar" min="0" max="1000" value="0" oninput="seekSimAudio(this.value)" />
     </div>
   </div>
@@ -552,6 +566,25 @@
     ESTIMATED: "estimated",
     IMPORTED: "imported",
     APPROVED: "approved"
+  });
+
+  const TIMING_ALGORITHM_VERSION = "sm-provenance-v1";
+
+  const PROVENANCE_METHODS = Object.freeze({
+    ESTIMATED: "weighted_estimate",
+    IMPORTED_JSON: "imported_json",
+    MANUAL_EDITOR: "manual_word_editor",
+    INTERACTIVE_TAPPER: "interactive_tapper",
+    LEGACY_UNVERIFIED: "legacy_unverified"
+  });
+
+  const PREVIEW_STATES = Object.freeze({
+    IDLE: "IDLE",
+    BUFFERING: "BUFFERING",
+    READY: "READY",
+    PLAYING: "PLAYING",
+    PAUSED: "PAUSED",
+    ERROR: "ERROR"
   });
 
   const SLUG_RE = /^[a-z0-9]+(?:_[a-z0-9]+)*$/;
@@ -748,23 +781,46 @@
   }
 
   function parseWordsWithSfx(rawText) {
-    const normalized = String(rawText || "").replace(/\[sfx:([a-zA-Z0-9_\-]+)\]\s*/gi, "[sfx:$1]");
+    const normalized = String(rawText || "").replace(/\[sfx:([a-zA-Z0-9_\-]+(?:@[+-]?\d+)?)\]\s*/gi, "[sfx:$1]");
     const rawTokens = normalized.split(/\s+/).filter(Boolean);
     const result = [];
-    let pendingSfx = null;
+    let pending = null;
+
+    const parseTagSpec = (spec) => {
+      const m = String(spec || "").match(/^([a-zA-Z0-9_\-]+)(?:@([+-]?\d+))?$/);
+      if (!m) return null;
+      const offsetMs = m[2] !== undefined ? parseInt(m[2], 10) : 0;
+      return {
+        sfx: m[1].toLowerCase(),
+        offsetMs: Number.isInteger(offsetMs) ? Math.max(-60000, Math.min(60000, offsetMs)) : 0
+      };
+    };
 
     for (const tok of rawTokens) {
-      const soloTag = tok.match(/^\[sfx:([a-zA-Z0-9_\-]+)\]$/i);
-      if (soloTag) { pendingSfx = soloTag[1].toLowerCase(); continue; }
-      const attachedTag = tok.match(/^\[sfx:([a-zA-Z0-9_\-]+)\](.+)$/i);
+      const soloTag = tok.match(/^\[sfx:([a-zA-Z0-9_\-]+(?:@[+-]?\d+)?)\]$/i);
+      if (soloTag) { pending = parseTagSpec(soloTag[1]); continue; }
+      const attachedTag = tok.match(/^\[sfx:([a-zA-Z0-9_\-]+(?:@[+-]?\d+)?)\](.+)$/i);
       if (attachedTag) {
+        const spec = parseTagSpec(attachedTag[1]);
         const cleaned = attachedTag[2].replace(/\[.*?\]/g, "");
-        if (cleaned) result.push({ text: cleaned, sfx: attachedTag[1].toLowerCase() });
-        pendingSfx = null;
+        if (cleaned) {
+          result.push({
+            text: cleaned,
+            sfx: spec?.sfx || null,
+            ...(spec && spec.offsetMs !== 0 ? { sfxOffsetMs: spec.offsetMs } : {})
+          });
+        }
+        pending = null;
       } else {
         const cleaned = tok.replace(/\[.*?\]/g, "");
-        if (cleaned) result.push({ text: cleaned, sfx: pendingSfx });
-        pendingSfx = null;
+        if (cleaned) {
+          result.push({
+            text: cleaned,
+            sfx: pending?.sfx || null,
+            ...(pending && pending.offsetMs !== 0 ? { sfxOffsetMs: pending.offsetMs } : {})
+          });
+        }
+        pending = null;
       }
     }
     return result;
@@ -793,8 +849,228 @@
         ? pageEnd
         : Math.max(wStart + 40, Math.min(pageEnd - (parsedWords.length - 1 - idx) * 40, Math.round(cursor + dur)));
       cursor = wEnd;
-      return { text: w.text, startMs: wStart, endMs: wEnd, sfxId: w.sfx || null };
+      return {
+        text: w.text,
+        startMs: wStart,
+        endMs: wEnd,
+        sfxId: w.sfx || null,
+        ...(w.sfxOffsetMs ? { sfxOffsetMs: w.sfxOffsetMs } : {})
+      };
     });
+  }
+
+  async function computePageTimingFingerprint({
+    narrationSha256,
+    pageStartMs,
+    pageEndMs,
+    words,
+    algorithmVersion = TIMING_ALGORITHM_VERSION
+  }) {
+    const canonical = JSON.stringify({
+      algorithmVersion: String(algorithmVersion || TIMING_ALGORITHM_VERSION),
+      narrationSha256: String(narrationSha256 || "").toLowerCase(),
+      pageStartMs: Math.round(Number(pageStartMs) || 0),
+      pageEndMs: Math.round(Number(pageEndMs) || 0),
+      words: (words || []).map((w) => ({
+        text: String(w.text || "").trim(),
+        startMs: Math.round(Number(w.startMs) || 0),
+        endMs: Math.round(Number(w.endMs) || 0)
+      }))
+    });
+    return sha256HexBytes(new TextEncoder().encode(canonical));
+  }
+
+  async function evaluateLoadedPageProvenance({
+    page,
+    pageProvenance = null,
+    narrationSha256 = ""
+  }) {
+    if (!pageProvenance || typeof pageProvenance !== "object") {
+      return {
+        timingStatus: TIMING_STATUS.ESTIMATED,
+        verified: false,
+        reason: "missing_provenance",
+        provenance: null
+      };
+    }
+    const rawStatus = String(pageProvenance.status || "").toUpperCase();
+    if (rawStatus !== "IMPORTED" && rawStatus !== "APPROVED") {
+      return {
+        timingStatus: TIMING_STATUS.ESTIMATED,
+        verified: false,
+        reason: `invalid_status:${rawStatus || "unknown"}`,
+        provenance: null
+      };
+    }
+    if (!narrationSha256 || !SHA256_RE.test(narrationSha256)) {
+      return {
+        timingStatus: TIMING_STATUS.ESTIMATED,
+        verified: false,
+        reason: "missing_narration_sha256",
+        provenance: null
+      };
+    }
+    const expectedFp = await computePageTimingFingerprint({
+      narrationSha256,
+      pageStartMs: page.startTimeMs,
+      pageEndMs: page.endTimeMs,
+      words: page.words || [],
+      algorithmVersion: pageProvenance.algorithmVersion || TIMING_ALGORITHM_VERSION
+    });
+    if (expectedFp !== pageProvenance.sourceFingerprint) {
+      return {
+        timingStatus: TIMING_STATUS.ESTIMATED,
+        verified: false,
+        reason: "fingerprint_mismatch",
+        provenance: null
+      };
+    }
+    return {
+      timingStatus: rawStatus === "APPROVED" ? TIMING_STATUS.APPROVED : TIMING_STATUS.IMPORTED,
+      verified: true,
+      reason: "verified",
+      provenance: {
+        ...pageProvenance,
+        status: rawStatus,
+        sourceFingerprint: expectedFp
+      }
+    };
+  }
+
+  function normalizeManifestSfxEvents(manifest) {
+    if (!manifest || !Array.isArray(manifest.pages)) return [];
+    const totalDur = Number.isInteger(manifest.totalDurationMs) ? manifest.totalDurationMs : Number.MAX_SAFE_INTEGER;
+    const eventsById = new Map();
+
+    manifest.pages.forEach((page) => {
+      const pageNum = page.pageNumber;
+      (page.words || []).forEach((w, wIdx) => {
+        if (!w?.sfx || !w.sfx.id) return;
+        const offsetMs = Number.isInteger(w.sfx.offsetMs) ? w.sfx.offsetMs : 0;
+        const onsetTrimMs = Number.isInteger(w.sfx.onsetTrimMs) ? Math.max(0, w.sfx.onsetTrimMs) : 0;
+        const gain = typeof w.sfx.gain === "number" && Number.isFinite(w.sfx.gain) ? Math.max(0, Math.min(2, w.sfx.gain)) : 1;
+        const triggerMs = Math.max(0, Math.min(totalDur, (Number(w.startMs) || 0) + offsetMs));
+        const effectiveStartMs = Math.max(0, triggerMs - onsetTrimMs);
+        const eventId = `w_p${pageNum}_w${wIdx}_${w.sfx.id}`;
+        eventsById.set(eventId, {
+          eventId,
+          sourceType: "word",
+          pageNumber: pageNum,
+          wordIndex: wIdx,
+          sfxId: w.sfx.id,
+          file: w.sfx.file,
+          sha256: w.sfx.sha256,
+          triggerMs,
+          offsetMs,
+          onsetTrimMs,
+          effectiveStartMs,
+          gain
+        });
+      });
+    });
+
+    (manifest.sfxEvents || []).forEach((evt) => {
+      if (!evt || !evt.eventId || !evt.id) return;
+      const onsetTrimMs = Number.isInteger(evt.onsetTrimMs) ? Math.max(0, evt.onsetTrimMs) : 0;
+      const gain = typeof evt.gain === "number" && Number.isFinite(evt.gain) ? Math.max(0, Math.min(2, evt.gain)) : 1;
+      const triggerMs = Math.max(0, Math.min(totalDur, Number(evt.startMs) || 0));
+      const effectiveStartMs = Math.max(0, triggerMs - onsetTrimMs);
+      eventsById.set(evt.eventId, {
+        eventId: evt.eventId,
+        sourceType: "timeline",
+        pageNumber: Number.isInteger(evt.pageNumber) ? evt.pageNumber : null,
+        wordIndex: null,
+        sfxId: evt.id,
+        file: evt.file,
+        sha256: evt.sha256,
+        triggerMs,
+        offsetMs: 0,
+        onsetTrimMs,
+        effectiveStartMs,
+        gain
+      });
+    });
+
+    return [...eventsById.values()].sort((a, b) => a.effectiveStartMs - b.effectiveStartMs || a.eventId.localeCompare(b.eventId));
+  }
+
+  function estimateAudioOnsetMs(samples, sampleRate = 44100, thresholdLinear = 0.015) {
+    if (!samples || samples.length === 0 || !Number.isFinite(sampleRate) || sampleRate <= 0) return 0;
+    const minConsecutive = Math.max(1, Math.floor(sampleRate * 0.002));
+    let run = 0;
+    for (let i = 0; i < samples.length; i++) {
+      if (Math.abs(samples[i]) >= thresholdLinear) {
+        run++;
+        if (run >= minConsecutive) {
+          const firstIdx = Math.max(0, i - run + 1);
+          return Math.round((firstIdx / sampleRate) * 1000);
+        }
+      } else {
+        run = 0;
+      }
+    }
+    return 0;
+  }
+
+  function createPreviewScheduler({
+    events = [],
+    lookAheadMs = 120,
+    tolerancePastMs = 45,
+    scheduleFn = () => {},
+    stopAllFn = () => {}
+  }) {
+    const sorted = [...events].sort((a, b) => a.effectiveStartMs - b.effectiveStartMs);
+    const firedIds = new Set();
+
+    const markPastEvents = (posMs) => {
+      firedIds.clear();
+      for (const evt of sorted) {
+        if (evt.effectiveStartMs < posMs - tolerancePastMs) {
+          firedIds.add(evt.eventId);
+        }
+      }
+    };
+
+    return {
+      get firedCount() {
+        return firedIds.size;
+      },
+      onTick({ posMs, ctxTimeSec, playbackRate = 1, isPlaying = true }) {
+        if (!isPlaying) return [];
+        const safeRate = Number.isFinite(playbackRate) && playbackRate > 0 ? playbackRate : 1;
+        const scheduled = [];
+        for (const evt of sorted) {
+          if (firedIds.has(evt.eventId)) continue;
+          if (evt.effectiveStartMs < posMs - tolerancePastMs) {
+            firedIds.add(evt.eventId);
+            continue;
+          }
+          if (evt.effectiveStartMs <= posMs + lookAheadMs) {
+            const deltaMs = Math.max(0, evt.effectiveStartMs - posMs);
+            const targetCtxTimeSec = ctxTimeSec + deltaMs / (1000 * safeRate);
+            firedIds.add(evt.eventId);
+            scheduleFn(evt, targetCtxTimeSec, safeRate);
+            scheduled.push({ eventId: evt.eventId, sfxId: evt.sfxId, targetCtxTimeSec, deltaMs });
+          }
+        }
+        return scheduled;
+      },
+      onSeek({ posMs }) {
+        stopAllFn();
+        markPastEvents(Math.max(0, Number(posMs) || 0));
+      },
+      onReplayPage({ pageStartMs }) {
+        stopAllFn();
+        markPastEvents(Math.max(0, Number(pageStartMs) || 0));
+      },
+      onPause() {
+        stopAllFn();
+      },
+      reset() {
+        stopAllFn();
+        firedIds.clear();
+      }
+    };
   }
 
   function applyImportedWordTimings(parsedWords, pageStartMs, pageEndMs, importedItems) {
@@ -838,7 +1114,8 @@
         text: expected.text,
         startMs,
         endMs,
-        ...(expected.sfx ? { sfxId: expected.sfx } : {})
+        ...(expected.sfx ? { sfxId: expected.sfx } : {}),
+        ...(expected.sfxOffsetMs ? { sfxOffsetMs: expected.sfxOffsetMs } : {})
       });
     }
 
@@ -857,11 +1134,11 @@
       return errors;
     }
     const unverified = pageTimingReport.filter(
-      (p) => p.timingStatus !== TIMING_STATUS.IMPORTED && p.timingStatus !== TIMING_STATUS.APPROVED
+      (p) => (p.timingStatus !== TIMING_STATUS.IMPORTED && p.timingStatus !== TIMING_STATUS.APPROVED) || p.provenanceValid === false
     );
     if (unverified.length > 0) {
       const pageList = unverified.map((p) => `الصفحة ${p.pageNumber}`).join("، ");
-      errors.push(`توقيت الكلمات في (${pageList}) ما زال "تقديرياً (Estimated)" للمعاينة فقط. استورد توقيتاً محاذياً (Imported) أو اضبط الكلمات واعتمدها يدوياً (Approved) قبل النشر.`);
+      errors.push(`توقيت الكلمات في (${pageList}) ما زال "تقديرياً أو غير موثق البصمة (Estimated/Unverified)" للمعاينة فقط. استورد توقيتاً محاذياً (Imported) أو اضبط الكلمات واعتمدها يدوياً (Approved) قبل النشر.`);
     }
     return errors;
   }
@@ -945,6 +1222,23 @@
             if (w.sfx !== undefined) {
               if (!SFX_ID_RE.test(w.sfx.id || "") || !RELATIVE_SAFE_RE.test(w.sfx.file || "") || !w.sfx.file.startsWith("sfx/") || !SFX_EXT_RE.test(w.sfx.file) || !SHA256_RE.test(w.sfx.sha256 || "")) {
                 errors.push(`Page ${expectedNum} word ${wIdx}: invalid sfx descriptor.`);
+              } else {
+                if (w.sfx.offsetMs !== undefined) {
+                  if (!Number.isInteger(w.sfx.offsetMs) || w.sfx.offsetMs < -60000 || w.sfx.offsetMs > 60000) {
+                    errors.push(`Page ${expectedNum} word ${wIdx}: sfx.offsetMs invalid.`);
+                  } else if (Number.isInteger(w.startMs) && Number.isInteger(manifest.totalDurationMs)) {
+                    const triggerMs = w.startMs + w.sfx.offsetMs;
+                    if (triggerMs < 0 || triggerMs > manifest.totalDurationMs) {
+                      errors.push(`Page ${expectedNum} word ${wIdx}: sfx triggerMs (${triggerMs}) outside [0, ${manifest.totalDurationMs}].`);
+                    }
+                  }
+                }
+                if (w.sfx.onsetTrimMs !== undefined && (!Number.isInteger(w.sfx.onsetTrimMs) || w.sfx.onsetTrimMs < 0 || w.sfx.onsetTrimMs > 30000)) {
+                  errors.push(`Page ${expectedNum} word ${wIdx}: sfx.onsetTrimMs invalid.`);
+                }
+                if (w.sfx.gain !== undefined && (typeof w.sfx.gain !== "number" || !Number.isFinite(w.sfx.gain) || w.sfx.gain < 0 || w.sfx.gain > 2)) {
+                  errors.push(`Page ${expectedNum} word ${wIdx}: sfx.gain invalid.`);
+                }
               }
             }
           });
@@ -956,6 +1250,67 @@
         errors.push(`totalDurationMs (${manifest.totalDurationMs}) diverges from last page endTimeMs (${lastPageEnd}).`);
       }
     }
+
+    if (manifest.sfxEvents !== undefined) {
+      if (!Array.isArray(manifest.sfxEvents)) {
+        errors.push("sfxEvents must be an array when provided.");
+      } else {
+        const seenEventIds = new Set();
+        manifest.sfxEvents.forEach((evt, eIdx) => {
+          if (!evt || typeof evt !== "object") {
+            errors.push(`sfxEvents[${eIdx}] must be an object.`);
+            return;
+          }
+          if (!evt.eventId || typeof evt.eventId !== "string" || !/^[a-zA-Z0-9_\-]+$/.test(evt.eventId) || evt.eventId.length > 96) {
+            errors.push(`sfxEvents[${eIdx}]: invalid eventId.`);
+          } else if (seenEventIds.has(evt.eventId)) {
+            errors.push(`sfxEvents[${eIdx}]: duplicate eventId '${evt.eventId}'.`);
+          } else {
+            seenEventIds.add(evt.eventId);
+          }
+          if (!SFX_ID_RE.test(evt.id || "") || !RELATIVE_SAFE_RE.test(evt.file || "") || !evt.file.startsWith("sfx/") || !SFX_EXT_RE.test(evt.file) || !SHA256_RE.test(evt.sha256 || "")) {
+            errors.push(`sfxEvents[${eIdx}]: invalid sfx descriptor.`);
+          }
+          if (!Number.isInteger(evt.startMs) || evt.startMs < 0 || (Number.isInteger(manifest.totalDurationMs) && evt.startMs > manifest.totalDurationMs)) {
+            errors.push(`sfxEvents[${eIdx}]: startMs outside story duration.`);
+          }
+          if (evt.onsetTrimMs !== undefined && (!Number.isInteger(evt.onsetTrimMs) || evt.onsetTrimMs < 0 || evt.onsetTrimMs > 30000)) {
+            errors.push(`sfxEvents[${eIdx}]: invalid onsetTrimMs.`);
+          }
+          if (evt.gain !== undefined && (typeof evt.gain !== "number" || !Number.isFinite(evt.gain) || evt.gain < 0 || evt.gain > 2)) {
+            errors.push(`sfxEvents[${eIdx}]: invalid gain.`);
+          }
+          if (evt.pageNumber !== undefined && (!Number.isInteger(evt.pageNumber) || evt.pageNumber < 1 || (Array.isArray(manifest.pages) && evt.pageNumber > manifest.pages.length))) {
+            errors.push(`sfxEvents[${eIdx}]: invalid pageNumber.`);
+          }
+        });
+      }
+    }
+
+    if (manifest.timingProvenance !== undefined) {
+      const tp = manifest.timingProvenance;
+      if (!tp || typeof tp !== "object") {
+        errors.push("timingProvenance must be an object when provided.");
+      } else {
+        if (tp.schemaVersion !== 1) errors.push("timingProvenance.schemaVersion must be 1.");
+        if (!tp.algorithmVersion || typeof tp.algorithmVersion !== "string") errors.push("timingProvenance.algorithmVersion is required.");
+        if (!SHA256_RE.test(tp.narrationSha256 || "")) errors.push("timingProvenance.narrationSha256 invalid.");
+        else if (n?.sha256 && tp.narrationSha256 !== n.sha256) errors.push("timingProvenance.narrationSha256 does not match narration.sha256.");
+        if (!Array.isArray(tp.pages) || (Array.isArray(manifest.pages) && tp.pages.length !== manifest.pages.length)) {
+          errors.push("timingProvenance.pages must match manifest.pages length.");
+        } else {
+          tp.pages.forEach((pp, idx) => {
+            if (pp?.pageNumber !== idx + 1) errors.push(`timingProvenance.pages[${idx}]: invalid pageNumber.`);
+            if (!["IMPORTED", "APPROVED"].includes(pp?.status)) errors.push(`timingProvenance.pages[${idx}]: status must be IMPORTED or APPROVED.`);
+            if (!pp?.method || typeof pp.method !== "string") errors.push(`timingProvenance.pages[${idx}]: method is required.`);
+            if (!pp?.algorithmVersion || typeof pp.algorithmVersion !== "string") errors.push(`timingProvenance.pages[${idx}]: algorithmVersion is required.`);
+            if (!SHA256_RE.test(pp?.sourceFingerprint || "")) errors.push(`timingProvenance.pages[${idx}]: sourceFingerprint invalid.`);
+            if (!pp?.approvedAt || typeof pp.approvedAt !== "string") errors.push(`timingProvenance.pages[${idx}]: approvedAt invalid.`);
+          });
+        }
+      }
+    }
+
     return errors;
   }
 
@@ -970,17 +1325,25 @@
     const sfxDescriptors = new Map();
     const sfxFilesToStage = [];
 
+    const prevWordSfx = (previousManifest?.pages || [])
+      .flatMap((p) => p.words || [])
+      .map((w) => w.sfx)
+      .filter(Boolean);
+    const prevTimelineSfx = previousManifest?.sfxEvents || [];
+
     for (const sfxId of uniqueSfxIds) {
       const custom = customSfxFiles?.get(sfxId);
       const preservedRemote = remoteSfxMeta?.get(sfxId);
-      const prevSfx = (previousManifest?.pages || [])
-        .flatMap((p) => p.words || [])
-        .map((w) => w.sfx)
-        .find((s) => s && s.id === sfxId);
+      const prevSfx = prevWordSfx.find((s) => s.id === sfxId) || prevTimelineSfx.find((s) => s.id === sfxId);
 
       if (custom) {
         const rel = `sfx/${sfxId}.${custom.ext}`;
-        sfxDescriptors.set(sfxId, { id: sfxId, file: rel, sha256: custom.sha256 });
+        sfxDescriptors.set(sfxId, {
+          id: sfxId,
+          file: rel,
+          sha256: custom.sha256,
+          ...(Number.isInteger(custom.onsetTrimMs) && custom.onsetTrimMs > 0 ? { onsetTrimMs: custom.onsetTrimMs } : {})
+        });
         sfxFilesToStage.push({
           bundleRelPath: rel,
           bytes: custom.bytes,
@@ -988,7 +1351,12 @@
           previousRelPath: prevSfx && prevSfx.sha256 === custom.sha256 ? prevSfx.file : undefined
         });
       } else if (preservedRemote && !switchedToSynthIds.has(sfxId)) {
-        sfxDescriptors.set(sfxId, { id: sfxId, file: preservedRemote.file, sha256: preservedRemote.sha256 });
+        sfxDescriptors.set(sfxId, {
+          id: sfxId,
+          file: preservedRemote.file,
+          sha256: preservedRemote.sha256,
+          ...(Number.isInteger(preservedRemote.onsetTrimMs) && preservedRemote.onsetTrimMs > 0 ? { onsetTrimMs: preservedRemote.onsetTrimMs } : {})
+        });
         sfxFilesToStage.push({
           bundleRelPath: preservedRemote.file,
           previousRelPath: preservedRemote.file,
@@ -1002,7 +1370,12 @@
         }
         const rendered = await renderSynthFn(sfxId);
         const rel = `sfx/${sfxId}.wav`;
-        sfxDescriptors.set(sfxId, { id: sfxId, file: rel, sha256: rendered.sha256 });
+        sfxDescriptors.set(sfxId, {
+          id: sfxId,
+          file: rel,
+          sha256: rendered.sha256,
+          ...(Number.isInteger(rendered.onsetTrimMs) && rendered.onsetTrimMs > 0 ? { onsetTrimMs: rendered.onsetTrimMs } : {})
+        });
         sfxFilesToStage.push({
           bundleRelPath: rel,
           bytes: rendered.bytes,
@@ -1132,17 +1505,17 @@
       };
     }
 
-    const claimUid = claims?.user_id || claims?.sub || uid;
+    const claimUid = claims?.user_id || claims?.sub || "";
     const claimEmail = typeof claims?.email === "string" ? claims.email : "";
     const claimVerified = claims?.email_verified === true;
 
-    if (claimUid !== AUTHORIZED_PUBLISHER_UID || claimEmail !== AUTHORIZED_PUBLISHER_EMAIL || !claimVerified) {
-      logFn(`❌ [Authorization] op=VERIFY_ADMIN_CLAIMS | db=${databaseId} | uid=${uid} | claimEmail=${claimEmail} | claimVerified=${claimVerified}`);
+    if (!claimUid || claimUid !== AUTHORIZED_PUBLISHER_UID || claimEmail !== AUTHORIZED_PUBLISHER_EMAIL || !claimVerified) {
+      logFn(`❌ [Authorization] op=VERIFY_ADMIN_CLAIMS | db=${databaseId} | uid=${uid} | claimUid=${claimUid || "missing"} | claimEmail=${claimEmail || "missing"} | claimVerified=${claimVerified}`);
       return {
         ok: false,
         reason: "token_claim_mismatch",
         title: "عدم تطابق claims في رمز الدخول",
-        details: `Token claims لا تطابق الناشر المعتمد (claimUid=${claimUid}, token.email=${claimEmail || "missing"}, token.email_verified=${claimVerified}).`
+        details: `Token claims غير مكتملة أو لا تطابق الناشر المعتمد (claimUid=${claimUid || "missing"}, token.email=${claimEmail || "missing"}, token.email_verified=${claimVerified}).`
       };
     }
 
@@ -1273,6 +1646,7 @@
       const allDocs = [];
       const malformedEntries = [];
       let cursorName = null;
+      let truncated = false;
       for (let page = 0; page < maxPages; page++) {
         const res = await runStoriesStructuredQueryPage({
           operation,
@@ -1293,8 +1667,27 @@
         const lastDoc = res.docs[res.docs.length - 1];
         if (!lastDoc?.name || lastDoc.name === cursorName) break;
         cursorName = lastDoc.name;
+        if (page === maxPages - 1) {
+          // Verify whether additional documents remain beyond maxPages instead of truncating silently
+          const peek = await runStoriesStructuredQueryPage({
+            operation,
+            where,
+            limit: 1,
+            startAfterDocName: cursorName,
+            orderByName,
+            fetchImpl,
+            authObj,
+            projectId,
+            databaseId,
+            apiOrigin,
+            logFn
+          });
+          if (peek.docs.length > 0) {
+            truncated = true;
+          }
+        }
       }
-      return { docs: allDocs, malformedEntries };
+      return { docs: allDocs, malformedEntries, truncated };
     }
 
     try {
@@ -1311,7 +1704,8 @@
         mode: "admin_full",
         readOnly: false,
         mutationsDisabled: false,
-        warningLabel: null,
+        truncated: primary.truncated,
+        warningLabel: primary.truncated ? "Catalog results truncated at maxPages limit" : null,
         fullQueryError: null,
         docs: classified,
         malformedEntries: primary.malformedEntries
@@ -1345,6 +1739,7 @@
           mode: "published_readonly_fallback",
           readOnly: true,
           mutationsDisabled: true,
+          truncated: fallback.truncated,
           warningLabel: "Read-only — Published Stories Only",
           fullQueryError: {
             code: primaryErr.firestoreStatus,
@@ -1415,9 +1810,32 @@
         const wa = pa.words[w];
         const wb = pb.words[w];
         if (wa.text !== wb.text || wa.startMs !== wb.startMs || wa.endMs !== wb.endMs) return false;
-        if ((wa.sfx?.id || null) !== (wb.sfx?.id || null) || (wa.sfx?.file || null) !== (wb.sfx?.file || null) || (wa.sfx?.sha256 || null) !== (wb.sfx?.sha256 || null)) {
+        if (
+          (wa.sfx?.id || null) !== (wb.sfx?.id || null) ||
+          (wa.sfx?.file || null) !== (wb.sfx?.file || null) ||
+          (wa.sfx?.sha256 || null) !== (wb.sfx?.sha256 || null) ||
+          (wa.sfx?.offsetMs ?? 0) !== (wb.sfx?.offsetMs ?? 0) ||
+          (wa.sfx?.onsetTrimMs ?? 0) !== (wb.sfx?.onsetTrimMs ?? 0) ||
+          (wa.sfx?.gain ?? 1) !== (wb.sfx?.gain ?? 1)
+        ) {
           return false;
         }
+      }
+    }
+    const ea = a.sfxEvents || [];
+    const eb = b.sfxEvents || [];
+    if (ea.length !== eb.length) return false;
+    for (let i = 0; i < ea.length; i++) {
+      if (
+        ea[i].eventId !== eb[i].eventId ||
+        ea[i].id !== eb[i].id ||
+        ea[i].file !== eb[i].file ||
+        ea[i].sha256 !== eb[i].sha256 ||
+        ea[i].startMs !== eb[i].startMs ||
+        (ea[i].onsetTrimMs ?? 0) !== (eb[i].onsetTrimMs ?? 0) ||
+        (ea[i].gain ?? 1) !== (eb[i].gain ?? 1)
+      ) {
+        return false;
       }
     }
     return true;
@@ -1433,6 +1851,9 @@
       for (const w of p.words || []) {
         if (w.sfx && !relPathSet.has(w.sfx.file)) return false;
       }
+    }
+    for (const evt of manifest.sfxEvents || []) {
+      if (evt?.file && !relPathSet.has(evt.file)) return false;
     }
     return true;
   }
@@ -1910,6 +2331,7 @@
   async function deleteIncompleteRecordCore({
     storyId,
     confirmed = false,
+    allowMaintenanceDelete = false,
     fetchImpl = fetch,
     authObj = null,
     projectId = EXPECTED_PROJECT_ID,
@@ -1917,6 +2339,9 @@
     apiOrigin = "https://firestore.googleapis.com",
     logFn = () => {}
   }) {
+    if (!allowMaintenanceDelete) {
+      throw new Error("تم تعطيل حذف السجلات غير المكتملة في واجهة الاستوديو الرئيسية حمايةً لبيانات الإنتاج.");
+    }
     if (!confirmed) {
       throw new Error("يلزم تأكيد صريح قبل حذف سجل غير مكتمل أو تجريبي.");
     }
@@ -2155,9 +2580,11 @@
   let auth = null;
   let activeConfig = null;
   let adminVerified = false;
+  let wasSignedIn = false;
   let githubPatMemory = "";
 
   let detectedDurationMs = 24000;
+  let currentNarrationSha256 = "";
   let editState = null;
   let syncCursorPage = 1;
   let decodedMasterBuffer = null;
@@ -2165,10 +2592,13 @@
   let draggingDividerIdx = -1;
   let simAnimFrame = null;
   let activeSimScript = null;
+  let activePreviewController = null;
+  let previewSessionSeq = 0;
   let sfxAudioCtx = null;
   let masterAudioIsExportable = false;
   let needsTimingReview = false;
   let pageIdCounter = 1;
+  let timelineSfxCounter = 1;
   let pendingFirestoreRetryState = null;
   let activeWordTapper = null;
 
@@ -2178,7 +2608,7 @@
   let coverObjectUrl = "";
   let mergedWavObjectUrl = "";
 
-  // Custom SFX files keyed by sfxId -> { file, ext, sha256, sizeBytes, previewUrl }
+  // Custom SFX files keyed by sfxId -> { file, ext, sha256, sizeBytes, previewUrl, onsetTrimMs }
   const customSfxFiles = new Map();
   // Remote SFX descriptors preserved when editing an existing Schema v2 story
   const remoteSfxMeta = new Map();
@@ -2186,6 +2616,10 @@
   const switchedToSynthIds = new Set();
   // Rendered built-in synth SFX cache keyed by sfxId -> { blob, ext: "wav", sha256, sizeBytes, bytes }
   const renderedSynthSfxCache = new Map();
+  // Non-destructive onset trim overrides (ms) for built-in synth SFX
+  const synthOnsetTrimOverrides = new Map();
+  // Independent timeline SFX cues -> [{ eventId, id, startMs, onsetTrimMs, gain, pageNumber }]
+  let independentSfxEvents = [];
 
   // Remote image/audio blob metadata loaded from previous manifest when editing
   const remoteAssetMeta = new Map();
@@ -2407,8 +2841,10 @@
   };
 
   async function renderSynthSfxToWavBlob(sfxId) {
+    const trimOverride = synthOnsetTrimOverrides.get(sfxId) || 0;
     if (renderedSynthSfxCache.has(sfxId)) {
-      return renderedSynthSfxCache.get(sfxId);
+      const cached = renderedSynthSfxCache.get(sfxId);
+      return { ...cached, onsetTrimMs: trimOverride };
     }
     const sampleRate = 44100;
     const probeDur = sfxId.includes("thunder") ? 1.75 : sfxId.includes("wind") ? 1.5 : sfxId.includes("door") ? 1.2 : 0.7;
@@ -2420,7 +2856,7 @@
     const sha256 = await sha256HexBytes(bytes);
     const meta = { blob, ext: "wav", sha256, sizeBytes: bytes.byteLength, bytes };
     renderedSynthSfxCache.set(sfxId, meta);
-    return meta;
+    return { ...meta, onsetTrimMs: trimOverride };
   }
 
   async function sha256Hex(uint8OrBlob) {
@@ -2501,6 +2937,41 @@
     });
   }
 
+  function scrubAuthSessionData() {
+    closeLivePreview();
+    stopWordTapper();
+    editState = null;
+    pendingFirestoreRetryState = null;
+    currentNarrationSha256 = "";
+    independentSfxEvents = [];
+    needsTimingReview = false;
+    remoteAssetMeta.clear();
+    remoteSfxMeta.clear();
+    switchedToSynthIds.clear();
+    renderedSynthSfxCache.clear();
+    synthOnsetTrimOverrides.clear();
+    for (const prevSfx of customSfxFiles.values()) {
+      if (prevSfx?.previewUrl) URL.revokeObjectURL(prevSfx.previewUrl);
+    }
+    customSfxFiles.clear();
+
+    const retryBtn = document.getElementById("btnRetryFirestore");
+    if (retryBtn) retryBtn.style.display = "none";
+    const listEl = document.getElementById("publishedList");
+    if (listEl) listEl.textContent = "تم مسح بيانات الجلسة — سجّل الدخول بحساب الناشر المعتمد لتحميل الكتالوج.";
+    const jsonPreview = document.getElementById("jsonPreview");
+    if (jsonPreview) {
+      jsonPreview.textContent = "";
+      jsonPreview.style.display = "none";
+    }
+    const schemaStatus = document.getElementById("schemaValidationStatus");
+    if (schemaStatus) {
+      schemaStatus.textContent = "";
+      schemaStatus.style.display = "none";
+    }
+    refreshSfxManager();
+  }
+
   async function verifyAdminAccess(user) {
     adminVerified = false;
     const gateBadge = document.getElementById("adminGateBadge");
@@ -2508,7 +2979,7 @@
       gateBadge.textContent = "Admin: غير مسجل";
       gateBadge.className = "badge";
       document.getElementById("publisherDiagnosticBox").style.display = "none";
-      setCatalogMutationLock(false);
+      setCatalogMutationLock(true);
       return false;
     }
 
@@ -2529,6 +3000,7 @@
       return true;
     }
 
+    setCatalogMutationLock(true);
     gateBadge.textContent = res.reason === "unauthorized_uid"
       ? "Admin: UID غير مخول"
       : res.reason === "token_claim_mismatch"
@@ -2552,8 +3024,8 @@
       return showToast("تأكد من لصق كود firebaseConfig كاملاً (apiKey, projectId, appId)", "err");
     }
     if (cfg.projectId !== EXPECTED_PROJECT_ID) {
-      log(`⚠️ تحذير: projectId (${cfg.projectId}) يختلف عن المشروع المعتمد (${EXPECTED_PROJECT_ID}).`);
-      showToast(`تحذير: المشروع المعتمد هو ${EXPECTED_PROJECT_ID}`, "err");
+      log(`❌ رفض تفعيل Firebase: projectId (${cfg.projectId}) يختلف عن المشروع المعتمد (${EXPECTED_PROJECT_ID}).`);
+      return showToast(`مرفوض: المشروع المعتمد حصراً هو ${EXPECTED_PROJECT_ID}`, "err");
     }
     localStorage.setItem("sm_fb_cfg", JSON.stringify(cfg));
     bootFirebase(cfg);
@@ -2561,6 +3033,11 @@
   };
 
   function bootFirebase(cfg) {
+    if (!cfg || cfg.projectId !== EXPECTED_PROJECT_ID) {
+      log(`❌ رفض تشغيل Firebase: projectId (${cfg?.projectId || "missing"}) لا يطابق المشروع المعتمد (${EXPECTED_PROJECT_ID}).`);
+      setCatalogMutationLock(true);
+      return;
+    }
     activeConfig = cfg;
     const existingApp = getApps().find((a) => a.name === "[DEFAULT]");
     fbApp = existingApp && existingApp.options?.projectId === cfg.projectId
@@ -2574,20 +3051,33 @@
       const logoutBtn = document.getElementById("btnLogout");
       const recheckBtn = document.getElementById("btnRecheckAdmin");
       if (user) {
+        wasSignedIn = true;
         badge.textContent = `متصل: ${user.email}`;
         badge.className = "badge ok";
         logoutBtn.style.display = "inline-flex";
         recheckBtn.style.display = "inline-flex";
         const ok = await verifyAdminAccess(user);
-        if (ok) await loadPublishedStories();
+        if (ok) {
+          await loadPublishedStories();
+        } else {
+          scrubAuthSessionData();
+          setCatalogMutationLock(true);
+        }
       } else {
         adminVerified = false;
-        setCatalogMutationLock(false);
+        setCatalogMutationLock(true);
         badge.textContent = "Firebase: غير مسجل";
         badge.className = "badge";
         logoutBtn.style.display = "none";
         recheckBtn.style.display = "none";
         await verifyAdminAccess(null);
+        if (wasSignedIn) {
+          wasSignedIn = false;
+          scrubAuthSessionData();
+        } else {
+          const listEl = document.getElementById("publishedList");
+          if (listEl) listEl.textContent = "سجّل الدخول بحساب الناشر المعتمد لتحميل الكتالوج...";
+        }
       }
     });
   }
@@ -2599,6 +3089,8 @@
       showToast("✓ تم التحقق من صلاحية الناشر في القاعدة المعتمدة", "ok");
       await loadPublishedStories();
     } else {
+      scrubAuthSessionData();
+      setCatalogMutationLock(true);
       showToast("فشل التحقق من صلاحية الناشر — راجع التفاصيل أسفل الزر", "err");
     }
   };
@@ -2615,9 +3107,12 @@
 
   window.logoutGoogle = async () => {
     try {
-      if (auth) await signOut(auth);
+      wasSignedIn = false;
       clearGhToken();
-      showToast("تم تسجيل الخروج ومسح التوكن", "ok");
+      scrubAuthSessionData();
+      setCatalogMutationLock(true);
+      if (auth) await signOut(auth);
+      showToast("تم تسجيل الخروج ومسح التوكن وبيانات الجلسة", "ok");
     } catch (e) {
       showToast("خطأ أثناء الخروج: " + e.message, "err");
     }
@@ -2657,6 +3152,14 @@
           `المسودات غير ظاهرة، وجميع أزرار التعديل والحذف والنشر معطلة حتى مراجعة تصاريح Firestore.`;
         warnBox.append(strong, msg);
         listEl.appendChild(warnBox);
+      }
+
+      if (result.truncated) {
+        const truncBox = document.createElement("div");
+        truncBox.className = "notice-box warn";
+        truncBox.dataset.truncatedCatalog = "true";
+        truncBox.textContent = `⚠️ تنبيه: تم قص نتائج الكتالوج عند الحد الأقصى (${result.docs.length} سجل). قد توجد سجلات إضافية لم تُعرض.`;
+        listEl.appendChild(truncBox);
       }
 
       if (result.malformedEntries.length > 0) {
@@ -2709,10 +3212,10 @@
           right.className = "row";
           const cleanBtn = document.createElement("button");
           cleanBtn.type = "button";
-          cleanBtn.className = "danger tiny story-mutate-btn";
-          cleanBtn.textContent = "تنظيف سجل غير مكتمل";
-          cleanBtn.disabled = isFallback;
-          cleanBtn.addEventListener("click", () => deleteIncompleteStory(slug, f));
+          cleanBtn.className = "danger tiny";
+          cleanBtn.textContent = "تنظيف معطّل (صيانة فقط)";
+          cleanBtn.disabled = true;
+          cleanBtn.title = "تم تعطيل حذف السجلات غير المكتملة في واجهة الاستوديو الرئيسية حمايةً لبيانات الإنتاج.";
           right.appendChild(cleanBtn);
 
           rowDiv.append(left, right);
@@ -2739,7 +3242,7 @@
         const pubState = f.isPublished === false ? "مسودة" : "منشور";
         const avg = typeof f.ratingCount === "number" && f.ratingCount > 0 && typeof f.averageRating === "number"
           ? `${f.averageRating.toFixed(1)}/10 (${f.ratingCount})`
-          : "New";
+          : "Unrated";
         metaEl.textContent = `${slug} • ${f.category || ""} • ${lang} • ${pages} صفحات • ${ver} • ${pubState} • ★ ${avg}`;
 
         infoWrap.append(titleEl, metaEl);
@@ -2774,36 +3277,28 @@
         listEl.appendChild(rowDiv);
       });
     } catch (e) {
-      setCatalogMutationLock(false);
+      setCatalogMutationLock(true);
       listEl.textContent = "";
       const errBox = document.createElement("div");
       errBox.className = "notice-box err";
-      errBox.textContent = `تعذر تحميل الكتالوج (لا يوجد fallback لهذا النوع من الأخطاء): ${e.message}`;
+      errBox.textContent = `تعذر تحميل الكتالوج (تم قفل التعديل احترازياً): ${e.message}`;
       listEl.appendChild(errBox);
     }
   };
 
-  window.deleteIncompleteStory = async (slug, fields) => {
-    if (catalogReadOnlyFallback) {
-      return showToast("التنظيف معطّل في وضع القراءة فقط (Read-only — Published Stories Only).", "err");
-    }
-    const previewFields = JSON.stringify(fields || {});
-    if (!confirm(`تنظيف مؤكد لسجل غير مكتمل:\nالمعرف: ${slug}\nالحقول: ${previewFields}\n\nهل تؤكد حذف هذا السجل غير المكتمل من Firestore فقط؟`)) {
-      return;
-    }
+  window.deleteIncompleteStory = async (slug) => {
     try {
       await deleteIncompleteRecordCore({
         storyId: slug,
-        confirmed: true,
+        confirmed: false,
+        allowMaintenanceDelete: false,
         authObj: auth,
         projectId: activeConfig?.projectId || EXPECTED_PROJECT_ID,
         databaseId: NAMED_DATABASE_ID,
         logFn: log
       });
-      showToast(`تم تنظيف السجل غير المكتمل "${slug}"`, "ok");
-      await loadPublishedStories();
     } catch (e) {
-      showToast("تعذر حذف السجل غير المكتمل: " + e.message, "err");
+      showToast(e.message, "err");
     }
   };
 
@@ -2837,6 +3332,9 @@
       remoteAssetMeta.clear();
       remoteSfxMeta.clear();
       switchedToSynthIds.clear();
+      synthOnsetTrimOverrides.clear();
+      independentSfxEvents = [];
+      currentNarrationSha256 = "";
       for (const prevSfx of customSfxFiles.values()) {
         if (prevSfx?.previewUrl) URL.revokeObjectURL(prevSfx.previewUrl);
       }
@@ -2868,7 +3366,7 @@
           const img1Url = p.primary_image ? (p.primary_image.startsWith("http") ? safeUrlOrEmpty(p.primary_image) : `${baseDir}/${p.primary_image}`) : "";
           const img2Url = p.secondary_image ? (p.secondary_image.startsWith("http") ? safeUrlOrEmpty(p.secondary_image) : `${baseDir}/${p.secondary_image}`) : "";
           const box = addPage(reconstructedText, p.start_ms ?? p.startTimeMs ?? "", p.end_ms ?? p.endTimeMs ?? "", img1Url, img2Url, p.swap_at_ms ?? p.swapAtMs ?? "");
-          setPageTimingStatus(box, TIMING_STATUS.ESTIMATED, null);
+          setPageTimingStatus(box, TIMING_STATUS.ESTIMATED, null, null);
         });
 
         const legacyAudioUrl = safeUrlOrEmpty(fields.audio_url);
@@ -2889,10 +3387,11 @@
         const narrationUrl = `${baseDir}/${manifest.narration.file}`;
         player.src = narrationUrl;
         masterAudioIsExportable = true;
+        currentNarrationSha256 = manifest.narration?.sha256 || "";
         remoteAssetMeta.set("cover", { ...manifest.cover, remoteUrl: `${baseDir}/${manifest.cover.file}` });
         remoteAssetMeta.set("narration", { ...manifest.narration, remoteUrl: narrationUrl });
 
-        // Preserve existing custom or bundled SFX descriptors across edits
+        // Preserve existing custom or bundled SFX descriptors across edits (both word-anchored & timeline sfxEvents)
         (manifest.pages || []).forEach((p) => {
           (p.words || []).forEach((w) => {
             if (w.sfx && w.sfx.id && !remoteSfxMeta.has(w.sfx.id)) {
@@ -2900,10 +3399,32 @@
                 id: w.sfx.id,
                 file: w.sfx.file,
                 sha256: w.sfx.sha256,
+                onsetTrimMs: Number.isInteger(w.sfx.onsetTrimMs) ? w.sfx.onsetTrimMs : 0,
                 remoteUrl: `${baseDir}/${w.sfx.file}`
               });
             }
           });
+        });
+        (manifest.sfxEvents || []).forEach((evt) => {
+          if (evt?.id && !remoteSfxMeta.has(evt.id)) {
+            remoteSfxMeta.set(evt.id, {
+              id: evt.id,
+              file: evt.file,
+              sha256: evt.sha256,
+              onsetTrimMs: Number.isInteger(evt.onsetTrimMs) ? evt.onsetTrimMs : 0,
+              remoteUrl: `${baseDir}/${evt.file}`
+            });
+          }
+          if (evt?.id) {
+            independentSfxEvents.push({
+              eventId: evt.eventId || `evt_${timelineSfxCounter++}`,
+              id: evt.id,
+              startMs: Number.isInteger(evt.startMs) ? evt.startMs : 0,
+              onsetTrimMs: Number.isInteger(evt.onsetTrimMs) ? evt.onsetTrimMs : 0,
+              gain: typeof evt.gain === "number" ? evt.gain : 1,
+              pageNumber: Number.isInteger(evt.pageNumber) ? evt.pageNumber : null
+            });
+          }
         });
 
         try {
@@ -2920,19 +3441,44 @@
         }
 
         clearPagesContainer();
-        (manifest.pages || []).forEach((p) => {
-          const reconstructedText = (p.words || []).map((w) => (w.sfx ? `[sfx:${w.sfx.id}]${w.text}` : w.text)).join(" ");
+        let unverifiedPagesCount = 0;
+        const provPages = Array.isArray(manifest.timingProvenance?.pages) ? manifest.timingProvenance.pages : [];
+        for (const p of (manifest.pages || [])) {
+          const reconstructedText = (p.words || []).map((w) => {
+            if (!w.sfx?.id) return w.text;
+            const off = Number.isInteger(w.sfx.offsetMs) && w.sfx.offsetMs !== 0
+              ? `@${w.sfx.offsetMs > 0 ? `+${w.sfx.offsetMs}` : w.sfx.offsetMs}`
+              : "";
+            return `[sfx:${w.sfx.id}${off}]${w.text}`;
+          }).join(" ");
           const img1Url = `${baseDir}/${p.primaryImage}`;
           const img2Url = p.secondaryImage ? `${baseDir}/${p.secondaryImage}` : "";
           const pageBox = addPage(reconstructedText, p.startTimeMs, p.endTimeMs, img1Url, img2Url, p.swapAtMs ?? "");
           pageBox.dataset.prevPrimaryImage = p.primaryImage;
           if (p.secondaryImage) pageBox.dataset.prevSecondaryImage = p.secondaryImage;
-          setPageTimingStatus(pageBox, TIMING_STATUS.IMPORTED, p.words);
-        });
+
+          const pp = provPages.find((item) => item.pageNumber === p.pageNumber) || null;
+          const evalRes = await evaluateLoadedPageProvenance({
+            page: p,
+            pageProvenance: pp,
+            narrationSha256: currentNarrationSha256
+          });
+          if (evalRes.verified) {
+            setPageTimingStatus(pageBox, evalRes.timingStatus, p.words, evalRes.provenance);
+          } else {
+            unverifiedPagesCount++;
+            setPageTimingStatus(pageBox, TIMING_STATUS.ESTIMATED, p.words, null);
+            log(`⚠️ الصفحة ${p.pageNumber}: لا تملك بصمة timingProvenance موثقة (${evalRes.reason}) — تم إرجاعها لحالة ESTIMATED لمنع الاعتماد الصامت.`);
+          }
+        }
 
         needsTimingReview = false;
         document.getElementById("timingStaleBanner").style.display = "none";
-        showToast(`تم تحميل "${manifest.title}" (v${manifest.version}) بنجاح`, "ok");
+        if (unverifiedPagesCount > 0) {
+          showToast(`تم تحميل "${manifest.title}" (v${manifest.version}) — ${unverifiedPagesCount} صفحات بدون بصمة توقيت موثقة (تتطلب اعتماداً أو استيراداً)`, "err");
+        } else {
+          showToast(`تم تحميل "${manifest.title}" (v${manifest.version}) بنجاح`, "ok");
+        }
       }
 
       resetSyncTapper();
@@ -3005,6 +3551,8 @@
       category: document.getElementById("storyCategory").value,
       language: document.getElementById("storyLanguage").value,
       isPublished: document.getElementById("storyIsPublished").checked,
+      narrationSha256: currentNarrationSha256 || "",
+      sfxEvents: independentSfxEvents.map((e) => ({ ...e })),
       savedAt: Date.now(),
       pages: boxes.map((box) => ({
         text: box.querySelector(".p-text").value,
@@ -3012,7 +3560,8 @@
         endTimeMs: parseInt(box.querySelector(".p-end-ms").value, 10) || 0,
         swapAtMs: box.querySelector(".p-swap-ms").value,
         timingStatus: box.dataset.timingStatus || TIMING_STATUS.ESTIMATED,
-        words: Array.isArray(box._alignedWords) ? box._alignedWords : null
+        words: Array.isArray(box._alignedWords) ? box._alignedWords : null,
+        provenance: box._provenance || null
       }))
     };
     localStorage.setItem(draftStorageKey(slug), JSON.stringify(draft));
@@ -3020,7 +3569,7 @@
     showToast(`تم حفظ المسودة المحلية لـ "${slug}" دون رفع للـ CDN`, "ok");
   };
 
-  window.loadLocalDraftForCurrentSlug = () => {
+  window.loadLocalDraftForCurrentSlug = async () => {
     const slug = document.getElementById("storySlug").value.trim();
     const raw = localStorage.getItem(draftStorageKey(slug));
     if (!raw) return showToast("لا توجد مسودة محلية لهذا المعرّف", "err");
@@ -3032,13 +3581,26 @@
       document.getElementById("storyIsPublished").checked = draft.isPublished !== false;
       onLanguageChanged();
 
+      independentSfxEvents = Array.isArray(draft.sfxEvents) ? draft.sfxEvents.map((e) => ({ ...e })) : [];
+      if (draft.narrationSha256) currentNarrationSha256 = draft.narrationSha256;
+
       clearPagesContainer();
-      (draft.pages || []).forEach((p) => {
+      for (const p of (draft.pages || [])) {
         const box = addPage(p.text || "", p.startTimeMs ?? "", p.endTimeMs ?? "", "", "", p.swapAtMs ?? "");
         if (Array.isArray(p.words) && (p.timingStatus === TIMING_STATUS.IMPORTED || p.timingStatus === TIMING_STATUS.APPROVED)) {
-          setPageTimingStatus(box, p.timingStatus, p.words);
+          const evalRes = await evaluateLoadedPageProvenance({
+            page: { startTimeMs: p.startTimeMs ?? 0, endTimeMs: p.endTimeMs ?? 0, words: p.words },
+            pageProvenance: p.provenance || null,
+            narrationSha256: currentNarrationSha256 || p.provenance?.narrationSha256 || ""
+          });
+          setPageTimingStatus(
+            box,
+            evalRes.verified ? evalRes.timingStatus : TIMING_STATUS.ESTIMATED,
+            p.words,
+            evalRes.verified ? evalRes.provenance : null
+          );
         }
-      });
+      }
       refreshAllPageSlices();
       refreshSfxManager();
       updateStoryTimingGateBanner();
@@ -3081,10 +3643,13 @@
   window.resetFormForNew = () => {
     editState = null;
     pendingFirestoreRetryState = null;
+    currentNarrationSha256 = "";
+    independentSfxEvents = [];
     document.getElementById("btnRetryFirestore").style.display = "none";
     remoteAssetMeta.clear();
     remoteSfxMeta.clear();
     switchedToSynthIds.clear();
+    synthOnsetTrimOverrides.clear();
     for (const prevSfx of customSfxFiles.values()) {
       if (prevSfx?.previewUrl) URL.revokeObjectURL(prevSfx.previewUrl);
     }
@@ -3177,8 +3742,12 @@
 
     try {
       const arrayBuf = await file.arrayBuffer();
+      const newSha256 = await sha256HexBytes(new Uint8Array(arrayBuf));
+      const narrationHashChanged = Boolean(currentNarrationSha256 && currentNarrationSha256 !== newSha256);
+      currentNarrationSha256 = newSha256;
+
       const tmpCtx = getAudioContext();
-      decodedMasterBuffer = await tmpCtx.decodeAudioData(arrayBuf);
+      decodedMasterBuffer = await tmpCtx.decodeAudioData(arrayBuf.slice(0));
       const newDurationMs = Math.round(decodedMasterBuffer.duration * 1000);
       const prevDur = detectedDurationMs;
       detectedDurationMs = newDurationMs;
@@ -3186,17 +3755,21 @@
       document.getElementById("audioInfo").textContent =
         `المدة الكلية: ${(decodedMasterBuffer.duration).toFixed(2)} ثانية (${detectedDurationMs} ms) — ${masterAudioIsExportable ? "متوافق مع Schema v2" : "يتطلب تحويل إلى MP3/AAC"}`;
 
-      // Invalidate stale timings when audio changes significantly or on fresh upload
+      // Invalidate ALL verified/imported word timings whenever narration audio SHA-256 changes
       const boxes = [...document.querySelectorAll(".page-box")];
-      const hasExistingBoundaries = boxes.some((b) => Boolean(b.querySelector(".p-end-ms").value));
-      if (hasExistingBoundaries && Math.abs(newDurationMs - prevDur) > 250) {
+      const hasDurationShift = Math.abs(newDurationMs - prevDur) > 250;
+      const hasVerifiedPages = boxes.some((b) => b.dataset.timingStatus === TIMING_STATUS.IMPORTED || b.dataset.timingStatus === TIMING_STATUS.APPROVED);
+      if (narrationHashChanged && (hasVerifiedPages || boxes.some((b) => Boolean(b.querySelector(".p-end-ms").value)))) {
         needsTimingReview = true;
         document.getElementById("timingStaleBanner").style.display = "block";
         boxes.forEach((b) => {
-          setPageTimingStatus(b, TIMING_STATUS.ESTIMATED, null);
-          b.querySelector(".p-end-ms").value = "";
-          b.querySelector(".p-swap-ms").value = "";
+          setPageTimingStatus(b, TIMING_STATUS.ESTIMATED, null, null);
+          if (hasDurationShift) {
+            b.querySelector(".p-end-ms").value = "";
+            b.querySelector(".p-swap-ms").value = "";
+          }
         });
+        log("⚠️ تغيّر ملف السرد (narration.sha256) — تم إرجاع جميع الصفحات إلى ESTIMATED وإعادة طلب المراجعة.");
       }
 
       resetSyncTapper();
@@ -3249,7 +3822,7 @@
         if (boxes[idx]) {
           boxes[idx].querySelector(".p-start-ms").value = rng.startMs;
           boxes[idx].querySelector(".p-end-ms").value = rng.endMs;
-          setPageTimingStatus(boxes[idx], TIMING_STATUS.ESTIMATED, null);
+          setPageTimingStatus(boxes[idx], TIMING_STATUS.ESTIMATED, null, null);
         }
       });
 
@@ -3264,6 +3837,7 @@
       const player = document.getElementById("audioPlayer");
       if (player._objUrl) { URL.revokeObjectURL(player._objUrl); player._objUrl = ""; }
       player.src = mergedWavObjectUrl;
+      currentNarrationSha256 = "";
       masterAudioIsExportable = false; // Must still supply MP3/M4A/OGG/AAC master file for Schema v2 publish
       needsTimingReview = true;
       document.getElementById("timingStaleBanner").style.display = "block";
@@ -3289,7 +3863,7 @@
     if (syncCursorPage > boxes.length) return;
     const currentMs = Math.round(player.currentTime * 1000);
     boxes[syncCursorPage - 1].querySelector(".p-end-ms").value = currentMs;
-    setPageTimingStatus(boxes[syncCursorPage - 1], TIMING_STATUS.ESTIMATED, null);
+    setPageTimingStatus(boxes[syncCursorPage - 1], TIMING_STATUS.ESTIMATED, null, null);
     showToast(`تم تثبيت نهاية الصفحة ${syncCursorPage} عند ${(currentMs / 1000).toFixed(2)}s`, "ok");
     syncCursorPage++;
     document.getElementById("syncTargetPage").textContent = Math.min(syncCursorPage, boxes.length);
@@ -3566,8 +4140,9 @@
         btn.type = "button";
         btn.className = "sfx-pill-btn";
         btn.dataset.sfx = w.sfx;
-        btn.title = `اضغط لسماع المؤثر: ${w.sfx}`;
-        btn.textContent = `🔊 ${w.sfx} → ${w.text}`;
+        const offStr = w.sfxOffsetMs ? `@${w.sfxOffsetMs > 0 ? `+${w.sfxOffsetMs}` : w.sfxOffsetMs}ms` : "";
+        btn.title = `اضغط لسماع المؤثر: ${w.sfx}${offStr}`;
+        btn.textContent = `🔊 ${w.sfx}${offStr} → ${w.text}`;
         pillsWrap.appendChild(btn);
       } else {
         const span = document.createElement("span");
@@ -3587,7 +4162,7 @@
     ta.value = ta.value.slice(0, start) + tag + ta.value.slice(end);
     ta.focus();
     ta.selectionStart = ta.selectionEnd = start + tag.length;
-    setPageTimingStatus(box, TIMING_STATUS.ESTIMATED, null);
+    setPageTimingStatus(box, TIMING_STATUS.ESTIMATED, null, null);
     renderWordPills(ta);
     refreshAllPageSlices();
     refreshSfxManager();
@@ -3595,8 +4170,177 @@
     playSynthSfx(sfxName, btn);
   };
 
+  async function decodeSfxBufferForOnset(sfxId) {
+    const ctx = getAudioContext();
+    const custom = customSfxFiles.get(sfxId);
+    if (custom?.bytes) {
+      return ctx.decodeAudioData(custom.bytes.buffer.slice(custom.bytes.byteOffset, custom.bytes.byteOffset + custom.bytes.byteLength));
+    }
+    const preservedRemote = !switchedToSynthIds.has(sfxId) ? remoteSfxMeta.get(sfxId) : null;
+    if (preservedRemote?.remoteUrl) {
+      const resp = await fetch(preservedRemote.remoteUrl);
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      return ctx.decodeAudioData(await resp.arrayBuffer());
+    }
+    const synthMeta = await renderSynthSfxToWavBlob(sfxId);
+    return ctx.decodeAudioData(synthMeta.bytes.buffer.slice(synthMeta.bytes.byteOffset, synthMeta.bytes.byteOffset + synthMeta.bytes.byteLength));
+  }
+
+  function getCurrentSfxOnsetTrimMs(sfxId) {
+    const custom = customSfxFiles.get(sfxId);
+    if (custom && Number.isInteger(custom.onsetTrimMs)) return custom.onsetTrimMs;
+    const preservedRemote = !switchedToSynthIds.has(sfxId) ? remoteSfxMeta.get(sfxId) : null;
+    if (preservedRemote && Number.isInteger(preservedRemote.onsetTrimMs)) return preservedRemote.onsetTrimMs;
+    return synthOnsetTrimOverrides.get(sfxId) || 0;
+  }
+
+  function setCurrentSfxOnsetTrimMs(sfxId, ms) {
+    const clamped = Math.max(0, Math.min(30000, Math.round(Number(ms) || 0)));
+    const custom = customSfxFiles.get(sfxId);
+    if (custom) {
+      custom.onsetTrimMs = clamped;
+      return;
+    }
+    const preservedRemote = !switchedToSynthIds.has(sfxId) ? remoteSfxMeta.get(sfxId) : null;
+    if (preservedRemote) {
+      preservedRemote.onsetTrimMs = clamped;
+      return;
+    }
+    synthOnsetTrimOverrides.set(sfxId, clamped);
+  }
+
+  window.addTimelineSfxEvent = () => {
+    const newId = `evt_${timelineSfxCounter++}`;
+    independentSfxEvents.push({
+      eventId: newId,
+      id: "wind",
+      startMs: 0,
+      onsetTrimMs: 0,
+      gain: 1,
+      pageNumber: null
+    });
+    refreshSfxManager();
+  };
+
+  function renderTimelineSfxEvents() {
+    const wrap = document.getElementById("sfxEventsTimelineList");
+    if (!wrap) return;
+    wrap.textContent = "";
+
+    if (independentSfxEvents.length === 0) {
+      const empty = document.createElement("span");
+      empty.style.cssText = "font-size:12px;color:var(--muted);";
+      empty.textContent = "لا توجد أحداث SFX مستقلة بعد — اضغط (+ إضافة حدث SFX مستقل) للمؤثرات الممتدة أو المتداخلة.";
+      wrap.appendChild(empty);
+      return;
+    }
+
+    independentSfxEvents.forEach((evt, idx) => {
+      const row = document.createElement("div");
+      row.className = "sfx-row";
+      row.style.flexWrap = "wrap";
+
+      const fields = document.createElement("div");
+      fields.className = "row";
+      fields.style.gap = "6px";
+
+      const evtIdInp = document.createElement("input");
+      evtIdInp.type = "text";
+      evtIdInp.value = evt.eventId;
+      evtIdInp.placeholder = "eventId";
+      evtIdInp.title = "معرّف الحدث الفريد";
+      evtIdInp.style.cssText = "width:110px;padding:4px 6px;font-size:12px;";
+      evtIdInp.addEventListener("change", () => {
+        const clean = evtIdInp.value.trim().replace(/[^a-zA-Z0-9_\-]/g, "_") || `evt_${idx + 1}`;
+        evt.eventId = clean;
+        evtIdInp.value = clean;
+      });
+
+      const sfxIdInp = document.createElement("input");
+      sfxIdInp.type = "text";
+      sfxIdInp.value = evt.id;
+      sfxIdInp.placeholder = "sfxId (e.g. wind)";
+      sfxIdInp.title = "معرّف ملف المؤثر (a-z0-9_-)";
+      sfxIdInp.style.cssText = "width:115px;padding:4px 6px;font-size:12px;";
+      sfxIdInp.addEventListener("change", () => {
+        const clean = sfxIdInp.value.trim().toLowerCase().replace(/[^a-z0-9_\-]/g, "_") || "wind";
+        evt.id = clean;
+        sfxIdInp.value = clean;
+        refreshSfxManager();
+      });
+
+      const startLbl = document.createElement("span");
+      startLbl.style.cssText = "font-size:11px;color:var(--muted);";
+      startLbl.textContent = "startMs:";
+      const startInp = document.createElement("input");
+      startInp.type = "number";
+      startInp.min = "0";
+      startInp.value = String(evt.startMs ?? 0);
+      startInp.style.cssText = "width:80px;padding:4px 6px;font-size:12px;";
+      startInp.addEventListener("change", () => {
+        evt.startMs = Math.max(0, Math.round(Number(startInp.value) || 0));
+        startInp.value = String(evt.startMs);
+      });
+
+      const gainLbl = document.createElement("span");
+      gainLbl.style.cssText = "font-size:11px;color:var(--muted);";
+      gainLbl.textContent = "gain:";
+      const gainInp = document.createElement("input");
+      gainInp.type = "number";
+      gainInp.min = "0";
+      gainInp.max = "2";
+      gainInp.step = "0.1";
+      gainInp.value = String(evt.gain ?? 1);
+      gainInp.style.cssText = "width:64px;padding:4px 6px;font-size:12px;";
+      gainInp.addEventListener("change", () => {
+        const g = Number(gainInp.value);
+        evt.gain = Number.isFinite(g) ? Math.max(0, Math.min(2, g)) : 1;
+        gainInp.value = String(evt.gain);
+      });
+
+      const pageLbl = document.createElement("span");
+      pageLbl.style.cssText = "font-size:11px;color:var(--muted);";
+      pageLbl.textContent = "صفحة:";
+      const pageInp = document.createElement("input");
+      pageInp.type = "number";
+      pageInp.min = "1";
+      pageInp.placeholder = "اختياري";
+      pageInp.value = evt.pageNumber ? String(evt.pageNumber) : "";
+      pageInp.style.cssText = "width:68px;padding:4px 6px;font-size:12px;";
+      pageInp.addEventListener("change", () => {
+        const p = parseInt(pageInp.value, 10);
+        evt.pageNumber = Number.isInteger(p) && p >= 1 ? p : null;
+        pageInp.value = evt.pageNumber ? String(evt.pageNumber) : "";
+      });
+
+      fields.append(evtIdInp, sfxIdInp, startLbl, startInp, gainLbl, gainInp, pageLbl, pageInp);
+
+      const actions = document.createElement("div");
+      actions.className = "row";
+      const testBtn = document.createElement("button");
+      testBtn.type = "button";
+      testBtn.className = "secondary tiny";
+      testBtn.textContent = "▶";
+      testBtn.addEventListener("click", () => playSynthSfx(evt.id, testBtn));
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "danger tiny";
+      delBtn.textContent = "حذف";
+      delBtn.addEventListener("click", () => {
+        independentSfxEvents.splice(idx, 1);
+        refreshSfxManager();
+      });
+
+      actions.append(testBtn, delBtn);
+      row.append(fields, actions);
+      wrap.appendChild(row);
+    });
+  }
+
   window.refreshSfxManager = async () => {
     const listEl = document.getElementById("sfxAssetList");
+    if (!listEl) return;
     const boxes = [...document.querySelectorAll(".page-box")];
     const counts = new Map();
     boxes.forEach((box) => {
@@ -3605,13 +4349,17 @@
         if (w.sfx) counts.set(w.sfx, (counts.get(w.sfx) || 0) + 1);
       });
     });
+    independentSfxEvents.forEach((evt) => {
+      if (evt?.id) counts.set(evt.id, (counts.get(evt.id) || 0) + 1);
+    });
 
     listEl.textContent = "";
     if (counts.size === 0) {
       const empty = document.createElement("span");
       empty.style.cssText = "font-size:12px;color:var(--muted);";
-      empty.textContent = "لا توجد مؤثرات [sfx:...] مستخدمة في النص بعد.";
+      empty.textContent = "لا توجد مؤثرات [sfx:...] أو sfxEvents مستخدمة بعد.";
       listEl.appendChild(empty);
+      renderTimelineSfxEvents();
       return;
     }
 
@@ -3641,6 +4389,37 @@
       const right = document.createElement("div");
       right.className = "row";
 
+      const trimLbl = document.createElement("span");
+      trimLbl.style.cssText = "font-size:11px;color:var(--muted);";
+      trimLbl.textContent = "onsetTrimMs:";
+      const trimInp = document.createElement("input");
+      trimInp.type = "number";
+      trimInp.min = "0";
+      trimInp.max = "30000";
+      trimInp.value = String(getCurrentSfxOnsetTrimMs(sfxId));
+      trimInp.title = "قص الصمت الابتدائي غير المتلف (ms) — لا يغيّر SHA-256";
+      trimInp.style.cssText = "width:72px;padding:4px 6px;font-size:12px;";
+      trimInp.addEventListener("change", () => {
+        setCurrentSfxOnsetTrimMs(sfxId, trimInp.value);
+        trimInp.value = String(getCurrentSfxOnsetTrimMs(sfxId));
+      });
+
+      const detectOnsetBtn = document.createElement("button");
+      detectOnsetBtn.type = "button";
+      detectOnsetBtn.className = "secondary tiny";
+      detectOnsetBtn.textContent = "🔍 كشف البداية";
+      detectOnsetBtn.addEventListener("click", async () => {
+        try {
+          const buf = await decodeSfxBufferForOnset(sfxId);
+          const onsetMs = estimateAudioOnsetMs(buf.getChannelData(0), buf.sampleRate);
+          setCurrentSfxOnsetTrimMs(sfxId, onsetMs);
+          trimInp.value = String(onsetMs);
+          showToast(`تم حساب onsetTrimMs=${onsetMs}ms للمؤثر ${sfxId}`, "ok");
+        } catch (err) {
+          showToast(`تعذر تحليل بداية الصوت للمؤثر ${sfxId}: ${err.message}`, "err");
+        }
+      });
+
       const playBtn = document.createElement("button");
       playBtn.type = "button";
       playBtn.className = "secondary tiny";
@@ -3662,6 +4441,11 @@
         const bytes = new Uint8Array(await f.arrayBuffer());
         const sha256 = await sha256Hex(bytes);
         const ext = f.name.split(".").pop().toLowerCase();
+        let autoOnset = 0;
+        try {
+          const decoded = await getAudioContext().decodeAudioData(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+          autoOnset = estimateAudioOnsetMs(decoded.getChannelData(0), decoded.sampleRate);
+        } catch (_) {}
         switchedToSynthIds.delete(sfxId);
         customSfxFiles.set(sfxId, {
           file: f,
@@ -3669,10 +4453,11 @@
           ext,
           sha256,
           sizeBytes: bytes.byteLength,
+          onsetTrimMs: autoOnset,
           previewUrl: URL.createObjectURL(f)
         });
         refreshSfxManager();
-        showToast(`تم تعيين ملف مخصص للمؤثر ${sfxId}`, "ok");
+        showToast(`تم تعيين ملف مخصص للمؤثر ${sfxId} (onsetTrimMs=${autoOnset}ms)`, "ok");
       });
 
       const uploadBtn = document.createElement("button");
@@ -3681,7 +4466,7 @@
       uploadBtn.textContent = "رفع ملف بديل";
       uploadBtn.addEventListener("click", () => uploadInp.click());
 
-      right.append(playBtn, uploadBtn, uploadInp);
+      right.append(trimLbl, trimInp, detectOnsetBtn, playBtn, uploadBtn, uploadInp);
 
       if (custom || preservedRemote) {
         const synthBtn = document.createElement("button");
@@ -3712,6 +4497,8 @@
       row.append(left, right);
       listEl.appendChild(row);
     }
+
+    renderTimelineSfxEvents();
   };
 
   window.refreshAllPageSlices = () => {
@@ -3772,30 +4559,34 @@
     drawMasterWaveform();
   };
 
-  function setPageTimingStatus(box, status = TIMING_STATUS.ESTIMATED, alignedWords = null) {
+  function setPageTimingStatus(box, status = TIMING_STATUS.ESTIMATED, alignedWords = null, provenance = null) {
     if (!box) return;
     box.dataset.timingStatus = status;
     if (Array.isArray(alignedWords) && alignedWords.length > 0) {
       box._alignedWords = alignedWords.map((w) => {
         const sfxId = w.sfx?.id || w.sfxId || null;
+        const sfxOffsetMs = w.sfx?.offsetMs ?? w.sfxOffsetMs ?? 0;
         return {
           text: w.text,
           startMs: Math.round(Number(w.startMs)),
           endMs: Math.round(Number(w.endMs)),
-          ...(sfxId ? { sfxId } : {})
+          ...(sfxId ? { sfxId } : {}),
+          ...(sfxOffsetMs ? { sfxOffsetMs } : {})
         };
       });
     } else {
       box._alignedWords = null;
     }
+    box._provenance = (status === TIMING_STATUS.IMPORTED || status === TIMING_STATUS.APPROVED) ? provenance : null;
+
     const badge = box.querySelector(".p-timing-badge");
     if (badge) {
       if (status === TIMING_STATUS.APPROVED) {
         badge.className = "badge ok p-timing-badge";
-        badge.textContent = "✓ توقيت كلمات معتمد للنشر";
+        badge.textContent = provenance ? "✓ توقيت كلمات معتمد وموثّق" : "✓ توقيت كلمات معتمد (بانتظار بصمة الصوت)";
       } else if (status === TIMING_STATUS.IMPORTED) {
         badge.className = "badge info p-timing-badge";
-        badge.textContent = "📥 توقيت مستورد (جاهز للنشر)";
+        badge.textContent = provenance ? "📥 توقيت مستورد وموثّق" : "📥 توقيت مستورد (بانتظار بصمة الصوت)";
       } else {
         badge.className = "badge warn p-timing-badge";
         badge.textContent = "⏱️ توقيت تقديري (للمعاينة فقط — يمنع النشر)";
@@ -3807,18 +4598,64 @@
     }
   }
 
+  function stampBoxProvenanceAsync(box, status, words, method) {
+    const pageStart = parseInt(box.querySelector(".p-start-ms").value, 10) || 0;
+    const pageEnd = parseInt(box.querySelector(".p-end-ms").value, 10) || detectedDurationMs;
+    const narSha = currentNarrationSha256 || remoteAssetMeta.get("narration")?.sha256 || "";
+    const p = (async () => {
+      if (!SHA256_RE.test(narSha)) {
+        box._provenance = null;
+        return null;
+      }
+      const fp = await computePageTimingFingerprint({
+        narrationSha256: narSha,
+        pageStartMs: pageStart,
+        pageEndMs: pageEnd,
+        words,
+        algorithmVersion: TIMING_ALGORITHM_VERSION
+      });
+      const prov = {
+        status: status === TIMING_STATUS.APPROVED ? "APPROVED" : "IMPORTED",
+        method,
+        algorithmVersion: TIMING_ALGORITHM_VERSION,
+        narrationSha256: narSha,
+        sourceFingerprint: fp,
+        approvedAt: new Date().toISOString()
+      };
+      box._provenance = prov;
+      const badge = box.querySelector(".p-timing-badge");
+      if (badge && box.dataset.timingStatus === status) {
+        badge.textContent = status === TIMING_STATUS.APPROVED ? "✓ توقيت كلمات معتمد وموثّق" : "📥 توقيت مستورد وموثّق";
+      }
+      updateStoryTimingGateBanner();
+      return prov;
+    })();
+    box._provenancePromise = p;
+    return p;
+  }
+
   function updateStoryTimingGateBanner() {
     const banner = document.getElementById("storyTimingGateBanner");
     if (!banner) return;
     const boxes = [...document.querySelectorAll(".page-box")];
-    const report = boxes.map((b, idx) => ({
-      pageNumber: idx + 1,
-      timingStatus: b.dataset.timingStatus || TIMING_STATUS.ESTIMATED
-    }));
+    const activeNarSha = currentNarrationSha256 || remoteAssetMeta.get("narration")?.sha256 || "";
+    const report = boxes.map((b, idx) => {
+      const status = b.dataset.timingStatus || TIMING_STATUS.ESTIMATED;
+      const hasProv = Boolean(
+        b._provenance &&
+        SHA256_RE.test(b._provenance.sourceFingerprint || "") &&
+        (!activeNarSha || b._provenance.narrationSha256 === activeNarSha)
+      );
+      return {
+        pageNumber: idx + 1,
+        timingStatus: status,
+        provenanceValid: (status === TIMING_STATUS.IMPORTED || status === TIMING_STATUS.APPROVED) ? hasProv : false
+      };
+    });
     const errs = validatePublicationTimingGate({ pageTimingReport: report, needsTimingReview });
     if (errs.length === 0) {
       banner.className = "notice-box ok";
-      banner.textContent = "✓ جميع الصفحات تمتلك توقيت كلمات مستورد أو معتمد — القصة جاهزة للتحقق من Schema v2 والنشر.";
+      banner.textContent = "✓ جميع الصفحات تمتلك توقيت كلمات مستورد أو معتمد وموثّق البصمة — القصة جاهزة للتحقق من Schema v2 والنشر.";
     } else {
       banner.className = "notice-box warn";
       banner.textContent = `⏱️ بوابة توقيت الكلمات: ${errs.join(" | ")}`;
@@ -3832,14 +4669,19 @@
     const aligned = Array.isArray(box._alignedWords) ? box._alignedWords : null;
     const canReuseAligned = aligned &&
       aligned.length === parsedWords.length &&
-      aligned.every((aw, wi) => aw.text === parsedWords[wi].text && (aw.sfxId || null) === (parsedWords[wi].sfx || null));
+      aligned.every((aw, wi) =>
+        aw.text === parsedWords[wi].text &&
+        (aw.sfxId || null) === (parsedWords[wi].sfx || null) &&
+        (aw.sfxOffsetMs || 0) === (parsedWords[wi].sfxOffsetMs || 0)
+      );
 
     if (canReuseAligned) {
       return aligned.map((aw) => ({
         text: aw.text,
         startMs: Math.round(aw.startMs),
         endMs: Math.round(aw.endMs),
-        sfxId: aw.sfxId || null
+        sfxId: aw.sfxId || null,
+        ...(aw.sfxOffsetMs ? { sfxOffsetMs: aw.sfxOffsetMs } : {})
       }));
     }
     return computeWeightedWords(parsedWords, pageStart, pageEnd);
@@ -3887,7 +4729,7 @@
     approveBtn.type = "button";
     approveBtn.className = "tiny";
     approveBtn.textContent = "✓ اعتماد توقيت كلمات الصفحة";
-    approveBtn.addEventListener("click", () => {
+    approveBtn.addEventListener("click", async () => {
       const currentRows = [...editorEl.querySelectorAll(".word-timing-row")].map((rowEl, idx) => ({
         text: words[idx].text,
         startMs: parseInt(rowEl.querySelector(".wt-start").value, 10),
@@ -3898,9 +4740,10 @@
       if (!check.ok) {
         return showToast(check.errors[0], "err");
       }
-      setPageTimingStatus(box, TIMING_STATUS.APPROVED, check.words);
+      setPageTimingStatus(box, TIMING_STATUS.APPROVED, check.words, null);
+      await stampBoxProvenanceAsync(box, TIMING_STATUS.APPROVED, check.words, PROVENANCE_METHODS.MANUAL_EDITOR);
       updateStoryTimingGateBanner();
-      showToast("✓ تم اعتماد توقيت كلمات الصفحة للنشر", "ok");
+      showToast("✓ تم اعتماد توقيت كلمات الصفحة وتوثيق البصمة للنشر", "ok");
     });
 
     headRow.append(hint, approveBtn);
@@ -3916,7 +4759,9 @@
 
       const wordSpan = document.createElement("span");
       wordSpan.style.fontWeight = "700";
-      wordSpan.textContent = w.sfxId ? `${w.text} [🔊${w.sfxId}]` : w.text;
+      wordSpan.textContent = w.sfxId
+        ? `${w.text} [🔊${w.sfxId}${w.sfxOffsetMs ? `@${w.sfxOffsetMs > 0 ? `+${w.sfxOffsetMs}` : w.sfxOffsetMs}` : ""}]`
+        : w.text;
 
       const sInp = document.createElement("input");
       sInp.type = "number";
@@ -3935,15 +4780,17 @@
           text: words[ri].text,
           startMs: parseInt(r.querySelector(".wt-start").value, 10) || 0,
           endMs: parseInt(r.querySelector(".wt-end").value, 10) || 0,
-          ...(words[ri].sfxId ? { sfxId: words[ri].sfxId } : {})
+          ...(words[ri].sfxId ? { sfxId: words[ri].sfxId } : {}),
+          ...(words[ri].sfxOffsetMs ? { sfxOffsetMs: words[ri].sfxOffsetMs } : {})
         }));
         box._alignedWords = snapshot;
         box.dataset.timingStatus = TIMING_STATUS.APPROVED;
         const badge = box.querySelector(".p-timing-badge");
         if (badge) {
           badge.className = "badge ok p-timing-badge";
-          badge.textContent = "✓ توقيت كلمات معتمد للنشر";
+          badge.textContent = "✓ توقيت كلمات معتمد (جاري التوثيق...)";
         }
+        stampBoxProvenanceAsync(box, TIMING_STATUS.APPROVED, snapshot, PROVENANCE_METHODS.MANUAL_EDITOR);
         updateStoryTimingGateBanner();
       };
       sInp.addEventListener("change", syncFromInputs);
@@ -4027,7 +4874,7 @@
       }
     };
 
-    const stampWord = () => {
+    const stampWord = async () => {
       if (!activeWordTapper || wordIdx >= parsedWords.length) return;
       const isLast = wordIdx === parsedWords.length - 1;
       const minRemainingWords = parsedWords.length - 1 - wordIdx;
@@ -4040,14 +4887,16 @@
         text: parsedWords[wordIdx].text,
         startMs: cursorMs,
         endMs,
-        ...(parsedWords[wordIdx].sfx ? { sfxId: parsedWords[wordIdx].sfx } : {})
+        ...(parsedWords[wordIdx].sfx ? { sfxId: parsedWords[wordIdx].sfx } : {}),
+        ...(parsedWords[wordIdx].sfxOffsetMs ? { sfxOffsetMs: parsedWords[wordIdx].sfxOffsetMs } : {})
       });
       cursorMs = endMs;
       wordIdx++;
 
       if (wordIdx >= parsedWords.length) {
         player.pause();
-        setPageTimingStatus(box, TIMING_STATUS.APPROVED, recorded);
+        setPageTimingStatus(box, TIMING_STATUS.APPROVED, recorded, null);
+        await stampBoxProvenanceAsync(box, TIMING_STATUS.APPROVED, recorded, PROVENANCE_METHODS.INTERACTIVE_TAPPER);
         updateStoryTimingGateBanner();
         stopWordTapper();
         const editorEl = box.querySelector(".word-timing-editor");
@@ -4055,7 +4904,7 @@
           editorEl.style.display = "block";
           renderWordTimingEditor(box);
         }
-        showToast("✓ اكتمل التقاط توقيت كلمات الصفحة واعتماده!", "ok");
+        showToast("✓ اكتمل التقاط توقيت كلمات الصفحة وتوثيقه!", "ok");
       } else {
         refreshLabel();
       }
@@ -4075,7 +4924,7 @@
     player.play();
   }
 
-  function importWordTimingsForBox(box, items) {
+  async function importWordTimingsForBox(box, items) {
     const pageStart = parseInt(box.querySelector(".p-start-ms").value, 10) || 0;
     const pageEnd = parseInt(box.querySelector(".p-end-ms").value, 10) || detectedDurationMs;
     const parsedWords = parseWordsWithSfx(box.querySelector(".p-text").value.trim());
@@ -4083,7 +4932,8 @@
     if (!res.ok) {
       throw new Error(res.errors.join(" | "));
     }
-    setPageTimingStatus(box, TIMING_STATUS.IMPORTED, res.words);
+    setPageTimingStatus(box, TIMING_STATUS.IMPORTED, res.words, null);
+    await stampBoxProvenanceAsync(box, TIMING_STATUS.IMPORTED, res.words, PROVENANCE_METHODS.IMPORTED_JSON);
     updateStoryTimingGateBanner();
     const editorEl = box.querySelector(".word-timing-editor");
     if (editorEl && editorEl.style.display === "block") renderWordTimingEditor(box);
@@ -4107,11 +4957,11 @@
         }
         refreshAllPageSlices();
         for (let i = 0; i < boxes.length; i++) {
-          importWordTimingsForBox(boxes[i], json.pages[i].words);
+          await importWordTimingsForBox(boxes[i], json.pages[i].words);
         }
         showToast(`📥 تم استيراد محاذاة الكلمات لـ ${boxes.length} صفحات بنجاح`, "ok");
       } else if (Array.isArray(json.words) && boxes.length === 1) {
-        importWordTimingsForBox(boxes[0], json.words);
+        await importWordTimingsForBox(boxes[0], json.words);
         showToast("📥 تم استيراد محاذاة الصفحة الأولى بنجاح", "ok");
       } else {
         throw new Error("صيغة JSON غير مدعومة: يجب أن يحتوي الملف على مصفوفة pages[{ words:[...] }].");
@@ -4124,7 +4974,7 @@
 
   window.autoDistributeAndSlice = () => {
     document.querySelectorAll(".page-box").forEach((box) => {
-      setPageTimingStatus(box, TIMING_STATUS.ESTIMATED, null);
+      setPageTimingStatus(box, TIMING_STATUS.ESTIMATED, null, null);
       box.querySelector(".p-end-ms").value = "";
     });
     refreshAllPageSlices();
@@ -4138,7 +4988,7 @@
     const startVal = parseInt(box.querySelector(".p-start-ms").value, 10) || 0;
     const currentEnd = parseInt(endInput.value, 10) || (startVal + 1000);
     endInput.value = Math.min(detectedDurationMs, Math.max(startVal + 250, currentEnd + deltaMs));
-    setPageTimingStatus(box, TIMING_STATUS.ESTIMATED, null);
+    setPageTimingStatus(box, TIMING_STATUS.ESTIMATED, null, null);
     refreshAllPageSlices();
     updateStoryTimingGateBanner();
   };
@@ -4333,7 +5183,7 @@
     inpE.value = endMs === "" ? "" : String(endMs);
     inpE.style.cssText = "width:86px;padding:4px 7px;";
     inpE.addEventListener("change", () => {
-      setPageTimingStatus(div, TIMING_STATUS.ESTIMATED, null);
+      setPageTimingStatus(div, TIMING_STATUS.ESTIMATED, null, null);
       refreshAllPageSlices();
       updateStoryTimingGateBanner();
     });
@@ -4388,7 +5238,7 @@
       try {
         const parsedJson = JSON.parse(await f.text());
         const items = Array.isArray(parsedJson) ? parsedJson : parsedJson.words;
-        importWordTimingsForBox(div, items);
+        await importWordTimingsForBox(div, items);
         showToast("📥 تم استيراد محاذاة كلمات الصفحة بنجاح", "ok");
       } catch (e) {
         showToast("خطأ في استيراد محاذاة الصفحة: " + e.message, "err");
@@ -4472,6 +5322,8 @@
     const language = document.getElementById("storyLanguage").value;
     const boxes = [...document.querySelectorAll(".page-box")];
 
+    await Promise.all(boxes.map((b) => b._provenancePromise).filter(Boolean));
+
     const filesToStage = []; // { bundleRelPath, bytes, sha256, previousRelPath? }
     const sfxDescriptors = new Map();
 
@@ -4507,6 +5359,7 @@
     if (audioFile) {
       const bytes = new Uint8Array(await audioFile.arrayBuffer());
       const sha = await sha256Hex(bytes);
+      currentNarrationSha256 = sha;
       const ext = audioFile.name.split(".").pop().toLowerCase();
       const rel = `narration.${ext}`;
       narrationMeta = { file: rel, sha256: sha, sizeBytes: bytes.byteLength };
@@ -4519,18 +5372,22 @@
       });
     } else if (remoteAssetMeta.has("narration")) {
       const prev = remoteAssetMeta.get("narration");
+      currentNarrationSha256 = prev.sha256;
       narrationMeta = { file: prev.file, sha256: prev.sha256, sizeBytes: prev.sizeBytes };
       filesToStage.push({ bundleRelPath: prev.file, reuseSha256: prev.sha256, previousRelPath: prev.file });
     } else {
-      narrationMeta = { file: "narration.mp3", sha256: forPreviewOnly ? "0".repeat(64) : "", sizeBytes: 1 };
+      narrationMeta = { file: "narration.mp3", sha256: forPreviewOnly ? (currentNarrationSha256 || "0".repeat(64)) : "", sizeBytes: 1 };
     }
 
-    // Collect & prepare unique SFX assets once per ID
+    // Collect & prepare unique SFX assets once per ID (both word-anchored & independent timeline sfxEvents)
     const uniqueSfxIds = new Set();
     boxes.forEach((box) => {
       parseWordsWithSfx(box.querySelector(".p-text").value.trim()).forEach((w) => {
         if (w.sfx) uniqueSfxIds.add(w.sfx);
       });
+    });
+    independentSfxEvents.forEach((evt) => {
+      if (evt?.id) uniqueSfxIds.add(evt.id);
     });
 
     const { sfxDescriptors: resolvedSfxDescriptors, sfxFilesToStage } = await resolveSfxAssetsForBuild({
@@ -4588,7 +5445,13 @@
       const effectiveWords = getEffectivePageWords(box);
       const words = effectiveWords.map((w) => {
         const out = { text: w.text, startMs: w.startMs, endMs: w.endMs };
-        if (w.sfxId && sfxDescriptors.has(w.sfxId)) out.sfx = sfxDescriptors.get(w.sfxId);
+        if (w.sfxId && sfxDescriptors.has(w.sfxId)) {
+          const baseDesc = sfxDescriptors.get(w.sfxId);
+          out.sfx = {
+            ...baseDesc,
+            ...(Number.isInteger(w.sfxOffsetMs) && w.sfxOffsetMs !== 0 ? { offsetMs: w.sfxOffsetMs } : {})
+          };
+        }
         return out;
       });
 
@@ -4619,11 +5482,66 @@
       pages
     };
 
-    const pageTimingReport = boxes.map((box, idx) => ({
-      pageNumber: idx + 1,
-      timingStatus: box.dataset.timingStatus || TIMING_STATUS.ESTIMATED,
-      wordCount: pages[idx]?.words?.length || 0
-    }));
+    if (independentSfxEvents.length > 0) {
+      manifest.sfxEvents = independentSfxEvents.map((evt) => {
+        const desc = sfxDescriptors.get(evt.id);
+        const onsetTrimMs = Number.isInteger(evt.onsetTrimMs) && evt.onsetTrimMs > 0
+          ? evt.onsetTrimMs
+          : (desc?.onsetTrimMs || 0);
+        return {
+          eventId: evt.eventId,
+          id: evt.id,
+          file: desc?.file || `sfx/${evt.id}.wav`,
+          sha256: desc?.sha256 || "0".repeat(64),
+          startMs: Math.max(0, Math.round(Number(evt.startMs) || 0)),
+          ...(onsetTrimMs > 0 ? { onsetTrimMs } : {}),
+          ...(typeof evt.gain === "number" && evt.gain !== 1 ? { gain: evt.gain } : {}),
+          ...(Number.isInteger(evt.pageNumber) && evt.pageNumber >= 1 ? { pageNumber: evt.pageNumber } : {})
+        };
+      });
+    }
+
+    const pageTimingReport = [];
+    const provenancePages = [];
+    for (let idx = 0; idx < boxes.length; idx++) {
+      const box = boxes[idx];
+      const page = pages[idx];
+      const status = box.dataset.timingStatus || TIMING_STATUS.ESTIMATED;
+      const evalRes = await evaluateLoadedPageProvenance({
+        page,
+        pageProvenance: box._provenance || null,
+        narrationSha256: narrationMeta.sha256 || ""
+      });
+      pageTimingReport.push({
+        pageNumber: idx + 1,
+        timingStatus: evalRes.verified ? status : TIMING_STATUS.ESTIMATED,
+        provenanceValid: evalRes.verified,
+        wordCount: page?.words?.length || 0
+      });
+      if (evalRes.verified && evalRes.provenance) {
+        provenancePages.push({
+          pageNumber: idx + 1,
+          status: evalRes.provenance.status,
+          method: evalRes.provenance.method,
+          algorithmVersion: evalRes.provenance.algorithmVersion,
+          sourceFingerprint: evalRes.provenance.sourceFingerprint,
+          approvedAt: evalRes.provenance.approvedAt
+        });
+      }
+    }
+
+    if (
+      SHA256_RE.test(narrationMeta.sha256 || "") &&
+      provenancePages.length === pages.length &&
+      pages.length > 0
+    ) {
+      manifest.timingProvenance = {
+        schemaVersion: 1,
+        algorithmVersion: TIMING_ALGORITHM_VERSION,
+        narrationSha256: narrationMeta.sha256,
+        pages: provenancePages
+      };
+    }
 
     return { manifest, filesToStage, pageTimingReport };
   }
@@ -4652,139 +5570,363 @@
     }
   };
 
-  // --- Pure 2D Phone Simulator ---
+  function setPreviewReadiness(state) {
+    const badge = document.getElementById("simReadinessBadge");
+    const retryBtn = document.getElementById("simRetryBtn");
+    const playBtn = document.getElementById("simPlayBtn");
+    if (badge) {
+      badge.textContent = state;
+      badge.className = state === PREVIEW_STATES.ERROR
+        ? "badge err"
+        : state === PREVIEW_STATES.PAUSED
+          ? "badge warn"
+          : state === PREVIEW_STATES.READY || state === PREVIEW_STATES.PLAYING
+            ? "badge ok"
+            : "badge info";
+    }
+    if (retryBtn) retryBtn.style.display = state === PREVIEW_STATES.ERROR ? "inline-flex" : "none";
+    if (playBtn) playBtn.disabled = state === PREVIEW_STATES.BUFFERING || state === PREVIEW_STATES.ERROR;
+  }
+
+  async function waitForNarrationReady(player, timeoutMs = 15000) {
+    if (player.readyState >= 3) return;
+    await new Promise((resolve, reject) => {
+      let done = false;
+      const cleanup = () => {
+        player.removeEventListener("canplaythrough", onOk);
+        player.removeEventListener("canplay", onOk);
+        player.removeEventListener("error", onErr);
+        clearTimeout(timer);
+      };
+      const onOk = () => { if (!done) { done = true; cleanup(); resolve(); } };
+      const onErr = () => { if (!done) { done = true; cleanup(); reject(new Error("تعذر تحميل ملف السرد الصوتي للمعاينة.")); } };
+      const timer = setTimeout(() => {
+        if (!done) { done = true; cleanup(); reject(new Error("انتهت مهلة تجهيز الصوت للمعاينة.")); }
+      }, timeoutMs);
+      player.addEventListener("canplaythrough", onOk);
+      player.addEventListener("canplay", onOk);
+      player.addEventListener("error", onErr);
+      try { player.load(); } catch (_) {}
+    });
+  }
+
+  // --- Pure 2D Phone Simulator (Preloaded AudioBuffer + Look-Ahead Clock Mapper) ---
   window.openLivePreview = async () => {
     const player = document.getElementById("audioPlayer");
     if (!player.src) return showToast("اختر الملف الصوتي أولاً لبدء المعاينة الحية", "err");
 
-    getAudioContext();
-    const { manifest } = await buildBundleDraftAndAssets({ forPreviewOnly: true, targetVersion: 1 });
-    activeSimScript = manifest;
-
-    const boxes = [...document.querySelectorAll(".page-box")];
+    closeLivePreview();
+    const mySeq = ++previewSessionSeq;
     const modal = document.getElementById("previewModal");
-    const seekBar = document.getElementById("simSeekBar");
-    const wordsBox = document.getElementById("simWordsBox");
-    wordsBox.style.direction = manifest.language === "ar" ? "rtl" : "ltr";
     modal.style.display = "flex";
+    setPreviewReadiness(PREVIEW_STATES.BUFFERING);
 
-    player.currentTime = 0;
-    player.play();
-    document.getElementById("simPlayBtn").textContent = "⏸";
+    try {
+      const ctx = getAudioContext();
+      if (ctx.state === "suspended") await ctx.resume();
 
-    let lastRenderedPage = -1;
-    let lastActiveWordIdx = -1;
-    let lastSfxTriggerKey = "";
-    let sfxBannerTimer = null;
+      const { manifest } = await buildBundleDraftAndAssets({ forPreviewOnly: true, targetVersion: 1 });
+      if (mySeq !== previewSessionSeq) return;
+      activeSimScript = manifest;
 
-    const triggerSfxBanner = (sfxId) => {
-      const banner = document.getElementById("simSfxBanner");
-      banner.textContent = `🔊 SFX: ${sfxId}`;
-      banner.classList.add("visible");
-      clearTimeout(sfxBannerTimer);
-      sfxBannerTimer = setTimeout(() => banner.classList.remove("visible"), 1300);
-    };
+      const normalizedEvents = normalizeManifestSfxEvents(manifest);
+      const uniqueSfxIds = [...new Set(normalizedEvents.map((e) => e.sfxId))];
+      const sessionSfxBuffers = new Map();
 
-    const renderSimFrame = () => {
-      const posMs = player.currentTime * 1000;
-      const durMs = Math.max(detectedDurationMs, (player.duration || 1) * 1000);
-      seekBar.value = Math.round((posMs / durMs) * 1000);
-      document.getElementById("simPlayBtn").textContent = player.paused ? "▶" : "⏸";
+      await Promise.all([
+        waitForNarrationReady(player),
+        ...uniqueSfxIds.map(async (sfxId) => {
+          const custom = customSfxFiles.get(sfxId);
+          if (custom?.bytes) {
+            const copy = custom.bytes.buffer.slice(custom.bytes.byteOffset, custom.bytes.byteOffset + custom.bytes.byteLength);
+            sessionSfxBuffers.set(sfxId, await ctx.decodeAudioData(copy));
+            return;
+          }
+          const preservedRemote = !switchedToSynthIds.has(sfxId) ? remoteSfxMeta.get(sfxId) : null;
+          if (preservedRemote?.remoteUrl) {
+            const resp = await fetch(preservedRemote.remoteUrl);
+            if (!resp.ok) throw new Error(`تعذر جلب المؤثر ${sfxId} (HTTP ${resp.status})`);
+            sessionSfxBuffers.set(sfxId, await ctx.decodeAudioData(await resp.arrayBuffer()));
+            return;
+          }
+          const synthMeta = await renderSynthSfxToWavBlob(sfxId);
+          const copy = synthMeta.bytes.buffer.slice(synthMeta.bytes.byteOffset, synthMeta.bytes.byteOffset + synthMeta.bytes.byteLength);
+          sessionSfxBuffers.set(sfxId, await ctx.decodeAudioData(copy));
+        })
+      ]);
 
-      let pIdx = activeSimScript.pages.findIndex((p) => posMs >= p.startTimeMs && posMs < p.endTimeMs);
-      if (pIdx < 0) {
-        pIdx = posMs >= activeSimScript.pages[activeSimScript.pages.length - 1].endTimeMs
-          ? activeSimScript.pages.length - 1
-          : 0;
+      if (mySeq !== previewSessionSeq) {
+        sessionSfxBuffers.clear();
+        return;
       }
 
-      const page = activeSimScript.pages[pIdx];
-      const box = boxes[pIdx];
+      const activeSfxNodes = new Set();
+      const bannerTimers = new Set();
+      let sfxBannerTimer = null;
 
-      if (pIdx !== lastRenderedPage) {
-        lastRenderedPage = pIdx;
-        lastActiveWordIdx = -1;
+      const clearBannerTimers = () => {
+        for (const t of bannerTimers) clearTimeout(t);
+        bannerTimers.clear();
+      };
 
-        const stage = document.getElementById("simPageStage");
-        stage.classList.add("turning");
-        setTimeout(() => stage.classList.remove("turning"), 240);
+      const stopAllScheduledSfx = () => {
+        clearBannerTimers();
+        for (const src of activeSfxNodes) {
+          try { src.stop(0); } catch (_) {}
+          try { src.disconnect(); } catch (_) {}
+        }
+        activeSfxNodes.clear();
+      };
 
-        document.getElementById("simPageBadge").textContent = `Page ${pIdx + 1} of ${activeSimScript.pages.length}`;
-        document.getElementById("simImg").src = safeUrlOrEmpty(box?.querySelector(".p-prev-1")?.src);
+      const triggerSfxBanner = (sfxId) => {
+        const banner = document.getElementById("simSfxBanner");
+        if (!banner) return;
+        banner.textContent = `🔊 SFX: ${sfxId}`;
+        banner.classList.add("visible");
+        clearTimeout(sfxBannerTimer);
+        sfxBannerTimer = setTimeout(() => banner.classList.remove("visible"), 1300);
+      };
 
-        document.getElementById("simWordsViewport").scrollTop = 0;
-        wordsBox.textContent = "";
-        page.words.forEach((w, wi) => {
-          const span = document.createElement("span");
-          span.className = "sim-word";
-          span.dataset.wi = String(wi);
-          span.textContent = w.text;
-          wordsBox.appendChild(span);
-        });
-      }
+      const scheduleSfxNode = (evt, targetCtxTimeSec, playbackRate) => {
+        const buf = sessionSfxBuffers.get(evt.sfxId);
+        if (!buf) return;
+        const src = ctx.createBufferSource();
+        src.buffer = buf;
+        src.playbackRate.value = playbackRate;
+        const gainNode = ctx.createGain();
+        gainNode.gain.value = typeof evt.gain === "number" ? evt.gain : 1;
+        src.connect(gainNode);
+        gainNode.connect(ctx.destination);
 
-      if (page.secondaryImage && page.swapAtMs !== undefined && posMs >= page.swapAtMs) {
-        const img2Src = safeUrlOrEmpty(box?.querySelector(".p-prev-2")?.src);
-        const simImg = document.getElementById("simImg");
-        if (img2Src && simImg.src !== img2Src) simImg.src = img2Src;
-      }
+        const nowSec = ctx.currentTime;
+        const whenSec = Math.max(nowSec, targetCtxTimeSec);
+        const lateSec = Math.max(0, nowSec - targetCtxTimeSec) * playbackRate;
+        if (lateSec >= buf.duration) return;
 
-      const wordEls = wordsBox.querySelectorAll(".sim-word");
-      let currentActiveIdx = -1;
+        activeSfxNodes.add(src);
+        src.onended = () => {
+          activeSfxNodes.delete(src);
+          try { gainNode.disconnect(); } catch (_) {}
+        };
+        src.start(whenSec, lateSec);
 
-      page.words.forEach((w, wi) => {
-        const el = wordEls[wi];
-        if (!el) return;
-        const isActive = posMs >= w.startMs && posMs <= w.endMs;
-        const isSpoken = posMs > w.endMs;
-        el.classList.toggle("active", isActive);
-        el.classList.toggle("spoken", isSpoken);
-        if (isActive) currentActiveIdx = wi;
+        const bannerDelayMs = Math.max(0, Math.round((whenSec - nowSec) * 1000));
+        const tId = setTimeout(() => {
+          bannerTimers.delete(tId);
+          triggerSfxBanner(evt.sfxId);
+        }, bannerDelayMs);
+        bannerTimers.add(tId);
+      };
+
+      const scheduler = createPreviewScheduler({
+        events: normalizedEvents,
+        lookAheadMs: 120,
+        tolerancePastMs: 45,
+        scheduleFn: scheduleSfxNode,
+        stopAllFn: stopAllScheduledSfx
       });
 
-      if (currentActiveIdx >= 0 && currentActiveIdx !== lastActiveWordIdx) {
-        lastActiveWordIdx = currentActiveIdx;
-        const activeEl = wordEls[currentActiveIdx];
-        if (activeEl) activeEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      const boxes = [...document.querySelectorAll(".page-box")];
+      const seekBar = document.getElementById("simSeekBar");
+      const wordsBox = document.getElementById("simWordsBox");
+      wordsBox.style.direction = manifest.language === "ar" ? "rtl" : "ltr";
 
-        const activeWordObj = page.words[currentActiveIdx];
-        const sfxKey = `${pIdx}_${currentActiveIdx}`;
-        if (activeWordObj.sfx && sfxKey !== lastSfxTriggerKey && !player.paused) {
-          lastSfxTriggerKey = sfxKey;
-          playSynthSfx(activeWordObj.sfx.id);
-          triggerSfxBanner(activeWordObj.sfx.id);
+      let lastRenderedPage = -1;
+      let lastActiveWordIdx = -1;
+
+      const onVisibilityChange = () => {
+        if (document.hidden && activePreviewController && !player.paused) {
+          player.pause();
+          scheduler.onPause();
+          setPreviewReadiness(PREVIEW_STATES.PAUSED);
+          document.getElementById("simPlayBtn").textContent = "▶";
         }
-      }
+      };
+      document.addEventListener("visibilitychange", onVisibilityChange);
 
+      activePreviewController = {
+        scheduler,
+        ctx,
+        sessionSfxBuffers,
+        stopAllScheduledSfx,
+        resetWordTracker: () => { lastActiveWordIdx = -1; },
+        dispose: () => {
+          document.removeEventListener("visibilitychange", onVisibilityChange);
+          stopAllScheduledSfx();
+          sessionSfxBuffers.clear();
+          clearTimeout(sfxBannerTimer);
+        }
+      };
+
+      setPreviewReadiness(PREVIEW_STATES.READY);
+      player.currentTime = 0;
+      scheduler.reset();
+      await player.play();
+      if (mySeq !== previewSessionSeq) return;
+      setPreviewReadiness(PREVIEW_STATES.PLAYING);
+      document.getElementById("simPlayBtn").textContent = "⏸";
+
+      const renderSimFrame = () => {
+        if (mySeq !== previewSessionSeq || !activeSimScript) return;
+        const posMs = player.currentTime * 1000;
+        const durMs = Math.max(detectedDurationMs, (player.duration || 1) * 1000);
+        seekBar.value = Math.round((posMs / durMs) * 1000);
+        document.getElementById("simPlayBtn").textContent = player.paused ? "▶" : "⏸";
+
+        if (player.ended) {
+          setPreviewReadiness(PREVIEW_STATES.PAUSED);
+        } else if (!player.paused) {
+          scheduler.onTick({
+            posMs,
+            ctxTimeSec: ctx.currentTime,
+            playbackRate: player.playbackRate || 1,
+            isPlaying: true
+          });
+        }
+
+        let pIdx = activeSimScript.pages.findIndex((p) => posMs >= p.startTimeMs && posMs < p.endTimeMs);
+        if (pIdx < 0) {
+          pIdx = posMs >= activeSimScript.pages[activeSimScript.pages.length - 1].endTimeMs
+            ? activeSimScript.pages.length - 1
+            : 0;
+        }
+
+        const page = activeSimScript.pages[pIdx];
+        const box = boxes[pIdx];
+        const img1Src = safeUrlOrEmpty(box?.querySelector(".p-prev-1")?.src);
+        const img2Src = safeUrlOrEmpty(box?.querySelector(".p-prev-2")?.src);
+        const simImg = document.getElementById("simImg");
+
+        if (pIdx !== lastRenderedPage) {
+          lastRenderedPage = pIdx;
+          lastActiveWordIdx = -1;
+
+          const stage = document.getElementById("simPageStage");
+          stage.classList.add("turning");
+          setTimeout(() => stage.classList.remove("turning"), 240);
+
+          document.getElementById("simPageBadge").textContent = `Page ${pIdx + 1} of ${activeSimScript.pages.length}`;
+          if (img1Src) simImg.src = img1Src;
+
+          document.getElementById("simWordsViewport").scrollTop = 0;
+          wordsBox.textContent = "";
+          page.words.forEach((w, wi) => {
+            const span = document.createElement("span");
+            span.className = "sim-word";
+            span.dataset.wi = String(wi);
+            span.textContent = w.text;
+            wordsBox.appendChild(span);
+          });
+        }
+
+        // Handle forward AND backward seek image swap cleanly
+        if (page.secondaryImage && page.swapAtMs !== undefined) {
+          if (posMs >= page.swapAtMs) {
+            if (img2Src && simImg.src !== img2Src) simImg.src = img2Src;
+          } else if (img1Src && simImg.src !== img1Src) {
+            simImg.src = img1Src;
+          }
+        }
+
+        const wordEls = wordsBox.querySelectorAll(".sim-word");
+        let currentActiveIdx = -1;
+
+        page.words.forEach((w, wi) => {
+          const el = wordEls[wi];
+          if (!el) return;
+          const isActive = posMs >= w.startMs && posMs <= w.endMs;
+          const isSpoken = posMs > w.endMs;
+          el.classList.toggle("active", isActive);
+          el.classList.toggle("spoken", isSpoken);
+          if (isActive) currentActiveIdx = wi;
+        });
+
+        if (currentActiveIdx >= 0 && currentActiveIdx !== lastActiveWordIdx) {
+          lastActiveWordIdx = currentActiveIdx;
+          const activeEl = wordEls[currentActiveIdx];
+          if (activeEl) activeEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        }
+
+        simAnimFrame = requestAnimationFrame(renderSimFrame);
+      };
       simAnimFrame = requestAnimationFrame(renderSimFrame);
-    };
-    simAnimFrame = requestAnimationFrame(renderSimFrame);
+    } catch (e) {
+      if (mySeq !== previewSessionSeq) return;
+      setPreviewReadiness(PREVIEW_STATES.ERROR);
+      showToast("تعذر تشغيل المعاينة الحية: " + e.message, "err");
+      log("❌ فشل تجهيز المعاينة الحية: " + e.message);
+    }
   };
 
-  window.toggleSimPlay = () => {
+  window.toggleSimPlay = async () => {
     const player = document.getElementById("audioPlayer");
-    if (player.paused) player.play(); else player.pause();
+    if (!activePreviewController) return;
+    if (player.paused) {
+      try {
+        if (activePreviewController.ctx?.state === "suspended") {
+          await activePreviewController.ctx.resume();
+        }
+        activePreviewController.scheduler.onSeek({ posMs: player.currentTime * 1000 });
+        await player.play();
+        setPreviewReadiness(PREVIEW_STATES.PLAYING);
+        document.getElementById("simPlayBtn").textContent = "⏸";
+      } catch (e) {
+        setPreviewReadiness(PREVIEW_STATES.ERROR);
+        showToast("تعذر استئناف التشغيل: " + e.message, "err");
+      }
+    } else {
+      player.pause();
+      activePreviewController.scheduler.onPause();
+      setPreviewReadiness(PREVIEW_STATES.PAUSED);
+      document.getElementById("simPlayBtn").textContent = "▶";
+    }
   };
 
-  window.replaySimPage = () => {
-    if (!activeSimScript) return;
+  window.replaySimPage = async () => {
+    if (!activeSimScript || !activePreviewController) return;
     const player = document.getElementById("audioPlayer");
     const posMs = player.currentTime * 1000;
-    const pIdx = Math.max(0, activeSimScript.pages.findIndex((p) => posMs >= p.startTimeMs && posMs < p.endTimeMs));
-    player.currentTime = activeSimScript.pages[pIdx].startTimeMs / 1000;
-    player.play();
+    const foundIdx = activeSimScript.pages.findIndex((p) => posMs >= p.startTimeMs && posMs < p.endTimeMs);
+    const pIdx = foundIdx >= 0 ? foundIdx : (posMs >= activeSimScript.pages[activeSimScript.pages.length - 1].endTimeMs ? activeSimScript.pages.length - 1 : 0);
+    const pageStartMs = activeSimScript.pages[pIdx].startTimeMs;
+
+    player.currentTime = pageStartMs / 1000;
+    activePreviewController.resetWordTracker();
+    activePreviewController.scheduler.onReplayPage({ pageStartMs });
+    try {
+      await player.play();
+      setPreviewReadiness(PREVIEW_STATES.PLAYING);
+    } catch (e) {
+      setPreviewReadiness(PREVIEW_STATES.ERROR);
+      showToast("تعذر إعادة الصفحة: " + e.message, "err");
+    }
   };
 
   window.seekSimAudio = (val) => {
     const player = document.getElementById("audioPlayer");
     const durSec = player.duration || (detectedDurationMs / 1000);
-    player.currentTime = (Number(val) / 1000) * durSec;
+    const targetSec = (Number(val) / 1000) * durSec;
+    player.currentTime = targetSec;
+    if (activePreviewController) {
+      activePreviewController.resetWordTracker();
+      activePreviewController.scheduler.onSeek({ posMs: targetSec * 1000 });
+    }
   };
 
   window.closeLivePreview = () => {
+    previewSessionSeq++;
     document.getElementById("previewModal").style.display = "none";
     document.getElementById("audioPlayer").pause();
-    if (simAnimFrame) cancelAnimationFrame(simAnimFrame);
+    if (simAnimFrame) {
+      cancelAnimationFrame(simAnimFrame);
+      simAnimFrame = null;
+    }
+    if (activePreviewController) {
+      activePreviewController.dispose();
+      activePreviewController = null;
+    }
+    activeSimScript = null;
+    setPreviewReadiness(PREVIEW_STATES.IDLE);
   };
 
   window.retryFirestoreOnly = async () => {
@@ -4857,10 +5999,22 @@
       btn.disabled = true;
       setProgress(5);
 
-      const pageTimingReport = boxes.map((box, idx) => ({
-        pageNumber: idx + 1,
-        timingStatus: box.dataset.timingStatus || TIMING_STATUS.ESTIMATED
-      }));
+      await Promise.all(boxes.map((b) => b._provenancePromise).filter(Boolean));
+      const activeNarSha = currentNarrationSha256 || remoteAssetMeta.get("narration")?.sha256 || "";
+      const pageTimingReport = boxes.map((box, idx) => {
+        const status = box.dataset.timingStatus || TIMING_STATUS.ESTIMATED;
+        const provValid = Boolean(
+          (status === TIMING_STATUS.IMPORTED || status === TIMING_STATUS.APPROVED) &&
+          box._provenance &&
+          SHA256_RE.test(box._provenance.sourceFingerprint || "") &&
+          (!activeNarSha || box._provenance.narrationSha256 === activeNarSha)
+        );
+        return {
+          pageNumber: idx + 1,
+          timingStatus: provValid ? status : TIMING_STATUS.ESTIMATED,
+          provenanceValid: provValid
+        };
+      });
 
       const sourceVersionDir = editState?.previousManifest
         ? `stories/${editState.slug}/versions/v${String(editState.previousManifest.version).padStart(3, "0")}`
@@ -4934,9 +6088,17 @@
     const savedCfg = localStorage.getItem("sm_fb_cfg");
     if (savedCfg) {
       try {
-        document.getElementById("fbConfigRaw").value = savedCfg;
-        bootFirebase(JSON.parse(savedCfg));
-      } catch (_) {}
+        const parsedCfg = JSON.parse(savedCfg);
+        if (parsedCfg?.projectId === EXPECTED_PROJECT_ID) {
+          document.getElementById("fbConfigRaw").value = savedCfg;
+          bootFirebase(parsedCfg);
+        } else {
+          localStorage.removeItem("sm_fb_cfg");
+          log(`⚠️ تم مسح إعداد Firebase المحفوظ لأن projectId (${parsedCfg?.projectId || "unknown"}) لا يطابق المشروع المعتمد (${EXPECTED_PROJECT_ID}).`);
+        }
+      } catch (_) {
+        localStorage.removeItem("sm_fb_cfg");
+      }
     }
     loadDemoTemplate();
     drawMasterWaveform();

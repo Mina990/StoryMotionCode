@@ -77,3 +77,77 @@ test("rejects invalid timing (word outside page range and totalDurationMs mismat
   assert.ok(errors.some((e) => e.includes("outside page range")));
   assert.ok(errors.some((e) => e.includes("totalDurationMs")));
 });
+
+test("accepts optional hybrid SFX fields (offsetMs, onsetTrimMs, gain, sfxEvents) and valid timingProvenance", () => {
+  const manifest = loadFixture("valid_en_story_v2.json");
+  manifest.pages[0].words[3].sfx.offsetMs = -150;
+  manifest.pages[0].words[3].sfx.onsetTrimMs = 35;
+  manifest.pages[0].words[3].sfx.gain = 0.85;
+  manifest.sfxEvents = [
+    {
+      eventId: "evt_1_ambient",
+      id: "wind",
+      file: "sfx/chime.mp3",
+      sha256: manifest.pages[0].words[3].sfx.sha256,
+      startMs: 500,
+      onsetTrimMs: 25,
+      gain: 0.7,
+      pageNumber: 1,
+    },
+  ];
+  manifest.timingProvenance = {
+    schemaVersion: 1,
+    algorithmVersion: "sm-provenance-v1",
+    narrationSha256: manifest.narration.sha256,
+    pages: manifest.pages.map((p) => ({
+      pageNumber: p.pageNumber,
+      status: "APPROVED",
+      method: "manual_word_editor",
+      algorithmVersion: "sm-provenance-v1",
+      sourceFingerprint: "f".repeat(64),
+      approvedAt: "2026-11-29T15:00:00Z",
+      approvedBy: "PHA14vbeWyQHeUWPArrnNoDTBYq1",
+    })),
+  };
+  const errors = validateManifestV2(manifest);
+  assert.deepEqual(errors, []);
+});
+
+test("rejects ESTIMATED timingProvenance, narrationSha256 mismatch, out-of-bounds offsetMs, and duplicate sfxEvents eventId", () => {
+  const manifest = loadFixture("valid_en_story_v2.json");
+  manifest.pages[0].words[3].sfx.offsetMs = -5000; // word starts at 1200 -> -3800ms < 0
+  manifest.sfxEvents = [
+    {
+      eventId: "dup_evt",
+      id: "wind",
+      file: "sfx/chime.mp3",
+      sha256: manifest.pages[0].words[3].sfx.sha256,
+      startMs: 100,
+    },
+    {
+      eventId: "dup_evt",
+      id: "wind",
+      file: "sfx/chime.mp3",
+      sha256: manifest.pages[0].words[3].sfx.sha256,
+      startMs: 300,
+    },
+  ];
+  manifest.timingProvenance = {
+    schemaVersion: 1,
+    algorithmVersion: "sm-provenance-v1",
+    narrationSha256: "0".repeat(64),
+    pages: manifest.pages.map((p) => ({
+      pageNumber: p.pageNumber,
+      status: "ESTIMATED",
+      method: "weighted_estimate",
+      algorithmVersion: "sm-provenance-v1",
+      sourceFingerprint: "e".repeat(64),
+      approvedAt: "2026-11-29T15:00:00Z",
+    })),
+  };
+  const errors = validateManifestV2(manifest);
+  assert.ok(errors.some((e) => e.includes("triggerMs")));
+  assert.ok(errors.some((e) => e.includes("duplicate eventId")));
+  assert.ok(errors.some((e) => e.includes("narrationSha256 does not match")));
+  assert.ok(errors.some((e) => e.includes("status must be IMPORTED or APPROVED")));
+});

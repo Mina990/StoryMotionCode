@@ -1,8 +1,8 @@
 # StoryMotion — Technical Product Specification
 
 **Document:** `StoryMotion-Technical-Specification.md`  
-**Specification version:** 2.0.0  
-**Status:** Amended authoritative baseline (Online-only streaming, 2D-only animations, Fixed-UID publisher auth)  
+**Specification version:** 2.1.0  
+**Status:** Amended authoritative baseline (Online-only streaming, 2D-only animations, Fixed-UID publisher auth, Hybrid SFX & Timing Provenance)  
 **Prepared:** 28 November 2026 | **Amended:** 29 November 2026  
 **Product:** StoryMotion — Interactive Illustrated Audio Stories  
 **Android application ID:** `com.storymotion.app`  
@@ -117,7 +117,7 @@ The main Library is an interactive book-cover discovery interface leading to a d
 
 - Mandatory Google sign-in.
 - Library catalog, real cover rendering (`coverUrl`), search, categories, sorting, favorites filter.
-- Top Rated and Recently Added sections (`New` strictly for unrated stories where `ratingCount <= 0`).
+- Top Rated and Recently Added sections (`Unrated` strictly for unrated stories where `ratingCount <= 0`).
 - Dedicated Story Details screen with `Start Reading` online-validation flow.
 - 2D book extraction, flat 2D opening/closing choreography, and 2D page transitions.
 - Portrait single-page reader.
@@ -273,7 +273,7 @@ The Library displays interactive, tappable book cards side by side in a responsi
 - Subtle left spine crease/shadow.
 - Title with a maximum of two lines.
 - Category and page count.
-- Average rating and rating count (`displayedStars = averageRating / 2` plus numeric `/10`), or **`New`** strictly when `ratingCount <= 0`. Never show `0.0/10` or `NaN` for unrated stories.
+- Average rating and rating count (`displayedStars = averageRating / 2` plus numeric `/10`), or **`Unrated`** strictly when `ratingCount <= 0`. Never show `0.0/10` or `NaN` for unrated stories.
 - Favorite indicator.
 - Completion indicator.
 - Reading-progress indicator when progress exists.
@@ -315,7 +315,7 @@ Tapping any valid published story card in the Library MUST navigate to a dedicat
 
 - High-resolution cover image (`coverUrl`, 0.70 aspect ratio, memory-only cache).
 - Story title, category, language (`en` / `ar`), page count, and formatted total duration (`durationMs`).
-- Rating summary (`displayedStars` + `averageRating/10 (ratingCount)` or **`New`** when `ratingCount <= 0`).
+- Rating summary (`displayedStars` + `averageRating/10 (ratingCount)` or **`Unrated`** when `ratingCount <= 0`).
 - Favorite toggle synced with `users/{uid}/favorites/{storyId}`.
 - Saved reading-progress summary (e.g., `Page X of Y`, percentage, or `Completed`) when `users/{uid}/progress/{storyId}` exists.
 - Primary **`Start Reading`** (or **`Resume Reading`**) CTA plus optional **`Start from Beginning`** when resumable progress exists.
@@ -520,7 +520,7 @@ Examples:
 - 8.0/10 → 4.0/5 stars
 - 7.5/10 → 3.75/5 stars
 
-The numeric score remains visible and must not be rounded to hide meaningful differences. The star graphic may use fractional fill. When `ratingCount == 0`, show `New` or `No ratings yet`; never show `NaN` or divide by zero.
+The numeric score remains visible and must not be rounded to hide meaningful differences. The star graphic may use fractional fill. When `ratingCount == 0`, show `Unrated` or `No ratings yet`; never show `NaN` or divide by zero.
 
 ---
 
@@ -542,7 +542,7 @@ function isAdmin() {
 ```
 
 - The immutable Firebase Auth UID (`PHA14vbeWyQHeUWPArrnNoDTBYq1`), verified email (`email_verified == true`), and exact email (`dr.developer.90@gmail.com`) are **authoritative**.
-- `/admins/{adminUid}` MAY exist for optional Studio operational diagnostics (`allow get: if isSignedIn() && isValidId(adminUid) && request.auth.uid == adminUid; allow list, create, update, delete: if false;`), but `/admins/{uid}` MUST NOT independently grant or block an otherwise authorized publisher.
+- `/admins/{adminUid}` MAY exist for optional Studio operational diagnostics (`allow get: if isAdmin() && isValidId(adminUid) && request.auth.uid == adminUid; allow list, create, update, delete: if false;`), restricting client reads strictly to the verified `isAdmin()` publisher UID. `/admins/{uid}` MUST NOT independently grant or block an otherwise authorized publisher.
 - A client-editable `isAdmin` flag inside `users/{uid}` is strictly rejected by `isValidUserProfile()`.
 
 **Explicit Permission Matrix (Readers vs Authorized Publisher):**
@@ -554,7 +554,7 @@ function isAdmin() {
 | Read `stories/{id}` (`isPublished == true`) | Deny | Allow (`get` & aligned `isPublished == true` query) | Allow |
 | Read unpublished/incomplete `stories/{id}` or unfiltered query | Deny | **Deny** | Allow |
 | Create / update metadata / delete `stories/{id}` | Deny | **Deny** | Allow (aggregates & `createdAt` preserved on update) |
-| Read own `admins/{uid}` (`get`) | Deny | Allow own UID only | Allow own UID only (diagnostic) |
+| Read own `admins/{uid}` (`get`) | Deny | **Deny** | Allow own UID only (diagnostic) |
 | List / create / update / delete `admins/{uid}` | Deny | Deny | Deny (Admin SDK / Console only) |
 | Read / create / update / delete own `users/{uid}` | Deny | Allow own UID only (strict `hasOnly`) | Allow own UID only |
 | Read / write another user's `users/{otherUid}` | Deny | **Deny** | **Deny** |
@@ -604,7 +604,7 @@ At minimum, automated emulator tests MUST verify:
 - Ordinary signed-in readers can `get` and `list` ONLY published catalog documents (`where("isPublished", "==", true)`).
 - Ordinary signed-in readers cannot run unfiltered `stories` queries, read drafts/incomplete probe records, or create/update/publish/delete stories.
 - Only `PHA14vbeWyQHeUWPArrnNoDTBYq1` + verified `dr.developer.90@gmail.com` passes `isAdmin()`, EVEN WITHOUT an `/admins/{uid}` document; same email with a different UID, or same UID with a different or unverified email, MUST fail.
-- Nobody (including `isAdmin()`) can list, create, update, or delete `/admins/{uid}` from client SDK/REST.
+- Ordinary signed-in readers cannot `get` `/admins/{uid}`, and nobody (including `isAdmin()`) can list, create, update, or delete `/admins/{uid}` from client SDK/REST.
 - Users cannot read or write another user's profile, progress, favorites, or rating.
 - Users cannot write a rating outside 1–10 or update aggregate fields without the matching atomic rating operation (including parallel concurrent contention tests).
 - A story's `ratingCount`, `ratingSum`, and `averageRating` cannot become negative, inconsistent, or be overwritten by admin metadata updates.
@@ -699,14 +699,40 @@ The following example is illustrative. A formal JSON Schema file should be added
           "sfx": {
             "id": "wind",
             "file": "sfx/wind.mp3",
-            "sha256": "<sha256-hex>"
+            "sha256": "<sha256-hex>",
+            "offsetMs": -120,
+            "onsetTrimMs": 35,
+            "gain": 0.85
           }
         }
       ]
     }
-  ]
+  ],
+  "sfxEvents": [
+    {
+      "id": "thunder_bed",
+      "file": "sfx/thunder.mp3",
+      "sha256": "<sha256-hex>",
+      "startMs": 4200,
+      "onsetTrimMs": 0,
+      "gain": 0.9,
+      "pageNumber": 1
+    }
+  ],
+  "timingProvenance": {
+    "algorithmVersion": "sm-align-v2",
+    "narrationSha256": "<narration-sha256-hex>",
+    "verifiedPageCount": 1,
+    "estimatedPageCount": 0
+  }
 }
 ```
+
+Additive Schema v2 compatibility notes:
+
+- `word.sfx` optional `offsetMs` (`-5000..5000`, default `0`), `onsetTrimMs` (`>= 0`, default `0`), and `gain` (`0.0..2.0`, default `1.0`) remain backward compatible with `v001`/`v002` manifests that omit them.
+- Optional root `sfxEvents[]` supports independent ambient/multi-word/page-spanning SFX (`startMs >= 0` within `[0, totalDurationMs]`, `onsetTrimMs`, `gain`, optional `pageNumber`), normalized alongside `word.sfx` into a single internal timeline without duplicate playback.
+- Optional root `timingProvenance` binds verified page word alignments to `algorithmVersion` and `narrationSha256` (`sha256` of per-page `(algorithmVersion, narrationSha256, startTimeMs, endTimeMs, normalizedWords)`). Missing or mismatched provenance MUST fail closed to `ESTIMATED`.
 
 ## 8.4 Timing Rules
 
@@ -751,13 +777,14 @@ Arabic and English must both be supported. Tokenization, reading order, punctuat
 
 ## 8.6 Sound Effect Rules
 
-- SFX are optional assets inside the story's versioned CDN directory, buffered transiently into `SoundPool` / session memory only while the story is open (never persisted to disk).
-- A word can reference an SFX event.
+- SFX are optional assets inside the story's versioned CDN directory, preloaded/decoded transiently into `SoundPool` (Android) or Web Audio `AudioBuffer`s (Studio) in session memory only while the story is open (never persisted to disk).
+- Hybrid authoring model: an effect MAY be word-anchored (`word.sfx` with optional signed `offsetMs`) OR placed on the independent `sfxEvents[]` timeline; internally both normalize into one ordered runtime event list without duplicate emission.
+- Optional non-destructive `onsetTrimMs` seeks past leading silence in the decoded SFX buffer at playback time without altering the file's SHA-256 hash; optional `gain` (`0.0..2.0`) scales playback loudness without modifying narration volume.
 - SFX must not pause or replace the primary narration.
 - Limit simultaneous SFX voices to avoid overwhelming narration or exhausting audio resources.
-- Track which `(pageNumber, wordIndex, playbackPass)` events have fired.
-- Seeking forward must not replay every skipped SFX.
-- Seeking backward and playing through a word again may trigger that word's SFX again.
+- Schedule SFX ahead of crossing using a bounded look-ahead window (`120 ms` recommended against the master narration clock, targeting `<= 50 ms` synchronization error under steady playback) and track which normalized event key + `playbackPass` has fired.
+- Seeking forward must not replay every skipped SFX; active SFX voices and queued triggers must cancel and reconcile cleanly on seek, pause, resume, replay, or visibility loss.
+- Seeking backward and playing through an event's `triggerMs` again may trigger that SFX again.
 - Re-entering a page and replaying it must produce predictable SFX behavior.
 - Provide a global SFX mute control independently from narration volume.
 
@@ -831,19 +858,21 @@ The current prototype is a useful starting point, but it must not be treated as 
 - Never place a GitHub token in the Android app.
 - Never commit a GitHub PAT or Firebase service-account private key.
 - Never put Firebase Admin SDK credentials in browser JavaScript.
-- Do not use `localStorage` for privileged credentials (in-memory session PAT only; actively scrub legacy `sm_gh_token`).
-- Publisher authorization in Firestore Rules enforces the fixed UID (`PHA14vbeWyQHeUWPArrnNoDTBYq1`), `email_verified == true`, and exact email (`dr.developer.90@gmail.com`). Studio `verifyAdminAccessCore()` MUST validate `user.uid`, `user.email`, `user.emailVerified`, and refreshed ID token claims (`getIdTokenResult(user, true)`); `/admins/{uid}` is checked strictly as a non-blocking operational diagnostic (`allowlistStatus`) and MUST NOT grant or block publishing access.
+- Do not use `localStorage` for privileged credentials (in-memory session PAT only; actively scrub legacy `sm_gh_token`, plus full session/runtime scrub `scrubAuthSessionData()` on sign-out, auth loss, and failed verification).
+- Reject Firebase configs whose `projectId` is not `storymotion-1d8cb` cleanly during manual entry, `bootFirebase`, and saved config reload.
+- Publisher authorization in Firestore Rules enforces the fixed UID (`PHA14vbeWyQHeUWPArrnNoDTBYq1`), `email_verified == true`, and exact email (`dr.developer.90@gmail.com`). Studio `verifyAdminAccessCore()` MUST validate `user.uid`, `user.email`, `user.emailVerified`, and refreshed ID token claims (`getIdTokenResult(user, true)`, strictly rejecting missing `sub`/`user_id` claims without UID fallback); `/admins/{uid}` is checked strictly as a non-blocking operational diagnostic (`allowlistStatus`) and MUST NOT grant or block publishing access.
+- Word timing provenance (`computePageTimingFingerprint`) binds `IMPORTED`/`APPROVED` status to canonical SHA-256 of `(algorithmVersion, narrationSha256, pageStartMs, pageEndMs, normalizedWords)` and fails closed to `ESTIMATED` when missing, reopened from un-provenanced `v001`/`v002` manifests, or invalidated by audio/text/boundary edits.
 - All Studio Firestore REST calls MUST target Named Database `ai-studio-android-storymot-65b8753a-4916-4fea-ac52-592a6599b2c3` (`:runQuery`, `:commit`, `/stories/{id}`).
 - Because browser-only GitHub publishing requires a GitHub PAT, the PAT must be narrowly scoped, held only in memory, and used only in the local trusted operator session.
 
 ## 9.6 Catalog Querying, Read-Only Fallback, and 3-Tier Record Classification
 
-- **Primary Admin Catalog Load:** Studio queries `stories` using paginated unfiltered `POST :runQuery` ordered by `__name__` so both published (`isPublished == true`) and draft (`isPublished == false`) stories are returned deterministically across pages.
-- **Confirmed `PERMISSION_DENIED`-Only Fallback:** Only when the primary unfiltered `runQuery` fails specifically with `PERMISSION_DENIED` (never on network errors, 5xx, 4xx `INVALID_ARGUMENT`, or missing database errors), Studio runs a `POST :runQuery` filtered to `isPublished == true`, displays a prominent **`Read-only — Published Stories Only`** banner preserving the primary `PERMISSION_DENIED` diagnostic, excludes any unpublished records, and **locks all catalog mutations** (Edit, Delete, Publish, Retry Firestore, Incomplete Cleanup). Fallback mode MUST NEVER be misreported as full admin catalog access.
+- **Primary Admin Catalog Load:** Studio queries `stories` using paginated unfiltered `POST :runQuery` ordered by `__name__` so both published (`isPublished == true`) and draft (`isPublished == false`) stories are returned deterministically across pages, flagging `truncated: true` with an explicit operator warning if `maxPages` is reached.
+- **Confirmed `PERMISSION_DENIED`-Only Fallback & Fail-Closed Lock:** Only when the primary unfiltered `runQuery` fails specifically with `PERMISSION_DENIED` (never on network errors, 5xx, 4xx `INVALID_ARGUMENT`, or missing database errors), Studio runs a `POST :runQuery` filtered to `isPublished == true`, displays a prominent **`Read-only — Published Stories Only`** banner preserving the primary `PERMISSION_DENIED` diagnostic, excludes any unpublished records, and **locks all catalog mutations** (Edit, Delete, Publish, Retry Firestore, Incomplete Cleanup). Non-`PERMISSION_DENIED` catalog load errors and unauthenticated/unauthorized states MUST likewise engage `setCatalogMutationLock(true)` (fail closed). Fallback mode MUST NEVER be misreported as full admin catalog access.
 - **3-Tier Story Record Classification (`classifyStoryCatalogDoc`):**
   1. **Valid Schema v2 (`valid_v2`):** Complete camelCase Schema v2 catalog document; editable and republishable into `vNNN`.
   2. **Legacy v1 (`legacy_v1`):** `snake_case` prototype document (`cover_url`, `json_url`, `audio_url`, etc.); flagged for explicit migration (`migrated_legacy_to_v2`), blocking automatic deletion if `ratingCount > 0` or `ratingSum > 0`, and re-reading live state on every retry so already-deleted docs never repeat `DELETE`.
-  3. **Incomplete / Test Probe (`incomplete`):** Partial or diagnostic records (e.g., `admin_rules_probe` missing required Schema v2/v1 fields); MUST NOT be treated as valid V2 stories, MUST NOT be silently overwritten or silently deleted during publish, and require explicit operator confirmation via `deleteIncompleteRecordCore()` for cleanup.
+  3. **Incomplete / Test Probe (`incomplete`):** Partial or diagnostic records (e.g., `admin_rules_probe` missing required Schema v2/v1 fields); MUST NOT be treated as valid V2 stories, MUST NOT be silently overwritten or silently deleted during publish, and require explicit maintenance authorization (`allowMaintenanceDelete: true` + `confirmed: true` in `deleteIncompleteRecordCore()`, with inline delete disabled in the main Studio UI).
 
 ## 9.7 GitHub Publishing Protocol
 
@@ -966,11 +995,13 @@ Arabic requirements:
 
 ## 11.5 SFX Playback
 
-- Use a separate SFX engine from the narration player.
+- Use a separate SFX engine from the narration player (`SoundPool` in Android; preloaded `AudioBuffer` + Web Audio `GainNode` look-ahead scheduler in Studio).
+- Preload/decode session SFX buffers before starting synced playback, and release them cleanly when the Reader/Preview closes.
+- Normalize both word-anchored `word.sfx` (including `offsetMs`) and independent `sfxEvents[]` into one ordered runtime event timeline, respecting `onsetTrimMs`, `gain`, and active narration `playbackRate`.
 - SFX must not pause or replace narration.
-- Trigger once when continuous playback crosses the associated word's `startMs`.
-- Maintain a triggered-event set for the current playback pass.
-- On seek, rebuild/reset the set according to the new playback position so only future crossings trigger.
+- Trigger once per `playbackPass` using a look-ahead window (`120 ms` recommended, `<= 50 ms` sync error target) as continuous narration crosses `triggerMs = word.startMs + (offsetMs ?? 0)` or `event.startMs`.
+- Maintain active voices and a triggered-event set for the current playback pass.
+- On pause, seek (forward or backward), replay, or visibility change, cancel active/queued SFX voices cleanly and rebuild the triggered-event set at the new narration position so skipped events do not fire and rewound events re-arm cleanly.
 - Limit concurrent SFX and release resources when Reader closes.
 - SFX mute must not mute the narration track.
 
@@ -1333,7 +1364,7 @@ Each phase must be reviewed and accepted before the next phase expands the scope
 
 - Online catalog loading and network/empty/retry states.
 - Interactive responsive cover grid rendering real `coverUrl` artwork (`0.70` ratio, Coil memory cache only, `diskCachePolicy(CachePolicy.DISABLED)`).
-- Top Rated and Recently Added sections (`New` badge strictly when `ratingCount <= 0`).
+- Top Rated and Recently Added sections (`Unrated` badge strictly when `ratingCount <= 0`).
 - Search, categories, favorites filter, sorting.
 - Dedicated **Story Details** screen with cover, metadata, rating display, favorite toggle, progress status, and **`Start Reading`** online-validation entry point.
 - Settings entry point.
@@ -1412,7 +1443,7 @@ Each phase must be reviewed and accepted before the next phase expands the scope
 - [ ] Loading, empty, offline, and retry states are implemented.
 - [ ] Book cards display real `coverUrl` art preserving the 0.70 width-to-height ratio (memory cache only).
 - [ ] Tapping any valid published story opens the dedicated Story Details screen.
-- [ ] Top Rated/Recently Added display correct data; unrated stories (`ratingCount <= 0`) show `New`.
+- [ ] Top Rated/Recently Added display correct data; unrated stories (`ratingCount <= 0`) show `Unrated`.
 - [ ] Search, categories, favorites, and sorting work together.
 - [ ] Rotation preserves library UI state.
 
@@ -1453,7 +1484,7 @@ Each phase must be reviewed and accepted before the next phase expands the scope
 - [ ] User rating is one integer from 1 to 10 per story.
 - [ ] Aggregate sum/count/average match individual ratings.
 - [ ] Rating changes are transactional and security-rule validated.
-- [ ] Unrated stories show `New` rather than an invalid numeric average.
+- [ ] Unrated stories show `Unrated` rather than an invalid numeric average.
 
 ## Security and Privacy
 
@@ -1512,4 +1543,5 @@ Official documentation to consult during implementation:
 |---|---|---|
 | 1.0.0 | 2026-11-28 | Initial consolidated baseline. Confirmed mandatory Google sign-in, rating scale 1–10 with 5-star display, user subcollections, no quota/ads, GitHub versioned content, local bundles, synchronized Reader, and phased implementation. |
 | 2.0.0 | 2026-11-29 | Superseding amendment: switched StoryMotion to strictly online-only streaming (prohibiting offline playback, persistent local story storage, `filesDir/story_bundles/`, Room bundles, `SimpleCache`, disk media caches, and `Clear Local Story Downloads`); mandated pure 2D book & page-turn animations (prohibiting `rotationY`, `cameraDistance`, 3D perspective, and mesh deformation); added interactive cover Library + dedicated Story Details (`Start Reading`) + `New` strictly for `ratingCount <= 0`; documented fixed-UID (`PHA14vbeWyQHeUWPArrnNoDTBYq1`) + verified-email publisher policy, explicit reader permission matrix, Studio `PERMISSION_DENIED`-only read-only fallback, 3-tier record classification, verified project `storymotion-1d8cb` / Named DB, and verified GitHub Raw HTTP `206` byte-range support. |
+| 2.1.0 | 2026-11-29 | Stage 1A/1B stabilization amendment: renamed zero-rating badge from `New` to `Unrated`; restricted `/admins/{uid}` `get` rule to `isAdmin()` only; documented additive Schema v2 hybrid SFX fields (`word.sfx.offsetMs`/`onsetTrimMs`/`gain`, `sfxEvents[]`) and `timingProvenance` (`narrationSha256` + `algorithmVersion` fingerprint binding); documented preloaded `AudioBuffer`/`SoundPool` look-ahead SFX scheduling (`<= 50 ms` sync target); documented Studio security hardening (strict `projectId`, `sub`/`user_id` JWT check, session scrub, fail-closed catalog error lock, `maxPages` truncation banner, disabled inline incomplete deletion). |
 

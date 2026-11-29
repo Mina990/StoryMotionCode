@@ -172,7 +172,7 @@ service cloud.firestore {
     }
 
     match /admins/{adminUid} {
-      allow get: if isSignedIn() && isValidId(adminUid) && request.auth.uid == adminUid;
+      allow get: if isAdmin() && isValidId(adminUid) && request.auth.uid == adminUid;
       allow list, create, update, delete: if false;
     }
 

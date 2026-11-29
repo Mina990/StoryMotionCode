@@ -207,4 +207,145 @@ class StoryManifestV2Test {
 
         assertTrue(StoryManifestParser.parse(invalidJson).isFailure)
     }
+
+    @Test
+    fun parsesAndValidatesHybridSfxEventsAndTimingProvenance() {
+        val json = """
+            {
+              "schemaVersion": 2,
+              "storyId": "lighthouse_signal",
+              "version": 3,
+              "title": "The Signal at Blackrock",
+              "language": "en",
+              "totalDurationMs": 8400,
+              "narration": {
+                "file": "narration.mp3",
+                "sha256": "a1b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccddeeff00",
+                "sizeBytes": 134400
+              },
+              "cover": {
+                "file": "cover.webp",
+                "sha256": "b1c2d3e4f5061728394a5b6c7d8e9f00112233445566778899aabbccddeeff11",
+                "sizeBytes": 48200,
+                "width": 700,
+                "height": 1000
+              },
+              "pages": [
+                {
+                  "pageNumber": 1,
+                  "startTimeMs": 0,
+                  "endTimeMs": 8400,
+                  "primaryImage": "images/page_001_a.webp",
+                  "words": [
+                    { "text": "The", "startMs": 0, "endMs": 400 },
+                    {
+                      "text": "wind",
+                      "startMs": 400,
+                      "endMs": 1200,
+                      "sfx": {
+                        "id": "wind",
+                        "file": "sfx/wind.wav",
+                        "sha256": "c1d2e3f405162738495a6b7c8d9e0f112233445566778899aabbccddeeff2233",
+                        "offsetMs": -250,
+                        "onsetTrimMs": 35,
+                        "gain": 0.9
+                      }
+                    }
+                  ]
+                }
+              ],
+              "sfxEvents": [
+                {
+                  "eventId": "evt_1_door",
+                  "id": "door_creak",
+                  "file": "sfx/door_creak.wav",
+                  "sha256": "d1d2e3f405162738495a6b7c8d9e0f112233445566778899aabbccddeeff2233",
+                  "startMs": 4200,
+                  "onsetTrimMs": 20,
+                  "gain": 1.0,
+                  "pageNumber": 1
+                }
+              ],
+              "timingProvenance": {
+                "schemaVersion": 1,
+                "algorithmVersion": "sm-provenance-v1",
+                "narrationSha256": "a1b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccddeeff00",
+                "pages": [
+                  {
+                    "pageNumber": 1,
+                    "status": "APPROVED",
+                    "method": "manual_word_editor",
+                    "algorithmVersion": "sm-provenance-v1",
+                    "sourceFingerprint": "e1d2e3f405162738495a6b7c8d9e0f112233445566778899aabbccddeeff2233",
+                    "approvedAt": "2026-11-29T15:00:00Z",
+                    "approvedBy": "PHA14vbeWyQHeUWPArrnNoDTBYq1"
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+
+        val result = StoryManifestParser.parse(json)
+        assertTrue(result.isSuccess)
+        val manifest = result.getOrThrow()
+        assertEquals(-250L, manifest.pages.first().words[1].sfx?.offsetMs)
+        assertEquals("evt_1_door", manifest.sfxEvents?.first()?.eventId)
+        assertEquals("APPROVED", manifest.timingProvenance?.pages?.first()?.status)
+    }
+
+    @Test
+    fun rejectsEstimatedTimingProvenanceAndDuplicateSfxEventId() {
+        val invalidJson = """
+            {
+              "schemaVersion": 2,
+              "storyId": "bad_prov",
+              "version": 1,
+              "title": "Bad Provenance",
+              "language": "en",
+              "totalDurationMs": 2000,
+              "narration": {
+                "file": "narration.mp3",
+                "sha256": "a1b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccddeeff00",
+                "sizeBytes": 1000
+              },
+              "cover": {
+                "file": "cover.webp",
+                "sha256": "b1c2d3e4f5061728394a5b6c7d8e9f00112233445566778899aabbccddeeff11",
+                "sizeBytes": 1000,
+                "width": 700,
+                "height": 1000
+              },
+              "pages": [
+                {
+                  "pageNumber": 1,
+                  "startTimeMs": 0,
+                  "endTimeMs": 2000,
+                  "primaryImage": "images/p1.webp",
+                  "words": [{ "text": "Hi", "startMs": 0, "endMs": 2000 }]
+                }
+              ],
+              "sfxEvents": [
+                { "eventId": "dup", "id": "wind", "file": "sfx/wind.wav", "sha256": "c1d2e3f405162738495a6b7c8d9e0f112233445566778899aabbccddeeff2233", "startMs": 100 },
+                { "eventId": "dup", "id": "wind", "file": "sfx/wind.wav", "sha256": "c1d2e3f405162738495a6b7c8d9e0f112233445566778899aabbccddeeff2233", "startMs": 500 }
+              ],
+              "timingProvenance": {
+                "schemaVersion": 1,
+                "algorithmVersion": "sm-provenance-v1",
+                "narrationSha256": "a1b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccddeeff00",
+                "pages": [
+                  {
+                    "pageNumber": 1,
+                    "status": "ESTIMATED",
+                    "method": "weighted_estimate",
+                    "algorithmVersion": "sm-provenance-v1",
+                    "sourceFingerprint": "e1d2e3f405162738495a6b7c8d9e0f112233445566778899aabbccddeeff2233",
+                    "approvedAt": "2026-11-29T15:00:00Z"
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+
+        assertTrue(StoryManifestParser.parse(invalidJson).isFailure)
+    }
 }

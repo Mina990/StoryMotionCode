@@ -226,7 +226,7 @@ test("Single authorized publisher gate: fixed UID PHA14vbeWyQHeUWPArrnNoDTBYq1 +
   await assertFails(rightUidWrongEmailDb.collection("stories").doc("s1").set(validStoryPayload()));
   await assertFails(rightUidWrongEmailDb.collection("stories").get());
 
-  // 5. Ordinary authenticated user CANNOT write stories, app_config, or /admins
+  // 5. Ordinary authenticated user CANNOT write stories, app_config, or read/write /admins
   const aliceDb = testEnv.authenticatedContext(ALICE_UID, {
     email: "alice@example.com",
     email_verified: true,
@@ -237,8 +237,11 @@ test("Single authorized publisher gate: fixed UID PHA14vbeWyQHeUWPArrnNoDTBYq1 +
     email: AUTHORIZED_ADMIN_EMAIL,
     createdAt: pastTime(),
   }));
+  await assertFails(aliceDb.collection("admins").doc(ALICE_UID).get());
   await assertFails(aliceDb.collection("admins").doc(AUTHORIZED_ADMIN_UID).get());
   await assertFails(aliceDb.collection("admins").get());
+  await assertFails(wrongUidRightEmailDb.collection("admins").doc(OTHER_ADMIN_UID).get());
+  await assertFails(unverifiedOwnerDb.collection("admins").doc(AUTHORIZED_ADMIN_UID).get());
 
   // 6. Authorized publisher can read /admins/{ownUid}, create/update/delete stories, but CANNOT list/write/delete /admins
   const adminDb = authorizedAdminDb();

@@ -15,7 +15,9 @@ data class StoryManifestV2(
     val totalDurationMs: Long,
     val narration: ManifestNarration,
     val cover: ManifestCover,
-    val pages: List<ManifestPage>
+    val pages: List<ManifestPage>,
+    val sfxEvents: List<ManifestSfxEvent>? = null,
+    val timingProvenance: ManifestTimingProvenance? = null
 )
 
 @JsonClass(generateAdapter = true)
@@ -57,7 +59,41 @@ data class ManifestWord(
 data class ManifestSfx(
     val id: String,
     val file: String,
-    val sha256: String
+    val sha256: String,
+    val offsetMs: Long? = null,
+    val onsetTrimMs: Long? = null,
+    val gain: Double? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class ManifestSfxEvent(
+    val eventId: String,
+    val id: String,
+    val file: String,
+    val sha256: String,
+    val startMs: Long,
+    val onsetTrimMs: Long? = null,
+    val gain: Double? = null,
+    val pageNumber: Int? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class ManifestTimingProvenance(
+    val schemaVersion: Int,
+    val algorithmVersion: String,
+    val narrationSha256: String,
+    val pages: List<ManifestPageTimingProvenance>
+)
+
+@JsonClass(generateAdapter = true)
+data class ManifestPageTimingProvenance(
+    val pageNumber: Int,
+    val status: String,
+    val method: String,
+    val algorithmVersion: String,
+    val sourceFingerprint: String,
+    val approvedAt: String,
+    val approvedBy: String? = null
 )
 
 object StoryManifestParser {
@@ -208,6 +244,27 @@ object StoryManifestValidator {
                             !SHA256_REGEX.matches(sfx.sha256)
                         ) {
                             errors += "Page $expectedNum word $wIndex has invalid sfx descriptor"
+                        } else {
+                            sfx.offsetMs?.let { offsetMs ->
+                                if (offsetMs !in -60_000L..60_000L) {
+                                    errors += "Page $expectedNum word $wIndex sfx.offsetMs out of range"
+                                } else if (manifest.totalDurationMs > 0L) {
+                                    val triggerMs = word.startMs + offsetMs
+                                    if (triggerMs < 0L || triggerMs > manifest.totalDurationMs) {
+                                        errors += "Page $expectedNum word $wIndex sfx triggerMs outside story duration"
+                                    }
+                                }
+                            }
+                            sfx.onsetTrimMs?.let { trimMs ->
+                                if (trimMs !in 0L..30_000L) {
+                                    errors += "Page $expectedNum word $wIndex sfx.onsetTrimMs out of range"
+                                }
+                            }
+                            sfx.gain?.let { gain ->
+                                if (!gain.isFinite() || gain !in 0.0..2.0) {
+                                    errors += "Page $expectedNum word $wIndex sfx.gain out of range"
+                                }
+                            }
                         }
                     }
                 }
@@ -217,6 +274,64 @@ object StoryManifestValidator {
         val lastPageEnd = manifest.pages.last().endTimeMs
         if (abs(manifest.totalDurationMs - lastPageEnd) > durationToleranceMs) {
             errors += "totalDurationMs diverges from final page endTimeMs"
+        }
+
+        manifest.sfxEvents?.let { events ->
+            val seenIds = mutableSetOf<String>()
+            events.forEachIndexed { eIdx, evt ->
+                if (evt.eventId.isBlank() || evt.eventId.length > 96 || !SFX_ID_REGEX.matches(evt.eventId)) {
+                    errors += "sfxEvents[$eIdx] has invalid eventId"
+                } else if (!seenIds.add(evt.eventId)) {
+                    errors += "sfxEvents[$eIdx] duplicates eventId ${evt.eventId}"
+                }
+                if (
+                    evt.id.length !in 1..64 ||
+                    !SFX_ID_REGEX.matches(evt.id) ||
+                    !isSafeRelativePath(evt.file) ||
+                    !evt.file.startsWith("sfx/") ||
+                    !SFX_EXT_REGEX.matches(evt.file) ||
+                    !SHA256_REGEX.matches(evt.sha256)
+                ) {
+                    errors += "sfxEvents[$eIdx] has invalid sfx descriptor"
+                }
+                if (evt.startMs < 0L || (manifest.totalDurationMs > 0L && evt.startMs > manifest.totalDurationMs)) {
+                    errors += "sfxEvents[$eIdx] startMs out of range"
+                }
+                evt.onsetTrimMs?.let { trim ->
+                    if (trim !in 0L..30_000L) errors += "sfxEvents[$eIdx] onsetTrimMs out of range"
+                }
+                evt.gain?.let { g ->
+                    if (!g.isFinite() || g !in 0.0..2.0) errors += "sfxEvents[$eIdx] gain out of range"
+                }
+                evt.pageNumber?.let { pNum ->
+                    if (pNum < 1 || pNum > manifest.pages.size) errors += "sfxEvents[$eIdx] invalid pageNumber"
+                }
+            }
+        }
+
+        manifest.timingProvenance?.let { tp ->
+            if (tp.schemaVersion != 1) errors += "timingProvenance.schemaVersion must be 1"
+            if (tp.algorithmVersion.isBlank()) errors += "timingProvenance.algorithmVersion is required"
+            if (!SHA256_REGEX.matches(tp.narrationSha256)) {
+                errors += "timingProvenance.narrationSha256 must be 64 hex chars"
+            } else if (tp.narrationSha256 != manifest.narration.sha256) {
+                errors += "timingProvenance.narrationSha256 does not match narration.sha256"
+            }
+            if (tp.pages.size != manifest.pages.size) {
+                errors += "timingProvenance.pages must match manifest.pages size"
+            } else {
+                tp.pages.forEachIndexed { idx, pp ->
+                    val expectedNum = idx + 1
+                    if (pp.pageNumber != expectedNum) errors += "timingProvenance.pages[$idx] expected pageNumber $expectedNum"
+                    if (pp.status !in setOf("IMPORTED", "APPROVED")) {
+                        errors += "timingProvenance.pages[$idx] status must be IMPORTED or APPROVED"
+                    }
+                    if (pp.method.isBlank()) errors += "timingProvenance.pages[$idx] method is required"
+                    if (pp.algorithmVersion.isBlank()) errors += "timingProvenance.pages[$idx] algorithmVersion is required"
+                    if (!SHA256_REGEX.matches(pp.sourceFingerprint)) errors += "timingProvenance.pages[$idx] sourceFingerprint invalid"
+                    if (pp.approvedAt.length < 10) errors += "timingProvenance.pages[$idx] approvedAt invalid"
+                }
+            }
         }
 
         return errors
