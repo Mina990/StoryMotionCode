@@ -19,4 +19,38 @@
     <string name="schema_version_value">Schema v2 (2D Reader Ready)</string>
     <string name="cd_brand_emblem">StoryMotion emblem</string>
     <string name="cd_user_avatar">Signed-in reader avatar</string>
+
+    <!-- Phase 4 Library, Discovery & Story Details -->
+    <string name="library_title">Library</string>
+    <string name="library_search_hint">Search titles or categories</string>
+    <string name="library_clear_search">Clear search</string>
+    <string name="library_filter_all">All</string>
+    <string name="library_filter_favorites">Favorites</string>
+    <string name="library_sort_label">Sort</string>
+    <string name="library_section_top_rated">Top Rated</string>
+    <string name="library_section_recently_added">Recently Added</string>
+    <string name="library_section_all_stories">All Stories</string>
+    <string name="library_section_filtered_results">Matching Stories</string>
+    <string name="library_filtered_empty_title">No matching stories</string>
+    <string name="library_filtered_empty_body">Try clearing your search or switching category filters.</string>
+    <string name="library_reset_filters">Reset filters</string>
+    <string name="library_load_more">Load more stories</string>
+    <string name="library_permission_error">Unable to read catalog due to Firebase permission settings. Please sign out and sign back in or contact support.</string>
+    <string name="library_network_error">Unable to load the online story catalog. Check your internet connection and try again.</string>
+    <string name="library_online_only_notice">Online-only library: covers and stories stream from the cloud without persistent device downloads.</string>
+    <string name="rating_unrated">Unrated</string>
+    <string name="story_completed_badge">Completed</string>
+    <string name="cd_favorite_badge">Favorited story</string>
+    <string name="cd_completed_badge">Completed story</string>
+    <string name="cd_back_to_library">Back to library</string>
+    <string name="cd_account_menu">Account details</string>
+    <string name="details_screen_title">Story Details</string>
+    <string name="details_add_favorite">Save to Favorites</string>
+    <string name="details_remove_favorite">Remove Favorite</string>
+    <string name="details_start_reading">Start Reading</string>
+    <string name="details_resume_reading">Resume Reading</string>
+    <string name="details_start_from_beginning">Start from Beginning</string>
+    <string name="details_not_found">This story is no longer published or could not be found.</string>
+    <string name="details_offline_error">Internet connection is required to open StoryMotion stories. Please reconnect and try again.</string>
+    <string name="details_invalid_manifest_url">This story has an invalid or insecure manifest URL and cannot be opened.</string>
 </resources>

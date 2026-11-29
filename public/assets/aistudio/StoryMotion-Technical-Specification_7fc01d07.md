@@ -174,8 +174,8 @@ The project SHOULD use free tiers and locally executed tools wherever practical:
 | Target SDK | 36 at the date of this specification |
 | Authentication | Firebase Authentication + Android Credential Manager |
 | Catalog and user state | Cloud Firestore (Named Database `ai-studio-android-storymot-65b8753a-4916-4fea-ac52-592a6599b2c3` in project `storymotion-1d8cb`) |
-| Main narration | AndroidX Media3 ExoPlayer (online HTTPS streaming over `Accept-Ranges: bytes` / `206`, no disk `SimpleCache`) |
-| Short sound effects | SoundPool or equivalent bounded short-sound engine loaded into transient session memory only |
+| Main narration | AndroidX Media3 ExoPlayer fed from bounded, SHA-256-verified session-memory byte buffers (`ByteArrayDataSource`) under Schema v2 (no disk `SimpleCache`; Schema v3 chunk hashes proposed for progressive streaming) |
+| Short sound effects | Bounded short-sound engine selected in Phase 6 (`SoundPool` cannot exceed gain `1.0`; Phase 5 loads generic SHA-256-verified SFX bytes into transient session memory only, preserving `gain 0.0..2.0`) |
 | Image loading | Coil with `diskCachePolicy(CachePolicy.DISABLED)` (memory cache only for covers and active story illustrations) |
 | HTTP client | OkHttp with no persistent disk cache (`cache(null)`) for story manifests and streaming media |
 | Local bundle storage / Room | **Prohibited / Not Used** (legacy Phase 3 Room bundle scaffold must be removed in Phase 5) |
@@ -315,7 +315,7 @@ Tapping any valid published story card in the Library MUST navigate to a dedicat
 
 - High-resolution cover image (`coverUrl`, 0.70 aspect ratio, memory-only cache).
 - Story title, category, language (`en` / `ar`), page count, and formatted total duration (`durationMs`).
-- Rating summary (`displayedStars` + `averageRating/10 (ratingCount)` or **`Unrated`** when `ratingCount <= 0`).
+- Rating summary (`displayedStars` + `averageRating/10 (ratingCount)` or **`Unrated`** when `ratingCount <= 0`), displayed read-only in Phase 4 (interactive rating submission/editing/deletion is deferred to Phase 8).
 - Favorite toggle synced with `users/{uid}/favorites/{storyId}`.
 - Saved reading-progress summary (e.g., `Page X of Y`, percentage, or `Completed`) when `users/{uid}/progress/{storyId}` exists.
 - Primary **`Start Reading`** (or **`Resume Reading`**) CTA plus optional **`Start from Beginning`** when resumable progress exists.
@@ -787,7 +787,7 @@ Arabic and English must both be supported. Tokenization, reading order, punctuat
 
 ## 8.6 Sound Effect Rules
 
-- SFX are optional assets inside the story's versioned CDN directory, preloaded/decoded transiently into `SoundPool` (Android, Phase 5/6) or Web Audio `AudioBuffer`s (Studio) in session memory only while the story is open (never persisted to disk). Remote SFX (and narration) bytes fetched over HTTPS MUST pass SHA-256 verification against the manifest descriptor before being passed to `decodeAudioData()` or `SoundPool`.
+- SFX are optional assets inside the story's versioned CDN directory. Phase 5 fetches SFX assets over HTTPS, verifies their complete SHA-256 digest before accepting them, and stores verified encoded SFX bytes in bounded, session-scoped RAM only while preserving `gain` (`0.0..2.0`), `onsetTrimMs`, `offsetMs`, and event metadata unmodified (never persisted to disk and never silently clamped above `1.0`). Phase 6 selects and implements the concrete playback/mixing engine (`AudioTrack` PCM mixer vs `SoundPool` + amplification / clipping protection). In Studio, SFX decode into Web Audio `AudioBuffer`s after SHA-256 verification.
 - Hybrid authoring model: an effect MAY be word-anchored (`word.sfx` with optional signed `offsetMs` and `gain`) OR placed on the independent `sfxEvents[]` timeline; internally both normalize into one ordered runtime event list under a unified `eventId` namespace without duplicate emission.
 - Optional non-destructive `onsetTrimMs` seeks past leading silence in the decoded SFX buffer at playback time without altering the file's SHA-256 hash; optional `gain` (`0.0..2.0`) scales playback loudness without modifying narration volume.
 - SFX must not pause or replace the primary narration.
@@ -871,7 +871,7 @@ The current prototype is a useful starting point, but it must not be treated as 
 - Do not use `localStorage` for privileged credentials (in-memory session PAT only; actively scrub legacy `sm_gh_token`, plus full session/runtime scrub `scrubAuthSessionData()` on sign-out, auth loss, and failed verification).
 - Reject Firebase configs whose `projectId` is not `storymotion-1d8cb` cleanly during manual entry, `bootFirebase`, and saved config reload.
 - Publisher authorization in Firestore Rules enforces the fixed UID (`PHA14vbeWyQHeUWPArrnNoDTBYq1`), `email_verified == true`, and exact email (`dr.developer.90@gmail.com`). Studio `verifyAdminAccessCore()` MUST validate `user.uid`, `user.email`, `user.emailVerified`, and refreshed ID token claims (`getIdTokenResult(user, true)`, strictly rejecting missing `sub`/`user_id` claims without UID fallback); `/admins/{uid}` is checked strictly as a non-blocking operational diagnostic (`allowlistStatus`) and MUST NOT grant or block publishing access.
-- Word timing provenance (`computePageTimingFingerprint`) binds `IMPORTED`/`APPROVED` status to canonical SHA-256 of `(algorithmVersion, narrationSha256, pageStartMs, pageEndMs, normalizedWords)` and fails closed to `ESTIMATED` when missing, reopened from un-provenanced `v001`/`v002` manifests, or invalidated by audio/text/boundary edits.
+- Word timing provenance (`computePageTimingFingerprint`) binds `IMPORTED`/`APPROVED` status to canonical SHA-256 of `(algorithmVersion, narrationSha256, pageNumber, pageStartMs, pageEndMs, normalizedWords)` and fails closed to `ESTIMATED` when missing, reopened from un-provenanced `v001`/`v002` manifests, or invalidated by audio/text/boundary/page-identity edits.
 - All Studio Firestore REST calls MUST target Named Database `ai-studio-android-storymot-65b8753a-4916-4fea-ac52-592a6599b2c3` (`:runQuery`, `:commit`, `/stories/{id}`).
 - Because browser-only GitHub publishing requires a GitHub PAT, the PAT must be narrowly scoped, held only in memory, and used only in the local trusted operator session.
 
@@ -919,8 +919,8 @@ Only transient, bounded, session-scoped in-memory objects MAY be held while a si
 
 - Parsed Schema v2 `StoryManifest` in memory for the open story.
 - Active page primary and secondary illustrations decoded into Coil / Compose memory cache only (`diskCachePolicy(CachePolicy.DISABLED)`), bounded by standard app memory limits.
-- Short SFX audio clips (`SoundPool`) loaded transiently into memory for the open story.
-- Bounded in-memory ExoPlayer streaming buffers (`DefaultLoadControl` without any persistent `CacheDataSource` / `SimpleCache`).
+- Generic SHA-256-verified encoded SFX byte buffers in bounded session RAM, preserving full `gain` (`0.0..2.0`), `offsetMs`, and `onsetTrimMs` metadata unmodified for the Phase 6 engine.
+- Complete SHA-256-verified narration bytes held in bounded session RAM (enforcing an explicit maximum byte cap, e.g., `32 MiB` default) and supplied to Media3 ExoPlayer via an in-memory `ByteArrayDataSource` without temp files or `SimpleCache`.
 
 All session-scoped memory buffers MUST be stopped and released cleanly when the user exits Reader, closes the book back to Story Details / Library, signs out, or deletes their account.
 
@@ -929,10 +929,11 @@ All session-scoped memory buffers MUST be stopped and released cleanly when the 
 When the user taps **`Start Reading`** on Story Details:
 
 1. Verify active network connectivity and read the story's current published `manifestUrl` and `version`.
-2. Fetch `manifest.json` over HTTPS via OkHttp (`cache(null)`, `no-store`) and validate Schema v2 structure, safe relative paths, sequential page/word timings, and duration consistency.
+2. Fetch `manifest.json` over HTTPS via OkHttp (`cache(null)`, `no-store`) and validate Schema v2 structure, safe relative paths, sequential page/word timings, unified SFX `eventId` uniqueness, `timingProvenance` SHA-256 fingerprints, and duration consistency.
 3. Resolve immutable HTTPS asset URLs relative to the version directory (`narration`, page `primaryImage` / `secondaryImage`, and optional `sfx`).
-4. Initialize Media3 ExoPlayer progressive HTTP streaming directly against the immutable `narration` URL and pre-warm page 1's illustration into memory (`CachePolicy.DISABLED` on disk).
-5. Enter the 2D bookshelf transition only after manifest validation and initial streaming/page readiness succeed; otherwise remain on Story Details and display a recoverable error.
+4. Download complete narration bytes over HTTPS into bounded session RAM, enforce `actualSize <= maxNarrationMemoryBytes` and `actualSize == manifest.narration.sizeBytes`, and verify the complete `SHA-256` digest before initializing Media3 `ByteArrayDataSource` (fail closed on oversized or mismatched files; never fall back to unverified progressive streaming). *(Future Schema v3 proposal: add per-chunk SHA-256 / Merkle hashes so multi-hour stories can stream progressively while authenticating every chunk before playback.)*
+5. Fetch and SHA-256-verify unique SFX assets into bounded session RAM (audio-engine-neutral generic buffers preserving `gain 0.0..2.0`), and pre-warm page 1's illustration into Coil memory (`diskCachePolicy(CachePolicy.DISABLED)`).
+6. Enter Reader only after manifest validation, asset integrity verification, and initial page readiness succeed; otherwise remain on Story Details and display a recoverable error.
 
 ## 10.4 Cancellation, Recovery, and CDN Delivery Verification
 
@@ -1372,12 +1373,12 @@ Each phase must be reviewed and accepted before the next phase expands the scope
 
 **Deliverables:**
 
-- Online catalog loading and network/empty/retry states.
+- Online catalog loading and network/empty/retry/pagination states.
 - Interactive responsive cover grid rendering real `coverUrl` artwork (`0.70` ratio, Coil memory cache only, `diskCachePolicy(CachePolicy.DISABLED)`).
 - Top Rated and Recently Added sections (`Unrated` badge strictly when `ratingCount <= 0`).
 - Search, categories, favorites filter, sorting.
-- Dedicated **Story Details** screen with cover, metadata, rating display, favorite toggle, progress status, and **`Start Reading`** online-validation entry point.
-- Settings entry point.
+- Dedicated **Story Details** screen with cover, metadata, read-only rating display (`Unrated` when `ratingCount <= 0`), interactive favorite toggle, progress status, and **`Start Reading`** / **`Resume Reading`** online-validation entry point (interactive 1–10 rating submission deferred to Phase 8).
+- Settings / sign-out entry point.
 
 **Exit criteria:** every valid published story card opens Story Details; library state survives rotation and recovers cleanly from network errors.
 
@@ -1386,13 +1387,13 @@ Each phase must be reviewed and accepted before the next phase expands the scope
 **Deliverables:**
 
 - Online HTTPS manifest fetcher and Schema v2 validator (`OkHttp` without persistent disk cache).
-- Online readiness check triggered from Story Details **`Start Reading`** (verifies network + manifest + streaming/image initialization).
-- Media3 ExoPlayer progressive HTTP streaming (`Accept-Ranges: bytes` / `206`) with **no `SimpleCache` disk caching**.
-- Memory-only Coil page/cover image loading (`CachePolicy.DISABLED` on disk) and transient session-scoped SFX loading (`SoundPool`).
+- Online readiness check triggered from Story Details **`Start Reading`** (verifies network + manifest + asset integrity + image/audio session readiness).
+- Bounded session-memory narration loader verifying `sizeBytes` and full `SHA-256` before constructing a Media3 `ByteArrayDataSource` factory (no temp files, no `SimpleCache`, fail-closed on memory limit or digest mismatch).
+- Memory-only Coil page/cover image loading (`CachePolicy.DISABLED` on disk) and audio-engine-neutral SHA-256-verified SFX byte buffers in transient session RAM (preserving `gain 0.0..2.0`, `offsetMs`, `onsetTrimMs`).
 - Removal of legacy Phase 3 Room bundle database, `StoryBundleEntity`, `StoryBundleDao`, and `LocalBundleRepository`.
-- Clean cancellation, network-error recovery, and full release of session memory buffers on exit.
+- Stale-request generation cancellation, network-error recovery, and deterministic release of all session memory buffers on exit or sign-out.
 
-**Exit criteria:** a valid published story streams smoothly online with zero story files or manifests written persistently to disk; offline open attempts fail cleanly with a plain-language retry prompt.
+**Exit criteria:** a valid published story validates online, passes narration/SFX SHA-256 verification into bounded session RAM, and clears obsolete Room bundle persistence paths with zero story files written persistently to disk.
 
 ## Phase 6 — Audio and Reader Engine
 
@@ -1555,4 +1556,5 @@ Official documentation to consult during implementation:
 | 2.0.0 | 2026-11-29 | Superseding amendment: switched StoryMotion to strictly online-only streaming (prohibiting offline playback, persistent local story storage, `filesDir/story_bundles/`, Room bundles, `SimpleCache`, disk media caches, and `Clear Local Story Downloads`); mandated pure 2D book & page-turn animations (prohibiting `rotationY`, `cameraDistance`, 3D perspective, and mesh deformation); added interactive cover Library + dedicated Story Details (`Start Reading`) + `New` strictly for `ratingCount <= 0`; documented fixed-UID (`PHA14vbeWyQHeUWPArrnNoDTBYq1`) + verified-email publisher policy, explicit reader permission matrix, Studio `PERMISSION_DENIED`-only read-only fallback, 3-tier record classification, verified project `storymotion-1d8cb` / Named DB, and verified GitHub Raw HTTP `206` byte-range support. |
 | 2.1.0 | 2026-11-29 | Stage 1A/1B stabilization amendment: renamed zero-rating badge from `New` to `Unrated`; restricted `/admins/{uid}` `get` rule to `isAdmin()` only; documented additive Schema v2 hybrid SFX fields (`word.sfx.offsetMs`/`onsetTrimMs`/`gain`, `sfxEvents[]`) and `timingProvenance` (`narrationSha256` + `algorithmVersion` fingerprint binding); documented preloaded `AudioBuffer`/`SoundPool` look-ahead SFX scheduling (`<= 50 ms` sync target); documented Studio security hardening (strict `projectId`, `sub`/`user_id` JWT check, session scrub, fail-closed catalog error lock, `maxPages` truncation banner, disabled inline incomplete deletion). |
 | 2.1.1 | 2026-11-29 | Stage 1A/1B final review hardening: standardized `[sfx:id@offsetMs*gain]` tag round-trip preservation; enforced unified `eventId` namespace uniqueness across `word.sfx` (`w_p*_w*_*`) and `sfxEvents[]`; enforced allowlisted `algorithmVersion` (`sm-provenance-v1`), verified `method` allowlist, `pageNumber`-bound SHA-256 `sourceFingerprint` recomputation across Studio, Schema CLI, and Android `StoryManifestValidator`; mandated SHA-256 verification before `decodeAudioData()`/`SoundPool` loading; explicitly separated mocked unit scheduler tests from live browser audio telemetry and clarified Android Phase 5/6 SFX playback scope. |
+| 2.2.0 | 2026-11-29 | Stage 1A/1B spec closeout & Phase 4/5 architectural alignment: fixed remaining `computePageTimingFingerprint` summary in Section 9.5 to include `pageNumber`; locked Phase 5 narration integrity policy to bounded session-memory download + full `sizeBytes`/`SHA-256` verification before Media3 `ByteArrayDataSource` playback (with Schema v3 chunked-hash proposal); locked Phase 5 SFX buffering to audio-engine-neutral SHA-256-verified encoded bytes preserving `gain 0.0..2.0` for Phase 6 mixer selection; clarified Phase 4 read-only ratings (submission deferred to Phase 8). |
 
