@@ -1,18 +1,19 @@
 # StoryMotion — Technical Product Specification
 
 **Document:** `StoryMotion-Technical-Specification.md`  
-**Specification version:** 1.0.0  
-**Status:** Baseline for implementation planning  
-**Prepared:** 28 November 2026  
+**Specification version:** 2.0.0  
+**Status:** Amended authoritative baseline (Online-only streaming, 2D-only animations, Fixed-UID publisher auth)  
+**Prepared:** 28 November 2026 | **Amended:** 29 November 2026  
 **Product:** StoryMotion — Interactive Illustrated Audio Stories  
 **Android application ID:** `com.storymotion.app`  
+**Firebase Project / Named Database:** `storymotion-1d8cb` / `ai-studio-android-storymot-65b8753a-4916-4fea-ac52-592a6599b2c3`  
 **Content repository:** [`Mina990/storymotion-cdn`](https://github.com/Mina990/storymotion-cdn)
 
 ---
 
 ## 0. Document Purpose and Normative Language
 
-This document is the single product and engineering baseline for StoryMotion. It consolidates the accepted product decisions, the original product prompt, the existing `admin.html` authoring prototype, and the current content repository structure.
+This document is the single product and engineering baseline for StoryMotion. Version `2.0.0` explicitly supersedes version `1.0.0` wherever prior text referenced offline playback, persistent local story bundle downloads (`filesDir/story_bundles/`, Room bundle tables, disk caches), 3D/perspective/`rotationY` book animations, custom-claim `token.admin` authorization, or unverified `gen-lang-client-0773125542` project configuration.
 
 It is intended to guide implementation work, code-generation prompts, technical reviews, testing, and future changes. It is not a claim that every feature has already been implemented.
 
@@ -29,7 +30,7 @@ When a later implementation prompt conflicts with this document, this document t
 - **Accepted:** explicitly chosen for the product baseline.
 - **Recommended:** selected as the engineering default, subject to implementation tests.
 - **Deferred:** intentionally excluded from the first release.
-- **Unverified configuration:** a value supplied in an earlier concept document that must be checked in the relevant console before use.
+- **Unverified configuration:** a value that must be checked against the live Firebase Console or production deployment before release.
 
 ---
 
@@ -52,17 +53,17 @@ Google Play's current requirement for new apps and app updates is API 36 or high
 
 StoryMotion combines:
 
-1. A browsable library of illustrated book covers.
-2. A cinematic transition in which a selected book is pulled from a wooden bookshelf and opened.
+1. A browsable library of illustrated book covers (`coverUrl`, 0.70 aspect ratio) and a dedicated Story Details view.
+2. A clean 2D transition in which a selected book is pulled from a wooden bookshelf and opened flat in 2D (no 3D perspective or `rotationY`).
 3. An illustrated page-reading experience.
-4. Narration from one continuous audio track per story.
+4. Narration streamed online from one continuous audio track per story.
 5. Word-level highlighting synchronized to the narration timeline.
-6. Optional mid-page illustration transitions.
+6. Optional mid-page illustration 2D cross-fade transitions.
 7. Contextual sound effects synchronized to selected words.
 8. Reading progress, favorites, and community ratings synchronized through Firebase.
-9. Complete local story bundles so a downloaded story can be read offline.
+9. Online-only authenticated access using immutable versioned CDN URLs and bounded session-scoped in-memory buffers only (no persistent local story storage or offline playback).
 
-The physical-book illusion is a defining part of the product, but it must not compromise reading clarity, audio synchronization, accessibility, or performance.
+The physical-book visual metaphor is a defining part of the product, realized strictly with smooth 2D Compose graphics so it never compromises reading clarity, audio synchronization, accessibility, or performance.
 
 ## 1.3 Experience Flow
 
@@ -77,17 +78,22 @@ AUTH SESSION CHECK
    |                                  v
    +----------------------------> LIBRARY
                                       |
-                               Select a book
+                               Tap a book card
                                       |
                                       v
-                              PRELOAD / VERIFY BUNDLE
+                                STORY DETAILS
+                                      |
+                              Tap Start Reading
                                       |
                                       v
-                              BOOKSHELF TRANSITION
+                     ONLINE CHECK & SESSION STREAM PREP
+                  (Verify connectivity, manifest v2 & stream readiness;
+                   never store story files persistently on device)
                                       |
-                              Pull selected book
+                                      v
+                            BOOKSHELF TRANSITION (2D)
                                       |
-                              Open hardcover 90°
+                        Pull selected book & open flat (2D)
                                       |
                                       v
                                    READER
@@ -97,48 +103,50 @@ AUTH SESSION CHECK
                                       v
                               COMPLETION STATE
                                       |
-                           Close book and return
+                  Close book (2D) & release session memory buffers
                                       |
                                       v
                                   LIBRARY
 ```
 
-The main Library is a book-cover discovery interface. The wooden bookshelf is a distinct transition/selection scene used after a story has been selected; it does not replace the main Library grid.
+The main Library is an interactive book-cover discovery interface leading to a dedicated Story Details screen. The wooden bookshelf is a distinct 2D transition scene used after tapping `Start Reading`; it does not replace the main Library grid.
 
 ## 1.4 First-Release Scope
 
 ### Included
 
 - Mandatory Google sign-in.
-- Library catalog, search, categories, sorting, favorites filter.
-- Top Rated and Recently Added sections.
-- Book extraction/opening/closing choreography.
+- Library catalog, real cover rendering (`coverUrl`), search, categories, sorting, favorites filter.
+- Top Rated and Recently Added sections (`New` strictly for unrated stories where `ratingCount <= 0`).
+- Dedicated Story Details screen with `Start Reading` online-validation flow.
+- 2D book extraction, flat 2D opening/closing choreography, and 2D page transitions.
 - Portrait single-page reader.
 - Responsive landscape layout; two-page landscape spread is deferred until the single-page reader is stable.
-- Single continuous narration track per story.
+- Single continuous online-streamed narration track per story.
 - Word-level synchronized highlighting.
-- Primary/secondary image cross-fade.
-- Optional local SFX playback.
+- Primary/secondary image 2D cross-fade.
+- Optional session-buffered SFX playback.
 - Auto-turn and manual page navigation.
-- Local story bundle download, validation, and offline playback.
+- Online-only manifest validation and transient session-scoped in-memory streaming buffers.
 - Cloud-synced favorites, per-story reading progress, completion status, and ratings.
 - Rating input from 1 to 10, displayed as a five-star visual plus the numeric score out of 10.
 - Account sign-out and in-app account deletion flow.
-- Local StoryMotion Studio authoring/publishing tool.
-- Automated story-bundle validation in GitHub Actions.
+- Local StoryMotion Studio authoring/publishing tool (`admin.html`) with fixed-UID publisher verification, `PERMISSION_DENIED`-only read-only fallback, and 3-tier catalog record classification.
+- Automated Schema v2, Firestore Rules, and Studio integration tests plus GitHub Actions bundle validation.
 
 ### Explicitly Excluded from the First Release
 
+- **Offline story playback and persistent local story storage:** no offline reading, no `filesDir/story_bundles/`, no Room story bundle database, no `SimpleCache`, no OkHttp/Coil disk story media caches, no background story downloads (`WorkManager`), and no `Clear Local Story Downloads` settings UI.
+- **3D transforms and mesh deformation:** no `rotationY`, no `cameraDistance`, no 3D perspective projections, no 90-degree 3D hinge swings, and no physical paper mesh deformation.
 - Daily reading quota or three-books-per-day limit.
 - Rewarded, banner, or interstitial advertising.
 - Paid subscription or in-app purchases.
 - SFXMint or any paid sound-effect API.
 - Cloud Functions or a custom paid backend.
-- Full mesh-based physical paper deformation.
 - Background audiobook playback after leaving the Reader. The first release pauses playback when the app is no longer in the active reading experience.
-- Mandatory two-page landscape spread and center-hinge physical page simulation.
+- Mandatory two-page landscape spread.
 
-These features may be reconsidered later, but they are not implicit requirements.
+These features may be reconsidered later, but they are not implicit requirements and prohibited items above MUST NOT be implemented.
 
 ## 1.5 Free-Service Constraint
 
@@ -165,15 +173,15 @@ The project SHOULD use free tiers and locally executed tools wherever practical:
 | Minimum SDK | 26 |
 | Target SDK | 36 at the date of this specification |
 | Authentication | Firebase Authentication + Android Credential Manager |
-| Catalog and user state | Cloud Firestore |
-| Main narration | AndroidX Media3 ExoPlayer |
-| Short sound effects | SoundPool or an equivalent bounded short-sound engine |
-| Image loading | Coil or equivalent Compose-compatible image loader |
-| HTTP downloads | OkHttp or another maintained HTTP client |
-| Local bundle index | Room recommended |
-| Small app preferences | DataStore recommended |
-| Large media files | App-private filesystem under `filesDir` |
-| Background/persistent download | Not required for first release; evaluate WorkManager if downloads must survive process death |
+| Catalog and user state | Cloud Firestore (Named Database `ai-studio-android-storymot-65b8753a-4916-4fea-ac52-592a6599b2c3` in project `storymotion-1d8cb`) |
+| Main narration | AndroidX Media3 ExoPlayer (online HTTPS streaming over `Accept-Ranges: bytes` / `206`, no disk `SimpleCache`) |
+| Short sound effects | SoundPool or equivalent bounded short-sound engine loaded into transient session memory only |
+| Image loading | Coil with `diskCachePolicy(CachePolicy.DISABLED)` (memory cache only for covers and active story illustrations) |
+| HTTP client | OkHttp with no persistent disk cache (`cache(null)`) for story manifests and streaming media |
+| Local bundle storage / Room | **Prohibited / Not Used** (legacy Phase 3 Room bundle scaffold must be removed in Phase 5) |
+| Small app preferences | DataStore for non-story UI/account preferences only |
+| Large media files | **Never stored persistently on device**; bounded session-scoped in-memory buffers only |
+| Background downloads | **Prohibited / Excluded** (`WorkManager` bundle downloads must not be implemented) |
 
 Library versions MUST be selected and pinned together during project bootstrap. Do not invent or independently upgrade Kotlin, Compose, AGP, Gradle, Media3, or Firebase versions in separate implementation prompts. Use the official compatibility guidance when establishing the version catalog.
 
@@ -181,25 +189,25 @@ Library versions MUST be selected and pinned together during project bootstrap. 
 
 The internal package and file layout is implementation-flexible. The code SHOULD nevertheless preserve clear responsibilities:
 
-- **Presentation:** Compose screens, components, UI state, and user interactions.
-- **Domain:** story models, playback rules, rating rules, navigation decisions, and use cases.
-- **Data:** Firebase repositories, local repositories, HTTP clients, bundle storage, and serialization.
-- **Playback:** narration controller, audio clock, SFX controller, synchronization coordinator.
-- **Animation:** bookshelf choreography and page-turn interaction/rendering.
-- **Authoring:** separate local web application; it is not embedded inside Android.
+- **Presentation:** Compose screens, components, UI state, and user interactions (including Library, Story Details, Reader, Settings).
+- **Domain:** story models, playback rules, rating rules, online-readiness rules, navigation decisions, and use cases.
+- **Data:** Firebase repositories, online manifest fetcher, OkHttp/Coil memory-only media clients, transient session memory buffer coordinator, and serialization.
+- **Playback:** narration streaming controller, audio clock, SFX controller, synchronization coordinator.
+- **Animation:** 2D bookshelf choreography and 2D page-turn interaction/rendering (no 3D transforms).
+- **Authoring:** separate local web application (`admin.html`); it is not embedded inside Android.
 
-UI composables MUST NOT contain direct Firebase database logic, GitHub publishing logic, or large file I/O operations.
+UI composables MUST NOT contain direct Firebase database logic, GitHub publishing logic, or raw HTTP/file I/O operations.
 
 ## 2.3 Single Sources of Truth
 
 - **Authentication identity:** Firebase Authentication.
-- **Published story catalog metadata:** Firestore `stories` documents.
-- **Story content and media:** immutable versioned bundle files in GitHub.
-- **Word/page timing:** story manifest JSON.
-- **Current narration position:** Media3 playback position while playing.
-- **User's last saved position:** Firestore progress document, with an optional local pending copy.
-- **Local download validity:** bundle manifest plus hash verification and local bundle index.
-- **Rating aggregate:** fields on the story document, updated only through a validated transaction.
+- **Published story catalog metadata:** Firestore `stories` documents in named database `ai-studio-android-storymot-65b8753a-4916-4fea-ac52-592a6599b2c3`.
+- **Story content and media:** immutable versioned bundle files in GitHub (`Mina990/storymotion-cdn`), streamed online.
+- **Word/page timing:** online Schema v2 story manifest JSON.
+- **Current narration position:** Media3 ExoPlayer playback position while streaming/playing.
+- **User's last saved position:** Firestore `users/{uid}/progress/{storyId}` document.
+- **Active story session validity:** live online Schema v2 manifest validation plus active streaming/in-memory session state (never persisted to disk).
+- **Rating aggregate:** fields on `stories/{storyId}`, updated only through a validated atomic transaction.
 
 No duplicate source of truth should be created without a documented synchronization rule.
 
@@ -232,13 +240,14 @@ On cold launch:
 
 Firebase Authentication owns session persistence. On sign-out:
 
-1. Stop playback and active SFX.
-2. Cancel user-specific listeners and pending user data operations.
-3. Sign out of Firebase Authentication.
-4. Clear Credential Manager state where supported/appropriate.
-5. Return to Welcome / Sign-In.
+1. Stop streaming narration playback and active SFX.
+2. Release all bounded session-scoped in-memory story buffers (manifest, page bitmaps, SFX samples).
+3. Cancel user-specific listeners and pending user data operations.
+4. Sign out of Firebase Authentication.
+5. Clear Credential Manager state where supported/appropriate.
+6. Return to Welcome / Sign-In.
 
-Public story media already downloaded to the device is not itself a private account record. However, the account-deletion flow SHOULD clear local user-specific state and may clear all story bundles to provide a predictable privacy outcome.
+Because StoryMotion MUST NOT store persistent story manifests, audio, or illustrations on disk, sign-out and account deletion leave zero story media files behind and clear transient session buffers plus DataStore user preferences cleanly.
 
 ## 3.4 User Profile Initialization
 
@@ -246,28 +255,29 @@ After the first successful sign-in, create `users/{uid}` if it does not exist. S
 
 ---
 
-# 4. Library and Discovery Experience
+# 4. Library, Discovery, and Story Details Experience
 
 ## 4.1 Catalog Loading
 
-- Fetch published story metadata from `stories` where `isPublished == true`.
+- Fetch published story metadata from `stories` where `isPublished == true` in Named Database `ai-studio-android-storymot-65b8753a-4916-4fea-ac52-592a6599b2c3`.
 - Show skeleton/loading UI on first fetch.
-- Provide retry and offline states.
-- Firestore's offline persistence may retain catalog documents previously fetched, but a first-time user with no cached catalog still needs network access.
-- Do not assume Firestore offline persistence caches GitHub media files.
+- Provide clear retry and network-unavailable states.
+- StoryMotion is strictly **online-only**: even if Firestore metadata is temporarily retained by SDK memory/cache, opening or playing any story MUST require live internet connectivity and MUST NOT attempt offline playback.
+- Media files (covers, narration, page illustrations, SFX) MUST NOT be cached persistently on disk.
 
 ## 4.2 Main Library Layout
 
-The Library displays illustrated book covers side by side in a responsive grid. Each book card includes:
+The Library displays interactive, tappable book cards side by side in a responsive grid. Each book card includes:
 
-- Cover image with exact 0.70 width-to-height ratio.
+- Real cover illustration loaded from `coverUrl` via Coil memory cache only (`diskCachePolicy(CachePolicy.DISABLED)`) with exact `0.70` width-to-height ratio (fallback visual only if network image fails to load, never replacing valid covers with generic icons).
 - Subtle left spine crease/shadow.
 - Title with a maximum of two lines.
 - Category and page count.
-- Average rating and rating count, or `New` if unrated.
+- Average rating and rating count (`displayedStars = averageRating / 2` plus numeric `/10`), or **`New`** strictly when `ratingCount <= 0`. Never show `0.0/10` or `NaN` for unrated stories.
 - Favorite indicator.
 - Completion indicator.
 - Reading-progress indicator when progress exists.
+- Full card tap action opening the dedicated **Story Details** screen.
 
 The card MUST remain readable at accessibility font/display settings and at narrow widths. Do not enforce a fixed number of columns if doing so makes cards unusably small.
 
@@ -299,53 +309,65 @@ When searching, selecting a category, or selecting Favorites, hide the curated c
 - Search may run locally against the loaded catalog for the first release. This is appropriate for a modest catalog; large catalogs may require a dedicated search strategy.
 - Provide an empty state and a reset-filters action.
 
+## 4.6 Story Details Screen
+
+Tapping any valid published story card in the Library MUST navigate to a dedicated **Story Details** screen before starting playback. The Story Details screen MUST display:
+
+- High-resolution cover image (`coverUrl`, 0.70 aspect ratio, memory-only cache).
+- Story title, category, language (`en` / `ar`), page count, and formatted total duration (`durationMs`).
+- Rating summary (`displayedStars` + `averageRating/10 (ratingCount)` or **`New`** when `ratingCount <= 0`).
+- Favorite toggle synced with `users/{uid}/favorites/{storyId}`.
+- Saved reading-progress summary (e.g., `Page X of Y`, percentage, or `Completed`) when `users/{uid}/progress/{storyId}` exists.
+- Primary **`Start Reading`** (or **`Resume Reading`**) CTA plus optional **`Start from Beginning`** when resumable progress exists.
+- Clear inline error/retry banner if offline or if online manifest validation fails—never silently failing or pretending offline readiness exists.
+
 ---
 
-# 5. Story Selection and Physical-Book Animation
+# 5. Story Selection and 2D Physical-Book Animation
 
 ## 5.1 Selection Sequence
 
-When a user taps a book:
+When a user taps **`Start Reading`** on the Story Details screen:
 
-1. Resolve the selected story's current published version.
-2. Verify whether a complete local bundle for that exact version exists.
-3. If no valid bundle exists, show the preload overlay and download/verify required assets.
-4. Enter the bookshelf transition scene.
+1. Verify active internet connectivity and resolve the selected story's current published `manifestUrl` and `version`.
+2. Fetch and validate the online Schema v2 manifest into transient session memory and prime the Media3 streaming source + initial page illustration in memory (no disk write).
+3. If offline or validation/stream initialization fails, stay out of Reader and show a recoverable plain-language error on Story Details.
+4. Enter the 2D bookshelf transition scene.
 5. Place the selected book in a visible slot on the wooden shelf.
-6. Pull the selected book forward and scale it to reading size.
-7. Rotate the hardcover around its left spine hinge to reveal the parchment title/first page.
+6. Pull the selected book forward using pure **2D translation and 2D uniform/non-perspective scale** toward reading size.
+7. Open the book using a **flat 2D transition** (horizontal cover slide/reveal, 2D width/clipping expansion, and smooth cross-fade into the parchment first page—**NO 3D perspective, NO `rotationY`, NO `cameraDistance`**).
 8. Transition into Reader.
 
-The bookshelf transition MUST use the selected book's actual source position and identity. The book must not simply appear in the center without a connected extraction motion.
+The bookshelf transition MUST use the selected book's actual cover identity and shelf slot origin rather than abruptly cutting to Reader.
 
-## 5.2 Opening Motion
+## 5.2 2D Opening Motion
 
 Suggested initial tuning values:
 
 | Phase | Duration | Behavior |
 |---|---:|---|
-| Shelf extraction | 420 ms | Translate and scale selected book toward viewport center |
-| Hardcover opening | 520 ms | Rotate around left vertical spine toward -90 degrees |
+| Shelf extraction | 420 ms | 2D `translationX/Y` and `scaleX/Y` of selected book toward viewport center |
+| Flat 2D cover reveal | 480–520 ms | Pure 2D slide/clip/cross-fade cover reveal into parchment first page (no `rotationY`, no `cameraDistance`) |
 | Reader settle | 250–350 ms | Reveal page content and reader controls |
 
 These timings are starting targets, not rigid constants. Easing, shadows, clipping, and scale must be tested on real devices.
 
-Use Compose graphics transformations (`graphicsLayer`, `rotationY`, `TransformOrigin`, camera distance) where suitable. Prefer procedural gradients/shadows for shelf materials. Do not require paid 3D/rendering libraries.
+**Strict 2D Transformation Rule:** Implementations MUST use pure 2D Compose graphics transformations (`translationX`, `translationY`, `scaleX`, `scaleY`, `alpha`, `clip`, 2D `Path` drawing, and gradients). **`rotationY`, `rotationX`, `cameraDistance`, 3D perspective projections, and paid/custom 3D rendering libraries are strictly prohibited.**
 
-## 5.3 Closing Motion
+## 5.3 2D Closing Motion
 
-Closing is the reverse choreography:
+Closing is the reverse 2D choreography:
 
-1. Stop narration and active SFX cleanly.
-2. Close the hardcover.
-3. Translate/scale the closed book toward its original shelf slot.
-4. Complete navigation back to Library only after the return animation finishes.
+1. Stop streaming narration and active SFX cleanly, and release bounded session memory buffers.
+2. Perform a flat 2D cover close (cross-fade / 2D clip back to the book cover without `rotationY` or 3D perspective).
+3. Translate and scale the closed book in 2D toward its original shelf slot.
+4. Complete navigation back to Story Details / Library only after the return animation finishes.
 
 All exit paths must use the same close coordinator: Reader back button, Android Back gesture/button, completion action, and other explicit exit actions.
 
 ## 5.4 Bookshelf Construction
 
-The shelf is drawn procedurally where practical:
+The shelf is drawn procedurally in 2D where practical:
 
 - Dark mahogany backboard gradient.
 - Side pillars with vertical shading.
@@ -359,7 +381,7 @@ The visual treatment must support different screen ratios and insets. Shelf posi
 
 # 6. Firestore Data Model
 
-All collection and field names use `camelCase` consistently. Use Firestore `Timestamp` values for dates, not Unix milliseconds, unless a specific external interface requires milliseconds.
+All collection and field names use `camelCase` consistently. All operations target the named Firestore database **`ai-studio-android-storymot-65b8753a-4916-4fea-ac52-592a6599b2c3`** in Firebase project **`storymotion-1d8cb`**. Use Firestore `Timestamp` values for dates, not Unix milliseconds, unless a specific external interface requires milliseconds.
 
 ## 6.1 `app_config/global`
 
@@ -376,7 +398,7 @@ Example:
 }
 ```
 
-Only trusted administration may write this document. Authenticated clients may read it.
+Only the single authorized publisher (`isAdmin()`) may write this document. Authenticated clients may `get` it (`allow list: if false`).
 
 ## 6.2 `stories/{storyId}`
 
@@ -387,7 +409,7 @@ Published catalog metadata and public aggregate rating fields:
   "title": "The Signal at Blackrock",
   "category": "Mystery",
   "language": "en",
-  "coverUrl": "https://raw.githubusercontent.com/.../cover.webp",
+  "coverUrl": "https://raw.githubusercontent.com/.../cover.jpg",
   "manifestUrl": "https://raw.githubusercontent.com/.../manifest.json",
   "version": 1,
   "pageCount": 3,
@@ -407,9 +429,9 @@ Rules:
 - `ratingCount` is the number of current ratings.
 - `averageRating = ratingSum / ratingCount`, or `0.0` when count is zero.
 - `averageRating` is stored as a convenience for sorting/display but must be validated against sum/count during rating transactions.
-- Ordinary users cannot edit story metadata, publication state, or asset URLs.
-- Only an admin claim may create, update story content metadata, or delete a story.
-- A rating transaction may update only the aggregate fields and must prove the corresponding individual-rating change in the same atomic operation.
+- Ordinary signed-in users can read **only** stories where `resource.data.get('isPublished', false) == true` and CANNOT create, edit, publish, or delete story metadata.
+- Only the explicitly authorized publisher (`isAdmin()` enforcing fixed UID + verified email) may create, update story content metadata, read unpublished drafts/incomplete records, or delete a story.
+- A rating transaction may update only the aggregate fields (`ratingSum`, `ratingCount`, `averageRating`) on a published story and must prove the corresponding individual-rating change in `users/{uid}/ratings/{storyId}` in the same atomic operation.
 
 ## 6.3 `users/{uid}`
 
@@ -504,22 +526,45 @@ The numeric score remains visible and must not be rounded to hide meaningful dif
 
 # 7. Firestore Security and Transaction Requirements
 
-## 7.1 Authentication and Authorization Matrix
+## 7.1 Authoritative Publisher Policy and Permission Matrix
 
-| Resource/action | Signed-out | Signed-in user | Admin |
+**Single-Publisher Authorization Rule (`isAdmin()`):**
+
+Story publishing and catalog management are restricted to the single project owner identity in Firestore Security Rules:
+
+```javascript
+function isAdmin() {
+  return isSignedIn() &&
+         request.auth.uid == 'PHA14vbeWyQHeUWPArrnNoDTBYq1' &&
+         request.auth.token.email_verified == true &&
+         request.auth.token.email == 'dr.developer.90@gmail.com';
+}
+```
+
+- The immutable Firebase Auth UID (`PHA14vbeWyQHeUWPArrnNoDTBYq1`), verified email (`email_verified == true`), and exact email (`dr.developer.90@gmail.com`) are **authoritative**.
+- `/admins/{adminUid}` MAY exist for optional Studio operational diagnostics (`allow get: if isSignedIn() && isValidId(adminUid) && request.auth.uid == adminUid; allow list, create, update, delete: if false;`), but `/admins/{uid}` MUST NOT independently grant or block an otherwise authorized publisher.
+- A client-editable `isAdmin` flag inside `users/{uid}` is strictly rejected by `isValidUserProfile()`.
+
+**Explicit Permission Matrix (Readers vs Authorized Publisher):**
+
+| Resource / Action | Signed-out | Ordinary Signed-in Reader | Authorized Publisher (`isAdmin()`) |
 |---|---:|---:|---:|
-| Read app config | Deny | Allow | Allow |
-| Read published stories | Deny | Allow | Allow |
-| Create/update/delete story metadata | Deny | Deny | Allow |
-| Read own profile | Deny | Allow | Allow |
-| Read another user's profile | Deny | Deny | Deny unless explicitly public fields are separated |
-| Manage own favorites/progress | Deny | Allow | Allow only as the account owner |
-| Read own rating | Deny | Allow | Allow only as the account owner |
-| Read another user's individual rating | Deny | Deny | Deny by default |
-| Submit/update own rating | Deny | Allow via validated transaction | Allow via validated transaction if rating as a user |
-| Modify rating aggregate directly | Deny | Deny | Admin publishing must preserve aggregates; any correction must be controlled and audited |
-
-Admin authorization MUST use Firebase custom claims, for example `request.auth.token.admin == true`. A client-editable `isAdmin` field in a user document is not an authorization mechanism.
+| Read `app_config/{id}` (`get` / `list`) | Deny / Deny | Allow / Deny | Allow / Deny |
+| Write `app_config/{id}` | Deny | Deny | Allow (validated schema) |
+| Read `stories/{id}` (`isPublished == true`) | Deny | Allow (`get` & aligned `isPublished == true` query) | Allow |
+| Read unpublished/incomplete `stories/{id}` or unfiltered query | Deny | **Deny** | Allow |
+| Create / update metadata / delete `stories/{id}` | Deny | **Deny** | Allow (aggregates & `createdAt` preserved on update) |
+| Read own `admins/{uid}` (`get`) | Deny | Allow own UID only | Allow own UID only (diagnostic) |
+| List / create / update / delete `admins/{uid}` | Deny | Deny | Deny (Admin SDK / Console only) |
+| Read / create / update / delete own `users/{uid}` | Deny | Allow own UID only (strict `hasOnly`) | Allow own UID only |
+| Read / write another user's `users/{otherUid}` | Deny | **Deny** | **Deny** |
+| Read / create / delete own `users/{uid}/favorites/{storyId}` | Deny | Allow (create requires existing published story) | Allow own UID only |
+| Read / write another user's `favorites` | Deny | **Deny** | **Deny** |
+| Read / create / update / delete own `users/{uid}/progress/{storyId}` | Deny | Allow (create requires existing published story; bounds enforced) | Allow own UID only |
+| Read / write another user's `progress` | Deny | **Deny** | **Deny** |
+| Read / create / update / delete own `users/{uid}/ratings/{storyId}` | Deny | Allow **only inside atomic rating transaction** with `getAfter()` aggregate check on published story | Allow own UID only via same validated transaction |
+| Read / modify another user's `ratings/{storyId}` | Deny | **Deny** | **Deny** |
+| Modify `stories/{id}` `ratingSum`/`ratingCount`/`averageRating` directly | Deny | **Deny** | **Deny** (even admin metadata updates MUST keep aggregates unchanged) |
 
 ## 7.2 Rating Transaction Invariant
 
@@ -528,7 +573,7 @@ A rating operation MUST update both documents in a single Firestore transaction:
 - `users/{uid}/ratings/{storyId}`
 - `stories/{storyId}`
 
-Let `oldRating = 0` when no previous rating exists, and `newRating` be the requested rating. Then:
+Let `oldRating = 0` when no previous rating exists, and `newRating` be the requested rating (`1..10` integer). Then:
 
 ```text
 newRatingCount = oldRatingCount
@@ -543,27 +588,26 @@ newAverage = newRatingCount == 0
 
 The operation must read all required documents before issuing writes, as required by Firestore transaction semantics.
 
-Security Rules must use `getAfter()` (and the relevant before-state reads) to verify that the aggregate change corresponds to the same authenticated user's rating document change. Merely allowing `ratingSum`, `ratingCount`, and `averageRating` to be changed by any authenticated user is unsafe.
+Security Rules MUST check `exists(storyPath(storyId)) && get(storyPath(storyId)).data.get('isPublished', false) == true`, verify `isAverageConsistent(...)`, and use `getAfter()` (plus before-state `get()`/`exists()`) to prove the aggregate change corresponds to the same authenticated user's rating document change.
 
-The exact production rules must be implemented and tested in Firebase Emulator Suite before deployment. Test create, update, delete, duplicate submission, forged aggregate, wrong owner, missing story, negative totals, and concurrent updates.
+The exact production rules MUST be implemented and tested in Firebase Emulator Suite before deployment. Test create, update, delete, duplicate submission, forged aggregate, wrong owner, missing/unpublished story, negative totals, and concurrent updates.
 
 ## 7.3 Transaction Contention
 
-The first release may use one aggregate document per story. This is simple and consistent for a small/medium catalog. If a very popular story receives heavy simultaneous rating writes, the story document may become a contention point. Sharded counters are a future scalability option, not a first-release requirement.
+The first release uses one aggregate document per story (`stories/{storyId}`). This is simple and consistent for a small/medium catalog, with bounded retry on optimistic transaction contention. Sharded counters are a future scalability option, not a first-release requirement.
 
 ## 7.4 Rules Testing
 
 At minimum, automated emulator tests MUST verify:
 
-- Signed-out users cannot read catalog or user data.
-- Signed-in users can read published catalog documents.
-- Non-admin users cannot create, update, publish, or delete stories.
-- Admin claim can manage story metadata.
-- Users cannot access another user's profile, progress, favorites, or rating.
-- Users cannot write a rating outside 1–10.
-- Users cannot update aggregate fields without the matching rating operation.
-- A user cannot change another user's rating.
-- A story's `ratingCount` and `ratingSum` cannot become negative or inconsistent.
+- Signed-out users cannot read or write catalog, config, `/admins`, or user data.
+- Ordinary signed-in readers can `get` and `list` ONLY published catalog documents (`where("isPublished", "==", true)`).
+- Ordinary signed-in readers cannot run unfiltered `stories` queries, read drafts/incomplete probe records, or create/update/publish/delete stories.
+- Only `PHA14vbeWyQHeUWPArrnNoDTBYq1` + verified `dr.developer.90@gmail.com` passes `isAdmin()`, EVEN WITHOUT an `/admins/{uid}` document; same email with a different UID, or same UID with a different or unverified email, MUST fail.
+- Nobody (including `isAdmin()`) can list, create, update, or delete `/admins/{uid}` from client SDK/REST.
+- Users cannot read or write another user's profile, progress, favorites, or rating.
+- Users cannot write a rating outside 1–10 or update aggregate fields without the matching atomic rating operation (including parallel concurrent contention tests).
+- A story's `ratingCount`, `ratingSum`, and `averageRating` cannot become negative, inconsistent, or be overwritten by admin metadata updates.
 
 ---
 
@@ -707,7 +751,7 @@ Arabic and English must both be supported. Tokenization, reading order, punctuat
 
 ## 8.6 Sound Effect Rules
 
-- SFX are optional and local to the story bundle.
+- SFX are optional assets inside the story's versioned CDN directory, buffered transiently into `SoundPool` / session memory only while the story is open (never persisted to disk).
 - A word can reference an SFX event.
 - SFX must not pause or replace the primary narration.
 - Limit simultaneous SFX voices to avoid overwhelming narration or exhausting audio resources.
@@ -782,116 +826,80 @@ The current prototype is a useful starting point, but it must not be treated as 
 14. **Arabic support:** remove English-only assumptions in regex/tokenization and test RTL text, punctuation, and mixed language.
 15. **Publishing consistency:** update `ratingSum`, `ratingCount`, and `averageRating` must be preserved when editing an existing story.
 
-## 9.5 GitHub Token and Firebase Admin Security
+## 9.5 GitHub Token, Publisher Verification, and Catalog Safeguards
 
 - Never place a GitHub token in the Android app.
 - Never commit a GitHub PAT or Firebase service-account private key.
 - Never put Firebase Admin SDK credentials in browser JavaScript.
-- Do not use `localStorage` for privileged credentials.
-- Firebase custom claims for `admin` must be set from a trusted environment using Firebase Admin SDK; a client must not be able to self-assign admin.
-- The browser Studio can use Firebase Web Auth/Firestore for operations permitted by Firestore Rules, but story publishing authorization must be securely tied to the admin identity.
-- Because browser-only GitHub publishing requires a GitHub PAT, the PAT must be narrowly scoped, held only in memory, and used only in the local trusted operator session. A small local publishing helper may be considered if browser credential exposure remains unacceptable.
+- Do not use `localStorage` for privileged credentials (in-memory session PAT only; actively scrub legacy `sm_gh_token`).
+- Publisher authorization in Firestore Rules enforces the fixed UID (`PHA14vbeWyQHeUWPArrnNoDTBYq1`), `email_verified == true`, and exact email (`dr.developer.90@gmail.com`). Studio `verifyAdminAccessCore()` MUST validate `user.uid`, `user.email`, `user.emailVerified`, and refreshed ID token claims (`getIdTokenResult(user, true)`); `/admins/{uid}` is checked strictly as a non-blocking operational diagnostic (`allowlistStatus`) and MUST NOT grant or block publishing access.
+- All Studio Firestore REST calls MUST target Named Database `ai-studio-android-storymot-65b8753a-4916-4fea-ac52-592a6599b2c3` (`:runQuery`, `:commit`, `/stories/{id}`).
+- Because browser-only GitHub publishing requires a GitHub PAT, the PAT must be narrowly scoped, held only in memory, and used only in the local trusted operator session.
 
-## 9.6 GitHub Publishing Protocol
+## 9.6 Catalog Querying, Read-Only Fallback, and 3-Tier Record Classification
+
+- **Primary Admin Catalog Load:** Studio queries `stories` using paginated unfiltered `POST :runQuery` ordered by `__name__` so both published (`isPublished == true`) and draft (`isPublished == false`) stories are returned deterministically across pages.
+- **Confirmed `PERMISSION_DENIED`-Only Fallback:** Only when the primary unfiltered `runQuery` fails specifically with `PERMISSION_DENIED` (never on network errors, 5xx, 4xx `INVALID_ARGUMENT`, or missing database errors), Studio runs a `POST :runQuery` filtered to `isPublished == true`, displays a prominent **`Read-only — Published Stories Only`** banner preserving the primary `PERMISSION_DENIED` diagnostic, excludes any unpublished records, and **locks all catalog mutations** (Edit, Delete, Publish, Retry Firestore, Incomplete Cleanup). Fallback mode MUST NEVER be misreported as full admin catalog access.
+- **3-Tier Story Record Classification (`classifyStoryCatalogDoc`):**
+  1. **Valid Schema v2 (`valid_v2`):** Complete camelCase Schema v2 catalog document; editable and republishable into `vNNN`.
+  2. **Legacy v1 (`legacy_v1`):** `snake_case` prototype document (`cover_url`, `json_url`, `audio_url`, etc.); flagged for explicit migration (`migrated_legacy_to_v2`), blocking automatic deletion if `ratingCount > 0` or `ratingSum > 0`, and re-reading live state on every retry so already-deleted docs never repeat `DELETE`.
+  3. **Incomplete / Test Probe (`incomplete`):** Partial or diagnostic records (e.g., `admin_rules_probe` missing required Schema v2/v1 fields); MUST NOT be treated as valid V2 stories, MUST NOT be silently overwritten or silently deleted during publish, and require explicit operator confirmation via `deleteIncompleteRecordCore()` for cleanup.
+
+## 9.7 GitHub Publishing Protocol
 
 For complete bundle publication:
 
-1. Validate all local files and manifest references.
+1. Validate all local files and manifest references, and ensure Studio is NOT in `Read-only — Published Stories Only` mode.
 2. Compute sizes and SHA-256 hashes.
-3. Create Git blobs for each file.
-4. Create a tree for the immutable version directory.
+3. Create Git blobs for each file (reusing unchanged Git blobs across immutable `vNNN` directories).
+4. Create a tree for the immutable version directory (never overwriting an existing `vNNN` directory).
 5. Create a single commit based on the latest target branch head.
 6. Fast-forward the branch ref only if its expected old SHA still matches; handle concurrent updates safely.
 7. Verify the committed manifest and required paths.
-8. Update Firestore metadata to the new `manifestUrl`, version, page count, duration, and updated timestamp.
-9. If Firestore update fails, the new GitHub version remains unpublished and may be retried or rolled back without breaking the previous version.
+8. Update Firestore metadata in Named Database `ai-studio-android-storymot-65b8753a-4916-4fea-ac52-592a6599b2c3` to the new `manifestUrl`, version, page count, duration, and updated timestamp (preserving `createdAt` and rating aggregates).
+9. If Firestore update fails, the new GitHub version remains unpublished and `retryFirestoreOnlyCore()` re-reads live Firestore state before reconciling safely.
 
 The GitHub Contents API is acceptable for small single-file changes; Git Data API is preferred for atomic multi-file bundles.
 
 ---
 
-# 10. Preload, Local Storage, and Offline Playback
+# 10. Online Story Manifest and Streaming Access
 
-## 10.1 Bundle Completeness
+## 10.1 Online-Only Contract and Prohibition on Persistent Story Storage
 
-A story may enter Reader only if all required assets are available and verified locally:
+StoryMotion is an **strictly online-only** reading and listening experience:
 
-- Manifest JSON.
-- Cover image.
-- Narration audio.
-- Every required primary page illustration.
-- Every referenced secondary illustration.
-- Every referenced SFX file required by the story.
+- Active internet connectivity is **mandatory** for browsing live updates, validating a story before opening, streaming narration, and displaying illustrations.
+- **Offline playback is NOT supported.** Attempting to open or read a story without network connectivity MUST fail cleanly with a plain-language retry prompt on Story Details.
+- The Android client **MUST NOT** persist story manifests, story text, narration audio, cover images, page illustrations, or sound-effect files on the device filesystem (`filesDir/story_bundles/` or any other persistent directory), in Room databases, in Media3 `SimpleCache` disk caches, or in OkHttp/Coil persistent disk caches.
+- Legacy Phase 3 local bundle scaffolding (`StoryBundleEntity`, `StoryBundleDao`, `LocalBundleRepository`, `StoryMotionDatabase` bundle tables) MUST be removed during Phase 5 rather than expanded.
 
-Optional assets may be omitted only when the manifest explicitly marks them optional and the Reader has a safe fallback.
+## 10.2 Bounded Session-Scoped In-Memory Buffers
 
-## 10.2 Directory Structure
+Only transient, bounded, session-scoped in-memory objects MAY be held while a single story session is active:
 
-Use persistent app-private storage for downloaded books, not an evictable cache directory:
+- Parsed Schema v2 `StoryManifest` in memory for the open story.
+- Active page primary and secondary illustrations decoded into Coil / Compose memory cache only (`diskCachePolicy(CachePolicy.DISABLED)`), bounded by standard app memory limits.
+- Short SFX audio clips (`SoundPool`) loaded transiently into memory for the open story.
+- Bounded in-memory ExoPlayer streaming buffers (`DefaultLoadControl` without any persistent `CacheDataSource` / `SimpleCache`).
 
-```text
-filesDir/
-└── story_bundles/
-    ├── lighthouse_signal/
-    │   ├── v001/
-    │   │   ├── manifest.json
-    │   │   ├── cover.webp
-    │   │   ├── narration.mp3
-    │   │   ├── images/
-    │   │   └── sfx/
-    │   └── v002/
-    └── another_story/
-```
+All session-scoped memory buffers MUST be stopped and released cleanly when the user exits Reader, closes the book back to Story Details / Library, signs out, or deletes their account.
 
-Download into a temporary directory first:
+## 10.3 Online Validation and Streaming Readiness Procedure
 
-```text
-filesDir/story_bundles/.tmp_lighthouse_signal_v002/
-```
+When the user taps **`Start Reading`** on Story Details:
 
-After all checks pass, move/rename the temporary directory into the final version directory. The app must never treat a partial directory as a ready bundle.
+1. Verify active network connectivity and read the story's current published `manifestUrl` and `version`.
+2. Fetch `manifest.json` over HTTPS via OkHttp (`cache(null)`, `no-store`) and validate Schema v2 structure, safe relative paths, sequential page/word timings, and duration consistency.
+3. Resolve immutable HTTPS asset URLs relative to the version directory (`narration`, page `primaryImage` / `secondaryImage`, and optional `sfx`).
+4. Initialize Media3 ExoPlayer progressive HTTP streaming directly against the immutable `narration` URL and pre-warm page 1's illustration into memory (`CachePolicy.DISABLED` on disk).
+5. Enter the 2D bookshelf transition only after manifest validation and initial streaming/page readiness succeed; otherwise remain on Story Details and display a recoverable error.
 
-## 10.3 Download Procedure
+## 10.4 Cancellation, Recovery, and CDN Delivery Verification
 
-1. Fetch the story document and resolve exact version/manifest URL.
-2. Download and parse manifest.
-3. Validate schema version and path safety.
-4. Compute total required bytes where known.
-5. Download required assets with bounded concurrency.
-6. Write to `.part` temporary files, not final names.
-7. Verify byte size and SHA-256 when supplied.
-8. Validate image/audio decodability.
-9. Rename completed files.
-10. Mark bundle ready in local bundle index.
-11. Open bookshelf transition.
-
-Progress UI must report actual bytes transferred/total bytes where total sizes are available. Stage labels may accompany the numeric progress but must not imply inaccurate fixed percentages.
-
-## 10.4 Cancellation and Recovery
-
-- Cancel must cancel all active requests/coroutines.
-- Remove incomplete temporary files on cancellation or failure.
-- Retry must skip already verified files where safe.
-- A corrupt manifest or media file invalidates the affected bundle version.
-- If local verification fails, delete only the invalid version and re-download it.
-- If an older valid version exists, keep it until the new version is fully verified.
-
-## 10.5 Cache and Storage Management
-
-Settings must show local story storage usage and provide `Clear Local Story Downloads`.
-
-The app MAY support a configurable storage cap and least-recently-used cleanup, but it MUST NOT silently delete a story currently being read or a bundle explicitly pinned by the user.
-
-Room is recommended for local bundle metadata such as story ID, version, path, size, verification status, last access, and pin status. Large media stays in files, not Room blobs.
-
-## 10.6 Offline Behavior
-
-- Previously downloaded stories must play offline.
-- Firestore catalog metadata may be available offline only if it was previously cached.
-- First-time catalog discovery requires connectivity unless a bundled initial catalog exists.
-- Progress changes may be stored locally and synchronized when connectivity returns.
-- Local progress must not be overwritten by older cloud progress; use timestamps/version-aware merge rules.
-- A user with a valid cached story can continue reading it offline after having signed in previously. Re-authentication may be needed if the session expires or is revoked.
+- Canceling online preparation or pressing Android Back MUST cancel in-flight OkHttp/coroutine requests and release partial in-memory buffers immediately.
+- If connectivity drops mid-stream or a manifest/asset returns HTTP 4xx/5xx or decode error, display an explicit recoverable error with `Retry` / `Back to Details`; never fall back to stale disk files.
+- **Verified CDN HTTP Characteristics (`Mina990/storymotion-cdn`):** Direct inspection of `raw.githubusercontent.com` narration and cover URLs confirms `HTTP/2 200`, `Accept-Ranges: bytes`, `Access-Control-Allow-Origin: *`, and working byte-range seeking (`Range: bytes=0-1023` → `HTTP/2 206 Partial Content`, `content-range: bytes 0-1023/478363`). Existing ~2.9–3.1 MB prototype JPEGs in `Mina990/storymotion-cdn` MUST still be optimized into lightweight WebP/compressed images for mobile streaming efficiency.
 
 ---
 
@@ -951,10 +959,10 @@ Arabic requirements:
 ## 11.4 Image Transition
 
 - Primary image displays before `swapAtMs`.
-- If a secondary image exists, cross-fade to it when the global narration position reaches `swapAtMs`.
+- If a secondary image exists, cross-fade in 2D to it when the global narration position reaches `swapAtMs`.
 - Seeking backward before `swapAtMs` returns to primary image.
 - Cross-fade duration begins around 450 ms and may be tuned.
-- Do not decode large images on the main thread. Preload both images locally before Reader entry.
+- Do not decode large images on the main thread. Preload active/adjacent page images into transient session memory only (`diskCachePolicy(CachePolicy.DISABLED)`) before transition.
 
 ## 11.5 SFX Playback
 
@@ -1005,29 +1013,28 @@ Tapping a safe central page region toggles HUD visibility. Gesture hit zones mus
 ## 11.8 Lifecycle and Audio Focus
 
 - Pause or correctly handle playback on audio-focus loss, phone calls, and app lifecycle changes.
-- In the first release, pause narration when the user leaves the active Reader/app enters the background, save position, and release playback resources when the Reader is permanently closed.
+- In the first release, pause streaming narration when the user leaves the active Reader/app enters the background, sync progress to Firestore, and release all streaming and session-memory resources when the Reader is permanently closed.
 - Configuration changes such as orientation rotation must not restart narration or lose position.
 - Background playback/foreground service is not part of the first release.
 
 ---
 
-# 12. Page-Turn Interaction and Animation Strategy
+# 12. 2D Page-Turn Interaction and Animation Strategy
 
-## 12.1 Implementation Stages
+## 12.1 Implementation Stages (Strictly 2D — No 3D Transforms)
 
-### Stage A — Reliable Page Transition (First Reader Milestone)
+### Stage A — Reliable 2D Page Transition (First Reader Milestone)
 
 - Drag or tap to turn forward/backward.
-- Current/next page layered with controlled translation, rotation, shadow, and clipping.
+- Current/next page layered strictly in **2D** using `translationX`, `alpha`, `clip`, and soft 2D edge shadows (**no `rotationY`, no `cameraDistance`, no 3D perspective**).
 - Commit/cancel thresholds based on drag distance and velocity.
 - Correct narration seeking and state transitions.
 
-### Stage B — Simulated Diagonal Corner Curl
+### Stage B — Simulated 2D Diagonal Corner Fold (Optional 2D Polish)
 
-- Draw a triangular/curved fold using Compose Canvas `Path` and clipping.
-- Reveal the underlying next page.
-- Draw a curled flap with parchment gradient.
-- Draw a soft shadow along the fold edge.
+- Draw a flat 2D triangular/curved fold using Compose Canvas `Path`, 2D clipping, and parchment gradient.
+- Reveal the underlying next page without 3D perspective transforms.
+- Draw a soft 2D shadow along the fold edge.
 - Use spring/snap animation after release.
 - Ensure touch gestures remain accessible and do not block the text area unnecessarily.
 
@@ -1035,12 +1042,12 @@ Tapping a safe central page region toggles HUD visibility. Gesture hit zones mus
 
 - Define an explicit page-pairing model.
 - Define recto/verso content mapping and cover/title-page behavior.
-- Define center-hinge turning and content swap at 90 degrees.
+- Define flat 2D center-spine transition / cross-reveal (**no 3D hinge or `rotationY`**).
 - Ensure narration auto-turn behavior remains unambiguous.
 
-### Stage D — Physical Mesh Simulation (Optional Future Work)
+### Stage D — Physical Mesh Deformation (Excluded)
 
-Only consider if Stage B is performant and user testing demonstrates meaningful value. This may require custom rendering or a dedicated graphics pipeline. It is not a release blocker.
+Full 3D/physical mesh deformation is explicitly excluded from the product baseline.
 
 ## 12.2 Interaction Physics
 
@@ -1106,7 +1113,7 @@ Colors may be tuned for contrast/accessibility, but the two-world identity shoul
 Show:
 
 - Google profile image, display name, and email.
-- Clear Local Story Downloads, including current storage usage.
+- Online-only reading notice (explicitly noting no story media or manifests are stored on device).
 - Share StoryMotion using Android Sharesheet.
 - Rate App on Play Store once the app is published.
 - Privacy Policy URL (configured only after a real page is deployed).
@@ -1114,7 +1121,7 @@ Show:
 - Sign Out.
 - Delete Account Permanently.
 
-Do not include quota status or advertising consent controls in the first release because quotas and ads are excluded.
+Do NOT include `Clear Local Story Downloads` (there are no persistent story downloads to manage) and do not include quota status or advertising consent controls in the first release.
 
 ## 14.2 Account Deletion Requirements
 
@@ -1125,7 +1132,7 @@ Account deletion must cover:
 - Reading progress subcollection.
 - User ratings subcollection.
 - Rating aggregate adjustments for every deleted rating.
-- Local user-specific state and preferences.
+- DataStore user preferences and any transient session-memory buffers.
 - Firebase Authentication identity.
 
 Important Firestore behavior: deleting a parent document does not automatically delete its subcollections.
@@ -1138,7 +1145,7 @@ Recommended client-side no-backend sequence:
 4. For each rating, run a transaction that deletes the user's rating and updates the associated story aggregate.
 5. Delete favorites and progress documents in bounded batches.
 6. Delete any remaining user subcollection documents and then the user profile document.
-7. Clear local user preferences and optionally all downloaded story bundles.
+7. Clear DataStore user preferences and release any transient in-memory playback/image buffers.
 8. Delete the Firebase Authentication user last.
 9. Clear Credential Manager state and return to sign-in.
 
@@ -1155,7 +1162,7 @@ Before public release, publish a real privacy policy page that accurately descri
 - Google account identity fields used by authentication.
 - Favorites, reading progress, completion state, and ratings.
 - Firebase Authentication and Firestore use.
-- Publicly hosted story media and local download behavior.
+- Publicly hosted story media and online-only streaming access (with zero persistent local story storage on device).
 - Retention/deletion behavior.
 - Support contact and deletion instructions.
 
@@ -1197,15 +1204,15 @@ The Android app consumes raw HTTPS links only. It must never require a GitHub to
 - Manifest assets use relative paths resolved against the version directory.
 - URL path segments must be validated and encoded correctly.
 - Do not construct paths from untrusted strings without validation.
-- Do not point a published manifest at a mutable path that can change underneath a user's local cache.
+- Do not point a published manifest at a mutable path that can change underneath an active reading session.
 
 ## 16.3 Asset Optimization
 
-- Use WebP for illustrations where suitable.
+- Use WebP (or compressed JPEG/PNG) for illustrations where suitable.
 - Keep the portrait cover/page composition at 0.70 width-to-height ratio.
-- Compress images before publishing; the existing prototype repository contains page images around 3 MB each, which is unnecessarily heavy for repeated mobile downloads.
-- Use a consistent narration format and bitrate appropriate for voice clarity and file size.
-- Avoid uploading redundant per-page WAV clips when the Android player uses one narration file.
+- Compress images before publishing; the existing prototype repository contains page images around 2.9–3.1 MB each, which is unnecessarily heavy for repeated mobile streaming.
+- Use a consistent narration format (`mp3`, `m4a`, `ogg`, or `aac`) and bitrate appropriate for voice clarity and streaming size.
+- Avoid uploading redundant per-page WAV clips when the Android player streams one narration file.
 - Validate file sizes and formats before commit.
 
 ## 16.4 GitHub Actions
@@ -1221,9 +1228,9 @@ Content validation workflow SHOULD:
 - Verify SHA-256 values.
 - Fail the workflow if a bundle is invalid.
 
-The first release does not require GitHub Actions to hold a Firebase service-account key or to publish Firestore metadata. StoryMotion Studio can update Firestore after successful Git commit using an authenticated admin session and restrictive rules.
+The first release does not require GitHub Actions to hold a Firebase service-account key or to publish Firestore metadata. StoryMotion Studio updates Firestore after successful Git commit using the fixed authorized publisher session (`PHA14vbeWyQHeUWPArrnNoDTBYq1` + verified `dr.developer.90@gmail.com`) and restrictive rules.
 
-An Android CI workflow SHOULD run compile, unit tests, lint, and relevant instrumented/emulator tests. Secrets must be stored in GitHub Actions secrets or injected through a secure build environment, not committed to the repository.
+An Android CI workflow SHOULD run compile, unit tests, lint, and relevant automated tests. Secrets must be stored in GitHub Actions secrets or injected through a secure build environment, not committed to the repository.
 
 ---
 
@@ -1233,23 +1240,23 @@ Mandatory cases:
 
 1. Sign-in canceled by user.
 2. Firebase unavailable during launch.
-3. Catalog unavailable on first launch.
-4. Cached catalog with no network.
-5. Story manifest missing or malformed.
-6. Required asset missing.
-7. Download interrupted.
-8. Insufficient local storage.
-9. Hash mismatch/corrupt file.
-10. Audio decoder failure.
+3. Catalog unavailable on launch or network loss.
+4. Attempting to open any story while offline (MUST block playback cleanly and show Retry).
+5. Story manifest missing, unreachable, or malformed.
+6. Required asset missing or HTTP 404/5xx during stream/load.
+7. Streaming or manifest fetch interrupted mid-session.
+8. Bounded memory constraint / transient decode retry.
+9. Manifest/URL validation mismatch or invalid Schema v2 contract.
+10. Audio decoder / Media3 streaming error.
 11. Image decoder failure.
-12. Rotation during preload/opening/reading.
-13. Android Back during a running animation.
+12. Rotation during online prep, 2D opening, or reading.
+13. Android Back during a running 2D animation.
 14. Audio focus loss/interruption.
 15. Seeking while a word/SFX is active.
-16. Two overlapping page-turn gestures.
+16. Two overlapping 2D page-turn gestures.
 17. Firestore write failure during progress sync.
 18. Concurrent rating transactions.
-19. Story updated while an older version is cached.
+19. Story updated to a new version between sessions (resolve latest `manifestUrl` on next open).
 20. Account deletion interrupted partway through.
 
 Errors must be recoverable where possible and presented in plain language. Avoid silent failure and avoid leaving invisible players, coroutines, or modal overlays alive after navigation.
@@ -1261,11 +1268,11 @@ Errors must be recoverable where possible and presented in plain language. Avoid
 ## 18.1 Performance
 
 - Aim for smooth 60 FPS on capable devices; do not guarantee it on every supported device.
-- Decode and resize images off the main thread.
-- Do not perform network I/O, file hashing, JSON parsing of large manifests, or audio processing on the main thread.
-- Keep page images preloaded before page transitions.
+- Decode and resize images off the main thread into bounded session memory only (`diskCachePolicy(CachePolicy.DISABLED)`).
+- Do not perform network I/O, JSON parsing of large manifests, or audio processing on the main thread.
+- Keep current and adjacent page images pre-warmed in session memory before 2D page transitions.
 - Avoid unnecessary recomposition from a 50 ms playback clock; update only state that changed.
-- Limit SFX concurrency.
+- Limit SFX concurrency and release bounded session buffers cleanly on exit.
 - Measure actual performance using Android Studio Profiler and frame rendering metrics.
 - Test at least one lower-end API 26-compatible device/emulator and a modern device.
 
@@ -1289,107 +1296,98 @@ Each phase must be reviewed and accepted before the next phase expands the scope
 
 **Deliverables:**
 
-- Final Story Schema v2 JSON Schema.
-- Firestore collection/field contract.
-- Firestore Security Rules draft plus Emulator tests.
-- Admin custom-claim setup procedure.
-- GitHub versioned content layout.
-- Migration plan for `lighthouse_signal`.
+- Final Story Schema v2 JSON Schema and validator (`schema/story-v2.schema.json`, `schema/validate-story-bundle.mjs`).
+- Firestore collection/field contract (`firebase-blueprint.json`, Named Database `ai-studio-android-storymot-65b8753a-4916-4fea-ac52-592a6599b2c3`).
+- Firestore Security Rules enforcing fixed-UID + verified-email single-publisher authorization, published-only reader reads, strict owner isolation, and atomic rating transactions, plus Emulator test suite (`firestore.test.js`).
+- GitHub versioned content layout (`Mina990/storymotion-cdn`).
 - Sample valid and invalid story fixtures.
 
-**Exit criteria:** Android and Studio can parse the same sample manifest; rules tests prove rating and admin boundaries.
+**Exit criteria:** Android and Studio share the Schema v2 contract; emulator rules tests prove reader, rating, and fixed-UID publisher boundaries.
 
 ## Phase 2 — StoryMotion Studio
 
 **Deliverables:**
 
-- Local admin UI.
-- Text pagination and page editing.
-- Master audio waveform.
-- Word timeline and alignment import/manual edit.
-- Image and SFX management.
-- Preview player.
-- Manifest generation and validation.
-- Immutable GitHub bundle publishing.
-- Firestore metadata publication after Git commit.
+- Local admin UI (`admin.html`).
+- Fixed-UID + verified-email + ID-token-claim preflight (`verifyAdminAccessCore`) with `/admins/{uid}` treated strictly as non-blocking diagnostic metadata.
+- Paginated unfiltered `POST :runQuery` admin catalog loading, `PERMISSION_DENIED`-only **`Read-only — Published Stories Only`** fallback with full mutation lock, and 3-tier catalog record classification (`valid_v2`, `legacy_v1`, `incomplete`).
+- Text pagination, master audio waveform, word timeline & alignment import/manual edit, image and SFX management, live preview player.
+- Manifest generation, Schema v2 validation, atomic Git Data API bundle publishing, and retry-safe Named DB Firestore metadata updates.
 
-**Exit criteria:** a complete story can be created, previewed, validated, published, and reopened for revision without losing the previous published version.
+**Exit criteria:** a complete story can be created, previewed, validated, published, reopened for revision without overwriting previous immutable versions, and verified across all Studio tests.
 
 ## Phase 3 — Android Foundation
 
 **Deliverables:**
 
-- New Android project with pinned compatible toolchain.
-- Firebase configuration.
-- Google sign-in.
-- Auth gate.
-- Profile initialization.
-- Data repositories and navigation state.
+- Android project (`com.storymotion.app`) with pinned compatible toolchain (`minSdk = 26`, `targetSdk = 36`).
+- Firebase configuration (`storymotion-1d8cb` + `firebase_applet_config.xml` Named Database ID).
+- Google sign-in via Credential Manager, auth gate, profile initialization, core repositories, and navigation state.
+- *(Note: Phase 3 initially scaffolded Room local bundle classes that were later superseded by v2.0.0's online-only decision; those Room bundle tables/entities MUST be removed in Phase 5.)*
 
-**Exit criteria:** signed-out users cannot enter Library; signed-in users can enter and sign out cleanly.
+**Exit criteria:** signed-out users cannot enter Library; signed-in users can authenticate, load published catalog metadata from Named DB, and sign out cleanly.
 
-## Phase 4 — Library and Discovery
+## Phase 4 — Library, Discovery, and Story Details
 
 **Deliverables:**
 
-- Catalog loading and states.
-- Responsive cover grid.
-- Top Rated and Recently Added.
+- Online catalog loading and network/empty/retry states.
+- Interactive responsive cover grid rendering real `coverUrl` artwork (`0.70` ratio, Coil memory cache only, `diskCachePolicy(CachePolicy.DISABLED)`).
+- Top Rated and Recently Added sections (`New` badge strictly when `ratingCount <= 0`).
 - Search, categories, favorites filter, sorting.
+- Dedicated **Story Details** screen with cover, metadata, rating display, favorite toggle, progress status, and **`Start Reading`** online-validation entry point.
 - Settings entry point.
 
-**Exit criteria:** library state survives rotation and recovers from catalog/network errors.
+**Exit criteria:** every valid published story card opens Story Details; library state survives rotation and recovers cleanly from network errors.
 
-## Phase 5 — Offline Story Bundle Engine
+## Phase 5 — Online Story Manifest and Streaming Access
 
 **Deliverables:**
 
-- Manifest download/parser.
-- Asset downloader with bounded concurrency.
-- SHA-256 verification.
-- Temporary/atomic bundle install.
-- Local bundle index.
-- Cancel/retry/repair/clear-storage flows.
+- Online HTTPS manifest fetcher and Schema v2 validator (`OkHttp` without persistent disk cache).
+- Online readiness check triggered from Story Details **`Start Reading`** (verifies network + manifest + streaming/image initialization).
+- Media3 ExoPlayer progressive HTTP streaming (`Accept-Ranges: bytes` / `206`) with **no `SimpleCache` disk caching**.
+- Memory-only Coil page/cover image loading (`CachePolicy.DISABLED` on disk) and transient session-scoped SFX loading (`SoundPool`).
+- Removal of legacy Phase 3 Room bundle database, `StoryBundleEntity`, `StoryBundleDao`, and `LocalBundleRepository`.
+- Clean cancellation, network-error recovery, and full release of session memory buffers on exit.
 
-**Exit criteria:** a downloaded story opens without network; partial/corrupt downloads never appear as ready.
+**Exit criteria:** a valid published story streams smoothly online with zero story files or manifests written persistently to disk; offline open attempts fail cleanly with a plain-language retry prompt.
 
 ## Phase 6 — Audio and Reader Engine
 
 **Deliverables:**
 
-- Media3 narration controller.
+- Media3 streaming narration controller.
 - Global audio clock.
-- Word highlighting.
-- Image cross-fade.
-- SFX trigger engine.
+- Synchronized word highlighting (English LTR + Arabic RTL).
+- Secondary image 2D cross-fade.
+- Session-buffered SFX trigger engine.
 - Auto-turn/manual navigation.
-- Progress persistence.
+- Cloud Firestore progress persistence.
 
-**Exit criteria:** playback, seek, pause, page turn, SFX, and resume produce deterministic synchronization.
+**Exit criteria:** streaming playback, seek, pause, page turn, SFX, and cloud resume produce deterministic synchronization.
 
-## Phase 7 — Physical Book Experience
+## Phase 7 — 2D Physical Book Experience
 
 **Deliverables:**
 
-- Procedural shelf.
-- Book extraction animation.
-- 90-degree hardcover opening.
+- Procedural 2D wooden bookshelf.
+- 2D book extraction animation (translation + scale only).
+- Flat 2D book opening/closing transition (**strictly NO `rotationY`, NO `cameraDistance`, NO 3D perspective**).
 - Reader parchment page.
-- Closing/return animation.
-- Reliable Stage A page transition.
-- Stage B diagonal curl if performance permits.
+- Stage A reliable 2D page transition (plus optional 2D Stage B diagonal fold if smooth).
 
-**Exit criteria:** every exit path returns the book to the shelf and leaves no active playback resources.
+**Exit criteria:** every exit path returns the book to the shelf in 2D and releases all active playback and session-memory resources.
 
 ## Phase 8 — User Features and Release Hardening
 
 **Deliverables:**
 
 - Favorites.
-- Rating transaction and star display.
+- Rating transaction and star display (`1..10` integer + `averageRating / 2`).
 - Completion card.
-- Settings.
-- Account deletion and privacy page.
+- Settings (explicitly excluding `Clear Local Story Downloads`).
+- Account deletion and accurate online-only privacy page.
 - Accessibility pass.
 - CI checks.
 - Regression/performance testing.
@@ -1406,51 +1404,51 @@ Each phase must be reviewed and accepted before the next phase expands the scope
 - [ ] Library is inaccessible when signed out.
 - [ ] Google sign-in success, cancellation, and error paths work.
 - [ ] Session survives app restart.
-- [ ] Sign-out clears Firebase and Credential Manager state and returns to sign-in.
+- [ ] Sign-out clears Firebase, Credential Manager state, and session story memory buffers, returning to sign-in.
 
-## Library
+## Library and Story Details
 
-- [ ] Catalog loads from Firestore.
+- [ ] Catalog loads published stories from Firestore Named Database `ai-studio-android-storymot-65b8753a-4916-4fea-ac52-592a6599b2c3`.
 - [ ] Loading, empty, offline, and retry states are implemented.
-- [ ] Book covers preserve the 0.70 width-to-height ratio.
-- [ ] Top Rated/Recently Added display correct data.
+- [ ] Book cards display real `coverUrl` art preserving the 0.70 width-to-height ratio (memory cache only).
+- [ ] Tapping any valid published story opens the dedicated Story Details screen.
+- [ ] Top Rated/Recently Added display correct data; unrated stories (`ratingCount <= 0`) show `New`.
 - [ ] Search, categories, favorites, and sorting work together.
 - [ ] Rotation preserves library UI state.
 
-## Story Bundle
+## Online Access and Streaming
 
-- [ ] Manifest validates against Schema v2.
-- [ ] All required assets are downloaded before opening.
-- [ ] Bundle checksum validation works.
-- [ ] Cancel removes incomplete temporary assets.
-- [ ] Retry reuses verified files.
-- [ ] A complete local bundle plays offline.
-- [ ] An older valid version remains available if a new download fails.
+- [ ] Active connectivity is verified before opening any story; offline attempts fail cleanly without entering Reader.
+- [ ] Manifest fetches online and validates against Schema v2.
+- [ ] Zero story manifests, text, audio, covers, page images, or SFX are written persistently to disk (`filesDir/story_bundles/`, Room, `SimpleCache`, or disk image/HTTP caches).
+- [ ] Narration streams cleanly over HTTPS (supporting byte-range seek) via Media3 ExoPlayer.
+- [ ] Cancel aborts in-flight requests and releases session-scoped in-memory buffers.
+- [ ] Exiting Reader/closing book clears transient session buffers cleanly.
 
 ## Reader and Audio
 
-- [ ] Narration uses one master audio track.
+- [ ] Narration uses one master streamed audio track.
 - [ ] Word highlights follow global word timestamps.
 - [ ] Arabic and English text layout and timing are tested.
-- [ ] Secondary image cross-fade follows `swapAtMs`.
+- [ ] Secondary image 2D cross-fade follows `swapAtMs`.
 - [ ] SFX trigger once per pass and do not pause narration.
 - [ ] Auto-turn and manual page-turn semantics are consistent.
 - [ ] Seek, rewind, forward, pause, and resume update the active word correctly.
-- [ ] Reader lifecycle does not leak audio resources.
+- [ ] Reader lifecycle does not leak audio or memory resources.
 - [ ] Rotation does not restart narration.
 
-## Book Experience
+## 2D Book Experience
 
-- [ ] Selected book is visibly extracted from a shelf slot.
-- [ ] Hardcover opens around its left spine.
-- [ ] Reader appears only after bundle readiness.
-- [ ] Manual and automatic exit paths close the book and return to Library.
+- [ ] Selected book is visibly extracted from a shelf slot using 2D transforms only.
+- [ ] Book opens via flat 2D transition (zero `rotationY`, zero `cameraDistance`, zero 3D perspective).
+- [ ] Reader appears only after online manifest & initial stream readiness succeed.
+- [ ] Manual and automatic exit paths close the book in 2D and return cleanly.
 - [ ] Page transition has a non-gesture alternative.
 
 ## User State and Ratings
 
 - [ ] Favorites are private to their owner.
-- [ ] Progress is saved at defined checkpoints and restored.
+- [ ] Progress is saved at defined checkpoints to Firestore and restored.
 - [ ] Completion state is stored once and is idempotent.
 - [ ] User rating is one integer from 1 to 10 per story.
 - [ ] Aggregate sum/count/average match individual ratings.
@@ -1460,17 +1458,17 @@ Each phase must be reviewed and accepted before the next phase expands the scope
 ## Security and Privacy
 
 - [ ] No PAT or service-account key is embedded in Android or committed to Git.
-- [ ] Only admin custom claim can publish/update/delete story metadata.
-- [ ] Ordinary users cannot modify aggregate ratings directly.
-- [ ] Firestore Emulator tests pass.
-- [ ] Account deletion handles user subcollections and rating aggregates.
-- [ ] Privacy policy reflects actual collected/processed data.
+- [ ] Only the fixed verified publisher (`PHA14vbeWyQHeUWPArrnNoDTBYq1` / `dr.developer.90@gmail.com`) can publish/update/delete story metadata or list drafts.
+- [ ] Ordinary users cannot read drafts/incomplete records or modify story metadata or aggregate ratings directly.
+- [ ] Firestore Emulator tests pass across all reader and publisher permission matrix rows.
+- [ ] Account deletion handles user subcollections, rating aggregates, DataStore preferences, and session buffers.
+- [ ] Privacy policy accurately reflects online-only streaming and absence of local story storage.
 - [ ] Partial account deletion is reported honestly and can be resumed or supported.
 
 ## Performance
 
 - [ ] Main-thread file/network/audio processing is absent.
-- [ ] Page images are ready before page turn.
+- [ ] Active/adjacent page images are pre-warmed in session memory before page turn.
 - [ ] Playback clock does not cause excessive recomposition.
 - [ ] Performance is measured on low-end and modern devices.
 - [ ] No claim of universal 60 FPS is made without test evidence.
@@ -1481,14 +1479,13 @@ Each phase must be reviewed and accepted before the next phase expands the scope
 
 The following are deliberately not locked beyond the current baseline:
 
-1. **Exact dependency versions:** select together at project bootstrap and pin in version catalog.
+1. **Exact dependency versions:** pinned in Android Gradle version catalog (`gradle/libs.versions.toml`); verify alignment before major upgrades.
 2. **Exact forced-alignment engine:** evaluate locally for English and Arabic with representative recordings; never assume equal accuracy across languages.
 3. **Landscape two-page reading:** deferred until portrait/single-page reader is stable.
-4. **Full physical mesh page curl:** optional future enhancement.
-5. **Support email and privacy-policy domain:** must be supplied/verified before public release.
-6. **Firebase project ID:** `gen-lang-client-0773125542` was supplied in the earlier concept prompt, but must be verified against the actual Firebase Console before configuration is committed.
-7. **GitHub raw hosting scale:** validate real bundle sizes and download behavior; no high-scale SLA is assumed.
-8. **Future monetization:** ads/quotas are not part of the first release and require a separate product, privacy, and cost decision.
+4. **Support email and privacy-policy domain:** must be supplied/verified before public release.
+5. **Firebase configuration & live deployment:** the active verified workspace configuration uses Firebase Project **`storymotion-1d8cb`**, Named Database **`ai-studio-android-storymot-65b8753a-4916-4fea-ac52-592a6599b2c3`**, Package **`com.storymotion.app`**, and Authoritative Publisher UID **`PHA14vbeWyQHeUWPArrnNoDTBYq1`** (`dr.developer.90@gmail.com`), replacing the unverified concept placeholder `gen-lang-client-0773125542`. Live Firebase Console deployed rules MUST still be reconciled and deployed explicitly by the owner.
+6. **GitHub raw hosting scale:** HTTP `200`/`206` byte-range streaming is verified on `Mina990/storymotion-cdn`, but existing ~2.9–3.1 MB prototype JPEGs should be compressed and no high-volume commercial CDN SLA is assumed.
+7. **Future monetization:** ads/quotas are not part of the first release and require a separate product, privacy, and cost decision.
 
 ---
 
@@ -1501,7 +1498,6 @@ Official documentation to consult during implementation:
 - [Firebase Authentication for Android](https://firebase.google.com/docs/auth/android/start)
 - [Cloud Firestore transactions](https://firebase.google.com/docs/firestore/manage-data/transactions)
 - [Firestore Security Rules conditions and document access](https://firebase.google.com/docs/firestore/security/rules-conditions)
-- [Firestore offline persistence](https://firebase.google.com/docs/firestore/manage-data/enable-offline)
 - [AndroidX Media3 ExoPlayer](https://developer.android.com/media/media3/exoplayer)
 - [Jetpack Compose graphics](https://developer.android.com/develop/ui/compose/graphics/draw/overview)
 - [Firebase pricing and plan limits](https://firebase.google.com/pricing)
@@ -1515,4 +1511,5 @@ Official documentation to consult during implementation:
 | Version | Date | Changes |
 |---|---|---|
 | 1.0.0 | 2026-11-28 | Initial consolidated baseline. Confirmed mandatory Google sign-in, rating scale 1–10 with 5-star display, user subcollections, no quota/ads, GitHub versioned content, local bundles, synchronized Reader, and phased implementation. |
+| 2.0.0 | 2026-11-29 | Superseding amendment: switched StoryMotion to strictly online-only streaming (prohibiting offline playback, persistent local story storage, `filesDir/story_bundles/`, Room bundles, `SimpleCache`, disk media caches, and `Clear Local Story Downloads`); mandated pure 2D book & page-turn animations (prohibiting `rotationY`, `cameraDistance`, 3D perspective, and mesh deformation); added interactive cover Library + dedicated Story Details (`Start Reading`) + `New` strictly for `ratingCount <= 0`; documented fixed-UID (`PHA14vbeWyQHeUWPArrnNoDTBYq1`) + verified-email publisher policy, explicit reader permission matrix, Studio `PERMISSION_DENIED`-only read-only fallback, 3-tier record classification, verified project `storymotion-1d8cb` / Named DB, and verified GitHub Raw HTTP `206` byte-range support. |
 

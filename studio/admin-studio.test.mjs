@@ -1,322 +1,1435 @@
 /**
- * Automated verification for migrated /admin.html (Phase 2 Studio):
- * 1. Static security & policy audit (no localStorage PAT, no dynamic innerHTML, no CSS 3D).
- * 2. Script syntax & pure helper verification (English + Arabic RTL parsing/timing, Schema v2 validation).
- * 3. Live Firestore Emulator REST :commit payload verification against firestore.rules
- *    (Create v2, Update v2 preserving createdAt & rating aggregates, Legacy v1 delete+create migration).
+ * Phase 2 Studio Integration & Regression Test Suite
+ * Exercises the ACTUAL core functions from /admin.html against:
+ *   - Live Firestore Emulator (127.0.0.1:8085) targeting the APPROVED NAMED DATABASE:
+ *       ai-studio-android-storymot-65b8753a-4916-4fea-ac52-592a6599b2c3
+ *     enforcing real firestore.rules
+ *   - Real local HTTP GitHub Git Data API + Raw CDN test double server
+ *   - Canonical Schema v2 validator (schema/validate-story-bundle.mjs)
  */
 import fs from "node:fs";
 import path from "node:path";
+import http from "node:http";
+import crypto from "node:crypto";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { validateManifestV2 } from "../schema/validate-story-bundle.mjs";
+import { validateManifestV2 as canonicalValidateManifestV2 } from "../schema/validate-story-bundle.mjs";
 
 const ADMIN_HTML_PATH = path.resolve("./admin.html");
 const adminHtml = fs.readFileSync(ADMIN_HTML_PATH, "utf8");
 
-test("Security & Policy static audit of /admin.html", () => {
-  // Named DB & expected project hardcoded/targeted
-  assert.match(adminHtml, /storymotion-1d8cb/);
-  assert.match(adminHtml, /ai-studio-android-storymot-65b8753a-4916-4fea-ac52-592a6599b2c3/);
-  assert.match(adminHtml, /dr\.developer\.90@gmail\.com/);
+function sha256Hex(buf) {
+  return crypto.createHash("sha256").update(buf).digest("hex");
+}
 
-  // Must NOT persist GitHub PAT in localStorage or inject dynamic HTML via innerHTML
+function gitBlobSha1(buf) {
+  const header = Buffer.from(`blob ${buf.byteLength}\0`, "utf8");
+  return crypto.createHash("sha1").update(Buffer.concat([header, Buffer.from(buf)])).digest("hex");
+}
+
+async function loadStudioCoreFromAdminHtml() {
+  const startMarker = "// === STUDIO_CORE_START ===";
+  const endMarker = "// === STUDIO_CORE_END ===";
+  const startIdx = adminHtml.indexOf(startMarker);
+  const endIdx = adminHtml.indexOf(endMarker);
+  assert.ok(startIdx !== -1 && endIdx !== -1 && endIdx > startIdx, "STUDIO_CORE delimiters must exist in /admin.html");
+
+  const coreSource = adminHtml.slice(startIdx + startMarker.length, endIdx);
+  const moduleCode = `
+    ${coreSource}
+    export {
+      EXPECTED_PROJECT_ID,
+      NAMED_DATABASE_ID,
+      AUTHORIZED_PUBLISHER_EMAIL,
+      AUTHORIZED_PUBLISHER_UID,
+      TIMING_STATUS,
+      STORY_CLASSIFICATION,
+      sanitizeLogText,
+      safeUrlOrEmpty,
+      decodeJwtClaimsSafe,
+      firestoreBaseUrl,
+      decodeFirestoreValue,
+      decodeFirestoreDoc,
+      encodeFirestoreValue,
+      isLegacySnakeCaseStory,
+      classifyStoryCatalogDoc,
+      sha256HexBytes,
+      computeGitBlobSha1,
+      uint8ToBase64,
+      base64ToUint8,
+      parseWordsWithSfx,
+      computeWeightedWords,
+      applyImportedWordTimings,
+      validatePublicationTimingGate,
+      validateManifestV2,
+      resolveSfxAssetsForBuild,
+      firestoreRestRequest,
+      verifyAdminAccessCore,
+      runStoriesStructuredQueryPage,
+      loadCatalogStoriesCore,
+      deleteIncompleteRecordCore,
+      ghApi,
+      areManifestsEquivalentIgnoringVersion,
+      hasAllManifestAssetsInTree,
+      resolveGitHubVersionPlan,
+      commitVersionBundleAtomically,
+      commitFirestoreCatalogMetadata,
+      publishStoryCore,
+      retryFirestoreOnlyCore
+    };
+  `;
+  const b64 = Buffer.from(moduleCode, "utf8").toString("base64");
+  return import(`data:text/javascript;base64,${b64}`);
+}
+
+function makeEmulatorJwt({ projectId, uid, email, emailVerified = true }) {
+  const b64u = (obj) => Buffer.from(JSON.stringify(obj)).toString("base64url");
+  return `${b64u({ alg: "none", typ: "JWT" })}.${b64u({
+    iss: `https://securetoken.google.com/${projectId}`,
+    aud: projectId,
+    auth_time: Math.floor(Date.now() / 1000) - 60,
+    user_id: uid,
+    sub: uid,
+    iat: Math.floor(Date.now() / 1000) - 60,
+    exp: Math.floor(Date.now() / 1000) + 3600,
+    email,
+    email_verified: emailVerified,
+    firebase: { sign_in_provider: "google.com" }
+  })}.`;
+}
+
+function makeAuthObj({ projectId, uid, email, emailVerified = true }) {
+  const token = makeEmulatorJwt({ projectId, uid, email, emailVerified });
+  return {
+    currentUser: {
+      uid,
+      email,
+      emailVerified,
+      getIdToken: async () => token
+    }
+  };
+}
+
+/**
+ * Stateful HTTP server implementing GitHub Git Data API + raw.githubusercontent asset serving
+ */
+async function createMockGitHubServer(owner = "Mina990", repo = "storymotion-cdn") {
+  const blobs = new Map(); // sha1 -> Buffer
+  const trees = new Map(); // sha1 -> [{ path, mode, type, sha }]
+  const commits = new Map(); // sha1 -> { sha, message, tree, parents }
+  const rawOverrides = new Map(); // `${branch}/${path}` -> Buffer | 404 (for corruption/404 tests)
+  const requestLog = [];
+
+  const initCommitSha = crypto.createHash("sha1").update("init-commit").digest("hex");
+  const initTreeSha = crypto.createHash("sha1").update("init-tree").digest("hex");
+  trees.set(initTreeSha, []);
+  commits.set(initCommitSha, { sha: initCommitSha, message: "init", tree: initTreeSha, parents: [] });
+
+  let headSha = initCommitSha;
+
+  function applyTreeEntries(baseTreeSha, entries) {
+    const merged = new Map();
+    for (const e of trees.get(baseTreeSha) || []) merged.set(e.path, { ...e });
+    for (const e of entries) merged.set(e.path, { ...e });
+    return [...merged.values()].sort((a, b) => a.path.localeCompare(b.path));
+  }
+
+  function findBlobOnHead(relPath) {
+    const headCommit = commits.get(headSha);
+    const treeEntries = trees.get(headCommit.tree) || [];
+    const entry = treeEntries.find((e) => e.path === relPath);
+    return entry ? blobs.get(entry.sha) || null : null;
+  }
+
+  function seedFilesOnHead(fileMap, message = "seed") {
+    const baseCommit = commits.get(headSha);
+    const staged = [];
+    for (const [repoPath, content] of Object.entries(fileMap)) {
+      const buf = Buffer.isBuffer(content) ? content : Buffer.from(content, "utf8");
+      const sha = gitBlobSha1(buf);
+      blobs.set(sha, buf);
+      staged.push({ path: repoPath, mode: "100644", type: "blob", sha });
+    }
+    const nextTreeEntries = applyTreeEntries(baseCommit.tree, staged);
+    const nextTreeSha = crypto.createHash("sha1").update(JSON.stringify(nextTreeEntries)).digest("hex");
+    trees.set(nextTreeSha, nextTreeEntries);
+    const nextCommitSha = crypto.createHash("sha1").update(`${message}:${nextTreeSha}:${Date.now()}:${Math.random()}`).digest("hex");
+    commits.set(nextCommitSha, { sha: nextCommitSha, message, tree: nextTreeSha, parents: [headSha] });
+    headSha = nextCommitSha;
+    return { commitSha: nextCommitSha, treeSha: nextTreeSha };
+  }
+
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url, "http://127.0.0.1");
+    requestLog.push(`${req.method} ${url.pathname}${url.search}`);
+
+    const readJson = () => new Promise((resolve, reject) => {
+      const chunks = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => {
+        try { resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {}); }
+        catch (e) { reject(e); }
+      });
+    });
+
+    const sendJson = (code, obj) => {
+      res.writeHead(code, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(obj));
+    };
+
+    const apiPrefix = `/repos/${owner}/${repo}/`;
+    const rawPrefix = `/${owner}/${repo}/main/`;
+
+    if (url.pathname.startsWith(rawPrefix) && req.method === "GET") {
+      const relPath = url.pathname.slice(rawPrefix.length);
+      if (rawOverrides.has(relPath)) {
+        const val = rawOverrides.get(relPath);
+        if (val === 404) {
+          res.writeHead(404);
+          return res.end("Not Found");
+        }
+        res.writeHead(200, { "Content-Type": "application/octet-stream" });
+        return res.end(val);
+      }
+      const buf = findBlobOnHead(relPath);
+      if (!buf) {
+        res.writeHead(404);
+        return res.end("Not Found");
+      }
+      res.writeHead(200, { "Content-Type": "application/octet-stream" });
+      return res.end(buf);
+    }
+
+    if (!url.pathname.startsWith(apiPrefix)) return sendJson(404, { message: "Unknown route" });
+    const ep = url.pathname.slice(apiPrefix.length);
+
+    if (ep === "git/ref/heads/main" && req.method === "GET") {
+      return sendJson(200, { ref: "refs/heads/main", object: { sha: headSha } });
+    }
+    if (ep === "git/refs/heads/main" && req.method === "PATCH") {
+      const body = await readJson();
+      if (!commits.has(body.sha)) return sendJson(422, { message: "Commit does not exist" });
+      headSha = body.sha;
+      return sendJson(200, { ref: "refs/heads/main", object: { sha: headSha } });
+    }
+    if (ep.startsWith("git/commits/") && req.method === "GET") {
+      const cSha = ep.slice("git/commits/".length);
+      const c = commits.get(cSha);
+      return c ? sendJson(200, { sha: c.sha, tree: { sha: c.tree }, message: c.message }) : sendJson(404, { message: "Commit not found" });
+    }
+    if (ep.startsWith("git/trees/") && req.method === "GET") {
+      const tSha = ep.slice("git/trees/".length);
+      const t = trees.get(tSha);
+      return t ? sendJson(200, { sha: tSha, tree: t.map((e) => ({ ...e, size: blobs.get(e.sha)?.byteLength || 0 })) }) : sendJson(404, { message: "Tree not found" });
+    }
+    if (ep.startsWith("git/blobs/") && req.method === "GET") {
+      const bSha = ep.slice("git/blobs/".length);
+      const buf = blobs.get(bSha);
+      return buf ? sendJson(200, { sha: bSha, content: buf.toString("base64"), encoding: "base64" }) : sendJson(404, { message: "Blob not found" });
+    }
+    if (ep === "git/blobs" && req.method === "POST") {
+      const body = await readJson();
+      const buf = Buffer.from(body.content, "base64");
+      const sha = gitBlobSha1(buf);
+      blobs.set(sha, buf);
+      return sendJson(201, { sha });
+    }
+    if (ep === "git/trees" && req.method === "POST") {
+      const body = await readJson();
+      const nextEntries = applyTreeEntries(body.base_tree, body.tree || []);
+      const sha = crypto.createHash("sha1").update(JSON.stringify(nextEntries)).digest("hex");
+      trees.set(sha, nextEntries);
+      return sendJson(201, { sha });
+    }
+    if (ep === "git/commits" && req.method === "POST") {
+      const body = await readJson();
+      const sha = crypto.createHash("sha1").update(`${body.message}:${body.tree}:${Date.now()}:${Math.random()}`).digest("hex");
+      commits.set(sha, { sha, message: body.message, tree: body.tree, parents: body.parents || [] });
+      return sendJson(201, { sha, tree: { sha: body.tree }, message: body.message });
+    }
+    return sendJson(404, { message: `Unhandled endpoint ${ep}` });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  const origin = `http://127.0.0.1:${addr.port}`;
+
+  return {
+    origin,
+    getHeadSha: () => headSha,
+    getHeadTree: () => trees.get(commits.get(headSha).tree) || [],
+    getHeadFileText: (relPath) => findBlobOnHead(relPath)?.toString("utf8") || null,
+    getCommitCount: () => commits.size - 1, // exclude init commit
+    getRequestLog: () => [...requestLog],
+    seedFilesOnHead,
+    rawOverrides,
+    close: () => new Promise((resolve) => server.close(resolve))
+  };
+}
+
+function buildValidBundleFactory({
+  storyId = "lighthouse_signal",
+  title = "The Signal at Blackrock",
+  language = "en",
+  customSfxEntry = null, // { id, ext, bytes, sha256, remoteUrl?, previousRelPath?, requiresRemotePreservation? }
+  page2PrimaryBytes = Buffer.from("WEBP_P2_V1")
+}) {
+  const coverBytes = Buffer.from("WEBP_COVER_BYTES_V1");
+  const audioBytes = Buffer.from("MP3_MASTER_NARRATION_BYTES_V1");
+  const img1Bytes = Buffer.from("WEBP_PAGE_1_BYTES");
+
+  return async (targetVersion) => {
+    const p1Words = language === "ar"
+      ? [
+          { text: "هبّت", startMs: 0, endMs: 900 },
+          { text: "الرياحُ", startMs: 900, endMs: 2100 },
+          { text: "بقوةٍ.", startMs: 2100, endMs: 4000 }
+        ]
+      : [
+          { text: "The", startMs: 0, endMs: 400 },
+          { text: "wind", startMs: 400, endMs: 1400 },
+          { text: "howled.", startMs: 1400, endMs: 4000 }
+        ];
+
+    if (customSfxEntry) {
+      p1Words[1].sfx = {
+        id: customSfxEntry.id,
+        file: `sfx/${customSfxEntry.id}.${customSfxEntry.ext}`,
+        sha256: customSfxEntry.sha256
+      };
+    }
+
+    const p2Words = language === "ar"
+      ? [
+          { text: "أضاءت", startMs: 4000, endMs: 6000 },
+          { text: "المنارةُ.", startMs: 6000, endMs: 8000 }
+        ]
+      : [
+          { text: "Julian", startMs: 4000, endMs: 5800 },
+          { text: "listened.", startMs: 5800, endMs: 8000 }
+        ];
+
+    const filesToStage = [
+      { bundleRelPath: "cover.webp", bytes: new Uint8Array(coverBytes), sha256: sha256Hex(coverBytes) },
+      { bundleRelPath: "narration.mp3", bytes: new Uint8Array(audioBytes), sha256: sha256Hex(audioBytes) },
+      { bundleRelPath: "images/page_001_a.webp", bytes: new Uint8Array(img1Bytes), sha256: sha256Hex(img1Bytes) },
+      { bundleRelPath: "images/page_002_a.webp", bytes: new Uint8Array(page2PrimaryBytes), sha256: sha256Hex(page2PrimaryBytes) }
+    ];
+
+    if (customSfxEntry) {
+      filesToStage.push({
+        bundleRelPath: `sfx/${customSfxEntry.id}.${customSfxEntry.ext}`,
+        bytes: customSfxEntry.bytes ? new Uint8Array(customSfxEntry.bytes) : undefined,
+        sha256: customSfxEntry.sha256,
+        expectedSha256: customSfxEntry.sha256,
+        previousRelPath: customSfxEntry.previousRelPath,
+        remoteUrl: customSfxEntry.remoteUrl,
+        requiresRemotePreservation: Boolean(customSfxEntry.requiresRemotePreservation)
+      });
+    }
+
+    const manifest = {
+      schemaVersion: 2,
+      storyId,
+      version: targetVersion,
+      title,
+      language,
+      totalDurationMs: 8000,
+      narration: { file: "narration.mp3", sha256: sha256Hex(audioBytes), sizeBytes: audioBytes.byteLength },
+      cover: { file: "cover.webp", sha256: sha256Hex(coverBytes), sizeBytes: coverBytes.byteLength, width: 700, height: 1000 },
+      pages: [
+        {
+          pageNumber: 1,
+          startTimeMs: 0,
+          endTimeMs: 4000,
+          primaryImage: "images/page_001_a.webp",
+          words: p1Words
+        },
+        {
+          pageNumber: 2,
+          startTimeMs: 4000,
+          endTimeMs: 8000,
+          primaryImage: "images/page_002_a.webp",
+          words: p2Words
+        }
+      ]
+    };
+    return { manifest, filesToStage };
+  };
+}
+
+async function clearAndSeedNamedDb({ emulatorHost, projectId, namedDb, adminUid, adminEmail }) {
+  const emulatorBase = `http://${emulatorHost}/emulator/v1/projects/${projectId}/databases/${encodeURIComponent(namedDb)}/documents`;
+  const clearRes = await fetch(emulatorBase, { method: "DELETE" });
+  assert.ok(clearRes.ok, `Emulator clear failed on named DB ${namedDb}: ${clearRes.status}`);
+
+  const docBase = `http://${emulatorHost}/v1/projects/${projectId}/databases/${encodeURIComponent(namedDb)}/documents`;
+  if (adminUid && adminEmail) {
+    const seedRes = await fetch(`${docBase}/admins?documentId=${encodeURIComponent(adminUid)}`, {
+      method: "POST",
+      headers: { "Authorization": "Bearer owner", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        fields: {
+          email: { stringValue: adminEmail },
+          createdAt: { timestampValue: new Date(Date.now() - 60000).toISOString() }
+        }
+      })
+    });
+    assert.ok(seedRes.ok, `Admin seed failed: ${seedRes.status}`);
+  }
+  return docBase;
+}
+
+test("1. Static security, UI contract & module syntax audit of /admin.html", async () => {
+  const core = await loadStudioCoreFromAdminHtml();
+
+  assert.equal(core.EXPECTED_PROJECT_ID, "storymotion-1d8cb");
+  assert.equal(core.NAMED_DATABASE_ID, "ai-studio-android-storymot-65b8753a-4916-4fea-ac52-592a6599b2c3");
+  assert.equal(core.AUTHORIZED_PUBLISHER_EMAIL, "dr.developer.90@gmail.com");
+  assert.equal(core.AUTHORIZED_PUBLISHER_UID, "PHA14vbeWyQHeUWPArrnNoDTBYq1");
+
+  // Named DB REST URL construction check using actual admin.html helper
+  assert.equal(
+    core.firestoreBaseUrl(),
+    "https://firestore.googleapis.com/v1/projects/storymotion-1d8cb/databases/ai-studio-android-storymot-65b8753a-4916-4fea-ac52-592a6599b2c3/documents"
+  );
+
+  // Security, single catalog loader, & mutation-lock assertions
   assert.doesNotMatch(adminHtml, /localStorage\.setItem\(["']sm_gh_token["']/);
   assert.match(adminHtml, /localStorage\.removeItem\(["']sm_gh_token["']\)/);
   assert.doesNotMatch(adminHtml, /\.innerHTML\s*=/);
-
-  // Must NOT use 3D CSS perspective or rotateY
   assert.doesNotMatch(adminHtml, /perspective\s*:/i);
   assert.doesNotMatch(adminHtml, /rotateY\s*\(/i);
+  assert.match(adminHtml, /setCatalogMutationLock/);
+  assert.match(adminHtml, /Read-only — Published Stories Only/);
+  assert.equal((adminHtml.match(/window\.loadPublishedStories\s*=/g) || []).length, 1, "Single loadPublishedStories definition only");
 
-  // Must use OfflineAudioContext & Git Data API & Firestore REST :commit
-  assert.match(adminHtml, /OfflineAudioContext/);
-  assert.match(adminHtml, /git\/blobs/);
-  assert.match(adminHtml, /git\/trees/);
-  assert.match(adminHtml, /git\/commits/);
-  assert.match(adminHtml, /git\/refs\/heads\/main/);
-  assert.match(adminHtml, /REQUEST_TIME/);
-});
-
-test("Multilingual (en + ar) word parsing, weighted timing & Schema v2 contract", () => {
-  // Mirror exact parser/timer expressions from admin.html
+  // Syntax check of entire <script type="module"> in /admin.html
   const scriptMatch = adminHtml.match(/<script type="module">([\s\S]*?)<\/script>/);
-  assert.ok(scriptMatch, "Module script block must exist in admin.html");
-  const scriptBody = scriptMatch[1];
-
-  // Validate JS syntax cleanly by stripping import lines and wrapping in AsyncFunction check
-  const stripped = scriptBody.replace(/^\s*import\s+.*?;\s*$/gm, "");
-  assert.doesNotThrow(() => new Function(stripped), "admin.html module JS must have valid syntax");
-
-  // Extract parseWordsWithSfx and computeWeightedWords cleanly
-  const fnCode = `
-    ${scriptBody.match(/function parseWordsWithSfx[\s\S]*?\n  \}/)[0]}
-    ${scriptBody.match(/function computeWeightedWords[\s\S]*?\n  \}/)[0]}
-    return { parseWordsWithSfx, computeWeightedWords };
-  `;
-  const { parseWordsWithSfx, computeWeightedWords } = new Function(fnCode)();
-
-  const enWords = parseWordsWithSfx("The [sfx:wind]wind howled across Blackrock.");
-  assert.equal(enWords.length, 5);
-  assert.equal(enWords[1].sfx, "wind");
-  assert.equal(enWords[1].text, "wind");
-
-  const arWords = parseWordsWithSfx("هبّت [sfx:wind]الرياحُ على المنارةِ القديمةِ!");
-  assert.equal(arWords.length, 5);
-  assert.equal(arWords[1].sfx, "wind");
-  assert.equal(arWords[1].text, "الرياحُ");
-
-  const timedAr = computeWeightedWords(arWords, 0, 4200);
-  assert.equal(timedAr[0].startMs, 0);
-  assert.equal(timedAr[timedAr.length - 1].endMs, 4200);
-  for (let i = 1; i < timedAr.length; i++) {
-    assert.ok(timedAr[i].startMs >= timedAr[i - 1].endMs, "Arabic words must be non-overlapping");
-    assert.ok(timedAr[i].endMs > timedAr[i].startMs, "Each Arabic word duration > 0");
-  }
-
-  // Feed produced timing into canonical Schema v2 validator
-  const manifest = {
-    schemaVersion: 2,
-    storyId: "arabic_lantern",
-    version: 1,
-    title: "المنارة القديمة",
-    language: "ar",
-    totalDurationMs: 4200,
-    narration: { file: "narration.mp3", sha256: "a".repeat(64), sizeBytes: 12000 },
-    cover: { file: "cover.webp", sha256: "b".repeat(64), sizeBytes: 8000, width: 700, height: 1000 },
-    pages: [
-      {
-        pageNumber: 1,
-        startTimeMs: 0,
-        endTimeMs: 4200,
-        primaryImage: "images/page_001_a.webp",
-        words: timedAr.map((w) => ({
-          text: w.text,
-          startMs: w.startMs,
-          endMs: w.endMs,
-          ...(w.sfxId ? { sfx: { id: w.sfxId, file: `sfx/${w.sfxId}.wav`, sha256: "c".repeat(64) } } : {})
-        }))
-      }
-    ]
-  };
-  assert.deepEqual(validateManifestV2(manifest), []);
+  assert.ok(scriptMatch, "Module script block must exist");
+  const stripped = scriptMatch[1].replace(/^\s*import\s+.*?;\s*$/gm, "");
+  assert.doesNotThrow(() => new Function(stripped), "/admin.html module script must be syntactically valid");
 });
 
-test("Firestore REST :commit payloads from admin.html pass live Firestore Security Rules", async () => {
+test("2. Publisher preflight (verifyAdminAccessCore) enforces fixed UID + verified email + ID token claims (optional /admins diagnostic)", async () => {
+  const core = await loadStudioCoreFromAdminHtml();
   const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST || "127.0.0.1:8085";
-  const projectId = "storymotion-1d8cb";
-  const dbName = "(default)";
-  const base = `http://${emulatorHost}/v1/projects/${projectId}/databases/${encodeURIComponent(dbName)}/documents`;
+  const apiOrigin = `http://${emulatorHost}`;
+  const projectId = core.EXPECTED_PROJECT_ID;
+  const namedDb = core.NAMED_DATABASE_ID;
+  const uid = core.AUTHORIZED_PUBLISHER_UID;
 
-  // Clear emulator DB first
-  const clearRes = await fetch(
-    `http://${emulatorHost}/emulator/v1/projects/${projectId}/databases/${encodeURIComponent(dbName)}/documents`,
-    { method: "DELETE" }
+  // 2a. Wrong UID even with matching verified email is rejected
+  const authWrongUid = makeAuthObj({ projectId, uid: "other_uid", email: core.AUTHORIZED_PUBLISHER_EMAIL, emailVerified: true });
+  const rWrongUid = await core.verifyAdminAccessCore({ user: authWrongUid.currentUser, authObj: authWrongUid, projectId, databaseId: namedDb, apiOrigin });
+  assert.equal(rWrongUid.ok, false);
+  assert.equal(rWrongUid.reason, "unauthorized_uid");
+
+  // 2b. Right UID with non-authorized email is rejected
+  const authWrongEmail = makeAuthObj({ projectId, uid, email: "reader@example.com", emailVerified: true });
+  const rWrongEmail = await core.verifyAdminAccessCore({ user: authWrongEmail.currentUser, authObj: authWrongEmail, projectId, databaseId: namedDb, apiOrigin });
+  assert.equal(rWrongEmail.ok, false);
+  assert.equal(rWrongEmail.reason, "unauthorized_email");
+
+  // 2c. Right UID + email with emailVerified: false is rejected
+  const authUnverified = makeAuthObj({ projectId, uid, email: core.AUTHORIZED_PUBLISHER_EMAIL, emailVerified: false });
+  const rUnverified = await core.verifyAdminAccessCore({ user: authUnverified.currentUser, authObj: authUnverified, projectId, databaseId: namedDb, apiOrigin });
+  assert.equal(rUnverified.ok, false);
+  assert.equal(rUnverified.reason, "unverified_email");
+
+  // 2d. Token claim mismatch caught by getIdTokenResultFn inspection
+  const authValid = makeAuthObj({ projectId, uid, email: core.AUTHORIZED_PUBLISHER_EMAIL, emailVerified: true });
+  const rBadClaim = await core.verifyAdminAccessCore({
+    user: authValid.currentUser,
+    authObj: authValid,
+    projectId,
+    databaseId: namedDb,
+    apiOrigin,
+    getIdTokenResultFn: async () => ({ claims: { user_id: uid, email: core.AUTHORIZED_PUBLISHER_EMAIL, email_verified: false } })
+  });
+  assert.equal(rBadClaim.ok, false);
+  assert.equal(rBadClaim.reason, "token_claim_mismatch");
+
+  // 2e. Missing /admins/{uid} is a non-blocking diagnostic only -> verified publisher STILL passes
+  await clearAndSeedNamedDb({ emulatorHost, projectId, namedDb, adminUid: null, adminEmail: null });
+  const rNoDoc = await core.verifyAdminAccessCore({ user: authValid.currentUser, authObj: authValid, projectId, databaseId: namedDb, apiOrigin });
+  assert.equal(rNoDoc.ok, true);
+  assert.equal(rNoDoc.allowlistStatus, "missing");
+
+  // 2f. Mismatched /admins/{uid} email is diagnostic-only -> verified publisher STILL passes
+  await clearAndSeedNamedDb({ emulatorHost, projectId, namedDb, adminUid: uid, adminEmail: "wrong@example.com" });
+  const rMismatchDoc = await core.verifyAdminAccessCore({ user: authValid.currentUser, authObj: authValid, projectId, databaseId: namedDb, apiOrigin });
+  assert.equal(rMismatchDoc.ok, true);
+  assert.equal(rMismatchDoc.allowlistStatus, "mismatch");
+
+  // 2g. Matching /admins/{uid} -> verified diagnostic
+  await clearAndSeedNamedDb({ emulatorHost, projectId, namedDb, adminUid: uid, adminEmail: core.AUTHORIZED_PUBLISHER_EMAIL });
+  const rOk = await core.verifyAdminAccessCore({ user: authValid.currentUser, authObj: authValid, projectId, databaseId: namedDb, apiOrigin });
+  assert.equal(rOk.ok, true);
+  assert.equal(rOk.allowlistStatus, "verified");
+  assert.ok(rOk.details.includes(namedDb));
+});
+
+test("3. Word timing quality & publication gate blocks estimated timings and allows imported/approved", async () => {
+  const core = await loadStudioCoreFromAdminHtml();
+  const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST || "127.0.0.1:8085";
+  const apiOrigin = `http://${emulatorHost}`;
+  const gh = await createMockGitHubServer();
+
+  try {
+    await clearAndSeedNamedDb({
+      emulatorHost,
+      projectId: core.EXPECTED_PROJECT_ID,
+      namedDb: core.NAMED_DATABASE_ID,
+      adminUid: core.AUTHORIZED_PUBLISHER_UID,
+      adminEmail: core.AUTHORIZED_PUBLISHER_EMAIL
+    });
+    const authObj = makeAuthObj({ projectId: core.EXPECTED_PROJECT_ID, uid: core.AUTHORIZED_PUBLISHER_UID, email: core.AUTHORIZED_PUBLISHER_EMAIL });
+
+    // Weighted estimation parses Arabic RTL and SFX cleanly for preview
+    const parsedAr = core.parseWordsWithSfx("هبّت [sfx:wind]الرياحُ بقوةٍ!");
+    assert.equal(parsedAr.length, 3);
+    assert.equal(parsedAr[1].sfx, "wind");
+    const estAr = core.computeWeightedWords(parsedAr, 0, 4000);
+    assert.equal(estAr[0].startMs, 0);
+    assert.equal(estAr[estAr.length - 1].endMs, 4000);
+
+    // Import alignment validation rejects out-of-order / wrong word count
+    const badImport = core.applyImportedWordTimings(parsedAr, 0, 4000, [
+      { text: "هبّت", startMs: 0, endMs: 2500 },
+      { text: "الرياحُ", startMs: 2000, endMs: 3000 }, // overlap
+      { text: "بقوةٍ!", startMs: 3000, endMs: 4000 }
+    ]);
+    assert.equal(badImport.ok, false);
+
+    const goodImport = core.applyImportedWordTimings(parsedAr, 0, 4000, [
+      { text: "هبّت", startMs: 0, endMs: 900 },
+      { text: "الرياحُ", startMs: 900, endMs: 2100 },
+      { text: "بقوةٍ!", startMs: 2100, endMs: 4000 }
+    ]);
+    assert.equal(goodImport.ok, true);
+    assert.equal(goodImport.timingStatus, core.TIMING_STATUS.IMPORTED);
+
+    // Gate rejects estimated page
+    await assert.rejects(
+      () => core.publishStoryCore({
+        owner: "Mina990",
+        repo: "storymotion-cdn",
+        token: "test_pat",
+        storyId: "gated_story",
+        title: "Gated Story",
+        category: "Mystery",
+        language: "ar",
+        isPublished: true,
+        pageTimingReport: [
+          { pageNumber: 1, timingStatus: core.TIMING_STATUS.APPROVED },
+          { pageNumber: 2, timingStatus: core.TIMING_STATUS.ESTIMATED }
+        ],
+        needsTimingReview: false,
+        buildManifestAndAssetsFn: buildValidBundleFactory({ storyId: "gated_story", title: "Gated Story", language: "ar" }),
+        authObj,
+        apiOrigin,
+        ghApiOrigin: gh.origin
+      }),
+      /تقديرياً \(Estimated\)/
+    );
+    assert.equal(gh.getCommitCount(), 0, "Blocked timing gate must NOT push anything to GitHub");
+
+    // Gate rejects needsTimingReview = true even when statuses are imported
+    await assert.rejects(
+      () => core.publishStoryCore({
+        owner: "Mina990",
+        repo: "storymotion-cdn",
+        token: "test_pat",
+        storyId: "gated_story",
+        title: "Gated Story",
+        category: "Mystery",
+        language: "ar",
+        isPublished: true,
+        pageTimingReport: [
+          { pageNumber: 1, timingStatus: core.TIMING_STATUS.IMPORTED },
+          { pageNumber: 2, timingStatus: core.TIMING_STATUS.APPROVED }
+        ],
+        needsTimingReview: true,
+        buildManifestAndAssetsFn: buildValidBundleFactory({ storyId: "gated_story", title: "Gated Story", language: "ar" }),
+        authObj,
+        apiOrigin,
+        ghApiOrigin: gh.origin
+      }),
+      /مراجعة حدود الصفحات/
+    );
+  } finally {
+    await gh.close();
+  }
+});
+
+test("4. End-to-end publishStoryCore Create (v001) + Republish (v002) with blob reuse & Schema v2 validation", async () => {
+  const core = await loadStudioCoreFromAdminHtml();
+  const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST || "127.0.0.1:8085";
+  const apiOrigin = `http://${emulatorHost}`;
+  const gh = await createMockGitHubServer();
+
+  try {
+    const docBase = await clearAndSeedNamedDb({
+      emulatorHost,
+      projectId: core.EXPECTED_PROJECT_ID,
+      namedDb: core.NAMED_DATABASE_ID,
+      adminUid: core.AUTHORIZED_PUBLISHER_UID,
+      adminEmail: core.AUTHORIZED_PUBLISHER_EMAIL
+    });
+    const authObj = makeAuthObj({ projectId: core.EXPECTED_PROJECT_ID, uid: core.AUTHORIZED_PUBLISHER_UID, email: core.AUTHORIZED_PUBLISHER_EMAIL });
+
+    const pageTimingReport = [
+      { pageNumber: 1, timingStatus: core.TIMING_STATUS.IMPORTED },
+      { pageNumber: 2, timingStatus: core.TIMING_STATUS.APPROVED }
+    ];
+
+    // Create v001 via real publishStoryCore
+    const v1Res = await core.publishStoryCore({
+      owner: "Mina990",
+      repo: "storymotion-cdn",
+      token: "pat_mem",
+      storyId: "lighthouse_signal",
+      title: "The Signal at Blackrock",
+      category: "Mystery",
+      language: "en",
+      isPublished: true,
+      pageTimingReport,
+      buildManifestAndAssetsFn: buildValidBundleFactory({ storyId: "lighthouse_signal", title: "The Signal at Blackrock" }),
+      authObj,
+      apiOrigin,
+      ghApiOrigin: gh.origin
+    });
+
+    assert.equal(v1Res.targetVersion, 1);
+    assert.equal(v1Res.firestoreResult.action, "created_v2");
+    assert.equal(v1Res.gitResult.uploadedCount, 5); // cover + narration + 2 imgs + manifest
+    assert.equal(v1Res.gitResult.reusedCount, 0);
+
+    // Canonical Schema v2 validation check on exact committed manifest.json (strict additionalProperties: false)
+    const committedV1Manifest = JSON.parse(gh.getHeadFileText("stories/lighthouse_signal/versions/v001/manifest.json"));
+    assert.deepEqual(canonicalValidateManifestV2(committedV1Manifest), []);
+
+    // Simulate existing reader ratings before republishing v002
+    const patchRatingsRes = await fetch(
+      `${docBase}/stories/lighthouse_signal?updateMask.fieldPaths=ratingCount&updateMask.fieldPaths=ratingSum&updateMask.fieldPaths=averageRating`,
+      {
+        method: "PATCH",
+        headers: { "Authorization": "Bearer owner", "Content-Type": "application/json" },
+        body: JSON.stringify({
+          fields: {
+            ratingCount: { integerValue: "4" },
+            ratingSum: { integerValue: "36" },
+            averageRating: { doubleValue: 9.0 }
+          }
+        })
+      }
+    );
+    assert.equal(patchRatingsRes.status, 200);
+
+    // Republish v002 changing only page 2 image + title
+    const v2Res = await core.publishStoryCore({
+      owner: "Mina990",
+      repo: "storymotion-cdn",
+      token: "pat_mem",
+      storyId: "lighthouse_signal",
+      title: "The Signal at Blackrock (v2)",
+      category: "Mystery",
+      language: "en",
+      isPublished: true,
+      sourceVersionDir: "stories/lighthouse_signal/versions/v001",
+      pageTimingReport,
+      buildManifestAndAssetsFn: buildValidBundleFactory({
+        storyId: "lighthouse_signal",
+        title: "The Signal at Blackrock (v2)",
+        page2PrimaryBytes: Buffer.from("WEBP_P2_V2_UPDATED")
+      }),
+      authObj,
+      apiOrigin,
+      ghApiOrigin: gh.origin
+    });
+
+    assert.equal(v2Res.targetVersion, 2);
+    assert.equal(v2Res.firestoreResult.action, "updated_v2");
+    assert.equal(v2Res.gitResult.reusedCount, 3, "cover, narration, and page1 image blobs must be reused without re-uploading");
+    assert.equal(v2Res.gitResult.uploadedCount, 2, "Only changed page2 image + v002 manifest.json should be uploaded");
+
+    // Verify Named DB document preserved createdAt & rating aggregates while updating to v2
+    const afterDoc = core.decodeFirestoreDoc(await (await fetch(`${docBase}/stories/lighthouse_signal`, {
+      headers: { "Authorization": "Bearer owner" }
+    })).json());
+    assert.equal(afterDoc.fields.version, 2);
+    assert.equal(afterDoc.fields.title, "The Signal at Blackrock (v2)");
+    assert.equal(afterDoc.fields.ratingCount, 4);
+    assert.equal(afterDoc.fields.ratingSum, 36);
+    assert.equal(afterDoc.fields.averageRating, 9.0);
+    assert.ok(afterDoc.fields.createdAt);
+  } finally {
+    await gh.close();
+  }
+});
+
+test("5. Simulated GitHub-succeeds / Firestore-fails recovery & idempotent lost-response reconciliation", async () => {
+  const core = await loadStudioCoreFromAdminHtml();
+  const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST || "127.0.0.1:8085";
+  const apiOrigin = `http://${emulatorHost}`;
+  const gh = await createMockGitHubServer();
+
+  try {
+    const docBase = await clearAndSeedNamedDb({
+      emulatorHost,
+      projectId: core.EXPECTED_PROJECT_ID,
+      namedDb: core.NAMED_DATABASE_ID,
+      adminUid: core.AUTHORIZED_PUBLISHER_UID,
+      adminEmail: core.AUTHORIZED_PUBLISHER_EMAIL
+    });
+    const authObj = makeAuthObj({ projectId: core.EXPECTED_PROJECT_ID, uid: core.AUTHORIZED_PUBLISHER_UID, email: core.AUTHORIZED_PUBLISHER_EMAIL });
+
+    // Inject HTTP 503 ONLY on Firestore :commit
+    let failCommitOnce = true;
+    const failingCommitFetch = async (url, opts) => {
+      if (failCommitOnce && String(url).includes(":commit")) {
+        failCommitOnce = false;
+        return new Response(JSON.stringify({ error: { status: "UNAVAILABLE", message: "Simulated Firestore transient 503" } }), {
+          status: 503,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+      return fetch(url, opts);
+    };
+
+    let caughtErr = null;
+    try {
+      await core.publishStoryCore({
+        owner: "Mina990",
+        repo: "storymotion-cdn",
+        token: "pat_mem",
+        storyId: "outage_story",
+        title: "Outage Recovery",
+        category: "Drama",
+        language: "en",
+        isPublished: true,
+        pageTimingReport: [
+          { pageNumber: 1, timingStatus: core.TIMING_STATUS.IMPORTED },
+          { pageNumber: 2, timingStatus: core.TIMING_STATUS.IMPORTED }
+        ],
+        buildManifestAndAssetsFn: buildValidBundleFactory({ storyId: "outage_story", title: "Outage Recovery" }),
+        fetchImpl: failingCommitFetch,
+        authObj,
+        apiOrigin,
+        ghApiOrigin: gh.origin
+      });
+    } catch (e) {
+      caughtErr = e;
+    }
+
+    assert.ok(caughtErr?.pendingRetryState, "Failure after GitHub commit must produce pendingRetryState");
+    assert.equal(gh.getCommitCount(), 1, "GitHub commit v001 succeeded before Firestore failure");
+
+    // Retry Firestore-only: commits to Firestore WITHOUT touching GitHub!
+    const retryRes = await core.retryFirestoreOnlyCore({
+      pendingRetryState: caughtErr.pendingRetryState,
+      authObj,
+      apiOrigin
+    });
+    assert.equal(retryRes.action, "created_v2");
+    assert.equal(gh.getCommitCount(), 1, "Firestore-only retry must NOT push another GitHub commit");
+
+    // Verify lost-response idempotency: retrying again reconciles safely without ALREADY_EXISTS failure
+    const idempotentRes = await core.retryFirestoreOnlyCore({
+      pendingRetryState: caughtErr.pendingRetryState,
+      authObj,
+      apiOrigin
+    });
+    assert.equal(idempotentRes.action, "already_reconciled");
+
+    const liveDoc = core.decodeFirestoreDoc(await (await fetch(`${docBase}/stories/outage_story`, {
+      headers: { "Authorization": "Bearer owner" }
+    })).json());
+    assert.equal(liveDoc.fields.version, 1);
+  } finally {
+    await gh.close();
+  }
+});
+
+test("6. Legacy migration retry safety (delete succeeded, create failed) & non-zero rating protection", async () => {
+  const core = await loadStudioCoreFromAdminHtml();
+  const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST || "127.0.0.1:8085";
+  const apiOrigin = `http://${emulatorHost}`;
+  const gh = await createMockGitHubServer();
+
+  try {
+    const docBase = await clearAndSeedNamedDb({
+      emulatorHost,
+      projectId: core.EXPECTED_PROJECT_ID,
+      namedDb: core.NAMED_DATABASE_ID,
+      adminUid: core.AUTHORIZED_PUBLISHER_UID,
+      adminEmail: core.AUTHORIZED_PUBLISHER_EMAIL
+    });
+    const authObj = makeAuthObj({ projectId: core.EXPECTED_PROJECT_ID, uid: core.AUTHORIZED_PUBLISHER_UID, email: core.AUTHORIZED_PUBLISHER_EMAIL });
+
+    // 6a. Legacy doc with NON-ZERO ratings MUST abort safely before deleting
+    await fetch(`${docBase}/stories?documentId=rated_legacy`, {
+      method: "POST",
+      headers: { "Authorization": "Bearer owner", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        fields: {
+          title: { stringValue: "Rated Legacy" },
+          cover_url: { stringValue: "https://example.com/c.jpg" },
+          json_url: { stringValue: "https://example.com/story.json" },
+          ratingCount: { integerValue: "2" },
+          ratingSum: { integerValue: "18" }
+        }
+      })
+    });
+    await assert.rejects(
+      () => core.commitFirestoreCatalogMetadata({
+        storyId: "rated_legacy",
+        title: "Rated Legacy",
+        category: "Mystery",
+        language: "en",
+        coverUrl: "https://raw.githubusercontent.com/Mina990/storymotion-cdn/main/stories/rated_legacy/versions/v001/cover.webp",
+        manifestUrl: "https://raw.githubusercontent.com/Mina990/storymotion-cdn/main/stories/rated_legacy/versions/v001/manifest.json",
+        version: 1,
+        pageCount: 2,
+        durationMs: 8000,
+        isPublished: true,
+        authObj,
+        apiOrigin
+      }),
+      /ratingCount=2/
+    );
+    const stillThere = await fetch(`${docBase}/stories/rated_legacy`, { headers: { "Authorization": "Bearer owner" } });
+    assert.equal(stillThere.status, 200, "Legacy doc with non-zero ratings must NOT be deleted");
+
+    // 6b. Legacy doc with 0 ratings: simulate DELETE succeeds, COMMIT_CREATE_STORY_V2 fails with 503
+    await fetch(`${docBase}/stories?documentId=legacy_story`, {
+      method: "POST",
+      headers: { "Authorization": "Bearer owner", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        fields: {
+          title: { stringValue: "Old Snake Story" },
+          cover_url: { stringValue: "https://example.com/cover.jpg" },
+          audio_url: { stringValue: "https://example.com/audio.mp3" },
+          json_url: { stringValue: "https://example.com/story.json" },
+          page_count: { integerValue: "2" },
+          rating_count: { integerValue: "0" },
+          rating_sum: { integerValue: "0" }
+        }
+      })
+    });
+
+    let failCreateAfterDelete = true;
+    const traceOps = [];
+    const partialMigrationFetch = async (url, opts = {}) => {
+      if (opts.method === "DELETE" && String(url).includes("/stories/legacy_story")) traceOps.push("DELETE");
+      if (failCreateAfterDelete && String(url).includes(":commit")) {
+        failCreateAfterDelete = false;
+        traceOps.push("COMMIT_FAIL");
+        return new Response(JSON.stringify({ error: { status: "ABORTED", message: "Simulated post-delete create outage" } }), {
+          status: 503,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+      return fetch(url, opts);
+    };
+
+    let err = null;
+    try {
+      await core.publishStoryCore({
+        owner: "Mina990",
+        repo: "storymotion-cdn",
+        token: "pat_mem",
+        storyId: "legacy_story",
+        title: "Migrated Clean Story",
+        category: "Mystery",
+        language: "en",
+        isPublished: true,
+        pageTimingReport: [
+          { pageNumber: 1, timingStatus: core.TIMING_STATUS.IMPORTED },
+          { pageNumber: 2, timingStatus: core.TIMING_STATUS.IMPORTED }
+        ],
+        buildManifestAndAssetsFn: buildValidBundleFactory({ storyId: "legacy_story", title: "Migrated Clean Story" }),
+        fetchImpl: partialMigrationFetch,
+        authObj,
+        apiOrigin,
+        ghApiOrigin: gh.origin
+      });
+    } catch (e) {
+      err = e;
+    }
+
+    assert.ok(err?.pendingRetryState);
+    assert.deepEqual(traceOps, ["DELETE", "COMMIT_FAIL"]);
+
+    // Verify retry re-reads live state (sees 404 after delete) and creates v2 WITHOUT calling DELETE again
+    const retryDeletes = [];
+    const trackingFetch = async (url, opts = {}) => {
+      if (opts.method === "DELETE") retryDeletes.push(String(url));
+      return fetch(url, opts);
+    };
+    const retryOut = await core.retryFirestoreOnlyCore({
+      pendingRetryState: err.pendingRetryState,
+      fetchImpl: trackingFetch,
+      authObj,
+      apiOrigin
+    });
+    assert.equal(retryOut.action, "created_v2");
+    assert.equal(retryDeletes.length, 0, "Retry must NOT re-attempt DELETE when live doc is already deleted");
+
+    const migratedDoc = core.decodeFirestoreDoc(await (await fetch(`${docBase}/stories/legacy_story`, {
+      headers: { "Authorization": "Bearer owner" }
+    })).json());
+    assert.equal(migratedDoc.fields.version, 1);
+    assert.equal("cover_url" in migratedDoc.fields, false, "No snake_case legacy fields may remain");
+  } finally {
+    await gh.close();
+  }
+});
+
+test("7. Immutable version collision protection on GitHub (no silent vNNN overwrite)", async () => {
+  const core = await loadStudioCoreFromAdminHtml();
+  const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST || "127.0.0.1:8085";
+  const apiOrigin = `http://${emulatorHost}`;
+  const gh = await createMockGitHubServer();
+
+  try {
+    const docBase = await clearAndSeedNamedDb({
+      emulatorHost,
+      projectId: core.EXPECTED_PROJECT_ID,
+      namedDb: core.NAMED_DATABASE_ID,
+      adminUid: core.AUTHORIZED_PUBLISHER_UID,
+      adminEmail: core.AUTHORIZED_PUBLISHER_EMAIL
+    });
+    const authObj = makeAuthObj({ projectId: core.EXPECTED_PROJECT_ID, uid: core.AUTHORIZED_PUBLISHER_UID, email: core.AUTHORIZED_PUBLISHER_EMAIL });
+
+    const pageTimingReport = [
+      { pageNumber: 1, timingStatus: core.TIMING_STATUS.IMPORTED },
+      { pageNumber: 2, timingStatus: core.TIMING_STATUS.IMPORTED }
+    ];
+
+    // Seed orphaned v001 on GitHub with DIFFERENT content (e.g., manual push or unlinked v001)
+    const oldOrphanManifest = (await buildValidBundleFactory({ storyId: "collide_story", title: "Orphaned V1 Content" })(1)).manifest;
+    gh.seedFilesOnHead({
+      "stories/collide_story/versions/v001/manifest.json": JSON.stringify(oldOrphanManifest, null, 2),
+      "stories/collide_story/versions/v001/cover.webp": Buffer.from("OLD_ORPHAN_COVER")
+    });
+
+    // Direct collision guard check: commitVersionBundleAtomically targeting existing v001 must throw
+    await assert.rejects(
+      () => core.commitVersionBundleAtomically({
+        owner: "Mina990",
+        repo: "storymotion-cdn",
+        token: "pat_mem",
+        storyId: "collide_story",
+        targetVersion: 1,
+        manifest: oldOrphanManifest,
+        filesToStage: [],
+        ghApiOrigin: gh.origin
+      }),
+      /ممنوع استبدال إصدار منشور أو موجود مسبقاً/
+    );
+
+    // Case 7a: Publishing DIFFERENT content must detect existing v001 and automatically advance to v002!
+    const pubDiff = await core.publishStoryCore({
+      owner: "Mina990",
+      repo: "storymotion-cdn",
+      token: "pat_mem",
+      storyId: "collide_story",
+      title: "Fresh V2 Content",
+      category: "Mystery",
+      language: "en",
+      isPublished: true,
+      pageTimingReport,
+      buildManifestAndAssetsFn: buildValidBundleFactory({ storyId: "collide_story", title: "Fresh V2 Content" }),
+      authObj,
+      apiOrigin,
+      ghApiOrigin: gh.origin
+    });
+    assert.equal(pubDiff.targetVersion, 2, "Must allocate v002 when differing v001 already exists in GitHub");
+    assert.ok(gh.getHeadFileText("stories/collide_story/versions/v001/manifest.json").includes("Orphaned V1 Content"), "v001 must remain untouched");
+    assert.ok(gh.getHeadFileText("stories/collide_story/versions/v002/manifest.json").includes("Fresh V2 Content"));
+
+    // Case 7b: Unlinked orphaned bundle with IDENTICAL manifest + assets safely resumes without creating duplicate commit
+    const resumeBuilder = buildValidBundleFactory({ storyId: "resume_story", title: "Exact Orphan Bundle" });
+    const exactBundle = await resumeBuilder(1);
+    const seedMap = {
+      "stories/resume_story/versions/v001/manifest.json": JSON.stringify(exactBundle.manifest, null, 2)
+    };
+    for (const f of exactBundle.filesToStage) {
+      seedMap[`stories/resume_story/versions/v001/${f.bundleRelPath}`] = Buffer.from(f.bytes);
+    }
+    gh.seedFilesOnHead(seedMap);
+    const commitsBeforeResume = gh.getCommitCount();
+
+    const pubResume = await core.publishStoryCore({
+      owner: "Mina990",
+      repo: "storymotion-cdn",
+      token: "pat_mem",
+      storyId: "resume_story",
+      title: "Exact Orphan Bundle",
+      category: "Mystery",
+      language: "en",
+      isPublished: true,
+      pageTimingReport,
+      buildManifestAndAssetsFn: resumeBuilder,
+      authObj,
+      apiOrigin,
+      ghApiOrigin: gh.origin
+    });
+    assert.equal(pubResume.versionPlan.action, "resume_existing_version");
+    assert.equal(pubResume.targetVersion, 1);
+    assert.equal(gh.getCommitCount(), commitsBeforeResume, "Must NOT create a duplicate commit when resuming exact orphaned bundle");
+
+    const resumedDoc = core.decodeFirestoreDoc(await (await fetch(`${docBase}/stories/resume_story`, {
+      headers: { "Authorization": "Bearer owner" }
+    })).json());
+    assert.equal(resumedDoc.fields.version, 1);
+  } finally {
+    await gh.close();
+  }
+});
+
+test("8. Preserve existing custom SFX across edits & abort cleanly if unrecoverable", async () => {
+  const core = await loadStudioCoreFromAdminHtml();
+  const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST || "127.0.0.1:8085";
+  const apiOrigin = `http://${emulatorHost}`;
+  const gh = await createMockGitHubServer();
+
+  try {
+    await clearAndSeedNamedDb({
+      emulatorHost,
+      projectId: core.EXPECTED_PROJECT_ID,
+      namedDb: core.NAMED_DATABASE_ID,
+      adminUid: core.AUTHORIZED_PUBLISHER_UID,
+      adminEmail: core.AUTHORIZED_PUBLISHER_EMAIL
+    });
+    const authObj = makeAuthObj({ projectId: core.EXPECTED_PROJECT_ID, uid: core.AUTHORIZED_PUBLISHER_UID, email: core.AUTHORIZED_PUBLISHER_EMAIL });
+
+    const customMp3Bytes = Buffer.from("CUSTOM_STUDIO_CHIME_MP3_BYTES_XYZ");
+    const customMp3Sha = sha256Hex(customMp3Bytes);
+    const pageTimingReport = [
+      { pageNumber: 1, timingStatus: core.TIMING_STATUS.IMPORTED },
+      { pageNumber: 2, timingStatus: core.TIMING_STATUS.IMPORTED }
+    ];
+
+    // 8a. Publish v001 with custom SFX
+    await core.publishStoryCore({
+      owner: "Mina990",
+      repo: "storymotion-cdn",
+      token: "pat_mem",
+      storyId: "sfx_preserve_story",
+      title: "Custom SFX Story",
+      category: "Horror",
+      language: "en",
+      isPublished: true,
+      pageTimingReport,
+      buildManifestAndAssetsFn: buildValidBundleFactory({
+        storyId: "sfx_preserve_story",
+        title: "Custom SFX Story",
+        customSfxEntry: { id: "custom_chime", ext: "mp3", bytes: customMp3Bytes, sha256: customMp3Sha }
+      }),
+      authObj,
+      apiOrigin,
+      ghApiOrigin: gh.origin
+    });
+
+    // 8b. Edit & republish v002 WITHOUT re-uploading local custom SFX file (remoteSfxMeta only)
+    const remoteSfxMeta = new Map([[
+      "custom_chime",
+      {
+        id: "custom_chime",
+        file: "sfx/custom_chime.mp3",
+        sha256: customMp3Sha,
+        remoteUrl: `${gh.origin}/Mina990/storymotion-cdn/main/stories/sfx_preserve_story/versions/v001/sfx/custom_chime.mp3`
+      }
+    ]]);
+
+    const resolvedV2Sfx = await core.resolveSfxAssetsForBuild({
+      uniqueSfxIds: new Set(["custom_chime"]),
+      customSfxFiles: new Map(),
+      remoteSfxMeta,
+      switchedToSynthIds: new Set(),
+      previousManifest: JSON.parse(gh.getHeadFileText("stories/sfx_preserve_story/versions/v001/manifest.json")),
+      renderSynthFn: async () => { throw new Error("Synth fallback must NOT run when custom SFX is preserved!"); }
+    });
+
+    assert.equal(resolvedV2Sfx.sfxDescriptors.get("custom_chime").file, "sfx/custom_chime.mp3");
+    assert.equal(resolvedV2Sfx.sfxDescriptors.get("custom_chime").sha256, customMp3Sha);
+    assert.equal(resolvedV2Sfx.sfxFilesToStage[0].requiresRemotePreservation, true);
+
+    const v2Res = await core.publishStoryCore({
+      owner: "Mina990",
+      repo: "storymotion-cdn",
+      token: "pat_mem",
+      storyId: "sfx_preserve_story",
+      title: "Custom SFX Story v2",
+      category: "Horror",
+      language: "en",
+      isPublished: true,
+      sourceVersionDir: "stories/sfx_preserve_story/versions/v001",
+      pageTimingReport,
+      buildManifestAndAssetsFn: async (targetVer) => {
+        const base = await buildValidBundleFactory({
+          storyId: "sfx_preserve_story",
+          title: "Custom SFX Story v2",
+          customSfxEntry: {
+            id: "custom_chime",
+            ext: "mp3",
+            bytes: null,
+            sha256: customMp3Sha,
+            previousRelPath: "sfx/custom_chime.mp3",
+            remoteUrl: remoteSfxMeta.get("custom_chime").remoteUrl,
+            requiresRemotePreservation: true
+          }
+        })(targetVer);
+        return base;
+      },
+      authObj,
+      apiOrigin,
+      ghApiOrigin: gh.origin
+    });
+
+    assert.equal(v2Res.targetVersion, 2);
+    const v2Manifest = JSON.parse(gh.getHeadFileText("stories/sfx_preserve_story/versions/v002/manifest.json"));
+    assert.equal(v2Manifest.pages[0].words[1].sfx.file, "sfx/custom_chime.mp3");
+    assert.equal(v2Manifest.pages[0].words[1].sfx.sha256, customMp3Sha);
+    assert.deepEqual(canonicalValidateManifestV2(v2Manifest), []);
+
+    // 8c. If preserved custom SFX is missing from Git tree AND remote raw URL returns 404/corrupted, abort cleanly!
+    const missingManifest = JSON.parse(JSON.stringify(v2Manifest));
+    missingManifest.version = 3;
+    missingManifest.pages[0].words[1].sfx = {
+      id: "missing_sfx",
+      file: "sfx/missing_sfx.mp3",
+      sha256: "f".repeat(64)
+    };
+
+    await assert.rejects(
+      () => core.commitVersionBundleAtomically({
+        owner: "Mina990",
+        repo: "storymotion-cdn",
+        token: "pat_mem",
+        storyId: "sfx_preserve_story",
+        targetVersion: 3,
+        prevVersion: 2,
+        manifest: missingManifest,
+        filesToStage: [{
+          bundleRelPath: "sfx/missing_sfx.mp3",
+          previousRelPath: "sfx/missing_sfx.mp3",
+          expectedSha256: "f".repeat(64),
+          remoteUrl: `${gh.origin}/Mina990/storymotion-cdn/main/stories/sfx_preserve_story/versions/v002/sfx/missing_sfx.mp3`,
+          requiresRemotePreservation: true
+        }],
+        ghApiOrigin: gh.origin
+      }),
+      /لن يتم استبداله بتوليد آلي/
+    );
+
+    // 8d. Explicit switch back to built-in synth invokes renderSynthFn intentionally
+    let synthInvoked = false;
+    const switchedRes = await core.resolveSfxAssetsForBuild({
+      uniqueSfxIds: new Set(["custom_chime"]),
+      customSfxFiles: new Map(),
+      remoteSfxMeta,
+      switchedToSynthIds: new Set(["custom_chime"]),
+      renderSynthFn: async () => {
+        synthInvoked = true;
+        const b = new Uint8Array(Buffer.from("RIFF_SYNTH_WAV"));
+        return { bytes: b, sha256: sha256Hex(b), ext: "wav" };
+      }
+    });
+    assert.equal(synthInvoked, true);
+    assert.equal(switchedRes.sfxDescriptors.get("custom_chime").file, "sfx/custom_chime.wav");
+  } finally {
+    await gh.close();
+  }
+});
+
+test("9. Paginated catalog loading (loadCatalogStoriesCore) via runQuery returns published + drafts and classifies 3 tiers", async () => {
+  const core = await loadStudioCoreFromAdminHtml();
+  const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST || "127.0.0.1:8085";
+  const apiOrigin = `http://${emulatorHost}`;
+
+  const docBase = await clearAndSeedNamedDb({
+    emulatorHost,
+    projectId: core.EXPECTED_PROJECT_ID,
+    namedDb: core.NAMED_DATABASE_ID,
+    adminUid: null,
+    adminEmail: null
+  });
+  const authObj = makeAuthObj({
+    projectId: core.EXPECTED_PROJECT_ID,
+    uid: core.AUTHORIZED_PUBLISHER_UID,
+    email: core.AUTHORIZED_PUBLISHER_EMAIL,
+    emailVerified: true
+  });
+
+  const seed = async (id, fields) => {
+    const res = await fetch(`${docBase}/stories?documentId=${encodeURIComponent(id)}`, {
+      method: "POST",
+      headers: { "Authorization": "Bearer owner", "Content-Type": "application/json" },
+      body: JSON.stringify({ fields })
+    });
+    assert.equal(res.status, 200);
+  };
+
+  const tsNow = new Date(Date.now() - 5000).toISOString();
+  const makeV2Fields = (title, isPublished) => ({
+    title: { stringValue: title },
+    category: { stringValue: "Mystery" },
+    language: { stringValue: "en" },
+    coverUrl: { stringValue: "https://raw.githubusercontent.com/Mina990/storymotion-cdn/main/c.jpg" },
+    manifestUrl: { stringValue: "https://raw.githubusercontent.com/Mina990/storymotion-cdn/main/m.json" },
+    version: { integerValue: "1" },
+    pageCount: { integerValue: "2" },
+    durationMs: { integerValue: "8000" },
+    isPublished: { booleanValue: isPublished },
+    ratingSum: { integerValue: "0" },
+    ratingCount: { integerValue: "0" },
+    averageRating: { doubleValue: 0.0 },
+    createdAt: { timestampValue: tsNow },
+    updatedAt: { timestampValue: tsNow }
+  });
+
+  await seed("a_pub_v2", makeV2Fields("Published Story", true));
+  await seed("b_draft_v2", makeV2Fields("Unpublished Draft", false));
+  await seed("c_legacy_v1", {
+    title: { stringValue: "Legacy Story" },
+    cover_url: { stringValue: "https://raw.githubusercontent.com/Mina990/storymotion-cdn/main/old.jpg" },
+    json_url: { stringValue: "https://raw.githubusercontent.com/Mina990/storymotion-cdn/main/story.json" },
+    audio_url: { stringValue: "https://raw.githubusercontent.com/Mina990/storymotion-cdn/main/audio.mp3" },
+    page_count: { integerValue: "3" }
+  });
+  await seed("admin_rules_probe", { probe: { booleanValue: true } });
+
+  // Force multi-page pagination (pageSize=2 across 4 docs)
+  const catalog = await core.loadCatalogStoriesCore({
+    authObj,
+    projectId: core.EXPECTED_PROJECT_ID,
+    databaseId: core.NAMED_DATABASE_ID,
+    apiOrigin,
+    pageSize: 2
+  });
+
+  assert.equal(catalog.mode, "admin_full");
+  assert.equal(catalog.readOnly, false);
+  assert.equal(catalog.mutationsDisabled, false);
+  assert.equal(catalog.warningLabel, null);
+  assert.equal(catalog.docs.length, 4);
+
+  const byId = new Map(catalog.docs.map((d) => [d.id, d]));
+  assert.equal(byId.get("a_pub_v2").classification, core.STORY_CLASSIFICATION.VALID_V2);
+  assert.equal(byId.get("b_draft_v2").classification, core.STORY_CLASSIFICATION.VALID_V2);
+  assert.equal(byId.get("b_draft_v2").fields.isPublished, false);
+  assert.equal(byId.get("c_legacy_v1").classification, core.STORY_CLASSIFICATION.LEGACY_V1);
+  assert.equal(byId.get("admin_rules_probe").classification, core.STORY_CLASSIFICATION.INCOMPLETE);
+  assert.equal(byId.get("admin_rules_probe").isProbeOrTest, true);
+});
+
+test("10. PERMISSION_DENIED-only read-only fallback excludes drafts, locks mutations, and never masks 503/400 errors", async () => {
+  const core = await loadStudioCoreFromAdminHtml();
+  const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST || "127.0.0.1:8085";
+  const apiOrigin = `http://${emulatorHost}`;
+
+  const docBase = await clearAndSeedNamedDb({
+    emulatorHost,
+    projectId: core.EXPECTED_PROJECT_ID,
+    namedDb: core.NAMED_DATABASE_ID,
+    adminUid: null,
+    adminEmail: null
+  });
+
+  const tsNow = new Date(Date.now() - 5000).toISOString();
+  const seed = async (id, isPublished) => {
+    const res = await fetch(`${docBase}/stories?documentId=${encodeURIComponent(id)}`, {
+      method: "POST",
+      headers: { "Authorization": "Bearer owner", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        fields: {
+          title: { stringValue: id },
+          category: { stringValue: "Mystery" },
+          language: { stringValue: "en" },
+          coverUrl: { stringValue: "https://raw.githubusercontent.com/Mina990/storymotion-cdn/main/c.jpg" },
+          manifestUrl: { stringValue: "https://raw.githubusercontent.com/Mina990/storymotion-cdn/main/m.json" },
+          version: { integerValue: "1" },
+          pageCount: { integerValue: "2" },
+          durationMs: { integerValue: "8000" },
+          isPublished: { booleanValue: isPublished },
+          ratingSum: { integerValue: "0" },
+          ratingCount: { integerValue: "0" },
+          averageRating: { doubleValue: 0.0 },
+          createdAt: { timestampValue: tsNow },
+          updatedAt: { timestampValue: tsNow }
+        }
+      })
+    });
+    assert.equal(res.status, 200);
+  };
+  await seed("pub_story", true);
+  await seed("secret_draft", false);
+
+  // Ordinary signed-in user gets real PERMISSION_DENIED on unfiltered runQuery, then succeeds on isPublished == true fallback
+  const nonAdminAuth = makeAuthObj({
+    projectId: core.EXPECTED_PROJECT_ID,
+    uid: "alice_reader_123",
+    email: "alice@example.com",
+    emailVerified: true
+  });
+
+  const fallbackRes = await core.loadCatalogStoriesCore({
+    authObj: nonAdminAuth,
+    projectId: core.EXPECTED_PROJECT_ID,
+    databaseId: core.NAMED_DATABASE_ID,
+    apiOrigin
+  });
+
+  assert.equal(fallbackRes.mode, "published_readonly_fallback");
+  assert.equal(fallbackRes.readOnly, true);
+  assert.equal(fallbackRes.mutationsDisabled, true);
+  assert.equal(fallbackRes.warningLabel, "Read-only — Published Stories Only");
+  assert.equal(fallbackRes.fullQueryError?.code, "PERMISSION_DENIED");
+  assert.equal(fallbackRes.docs.length, 1);
+  assert.equal(fallbackRes.docs[0].id, "pub_story");
+
+  // Mutations are blocked in fallback mode
+  const adminAuth = makeAuthObj({
+    projectId: core.EXPECTED_PROJECT_ID,
+    uid: core.AUTHORIZED_PUBLISHER_UID,
+    email: core.AUTHORIZED_PUBLISHER_EMAIL,
+    emailVerified: true
+  });
+  await assert.rejects(
+    () => core.publishStoryCore({
+      owner: "Mina990",
+      repo: "storymotion-cdn",
+      token: "pat",
+      storyId: "pub_story",
+      title: "Blocked Publish",
+      category: "Mystery",
+      language: "en",
+      isPublished: true,
+      isReadOnlyFallback: true,
+      pageTimingReport: [{ pageNumber: 1, timingStatus: core.TIMING_STATUS.APPROVED }],
+      buildManifestAndAssetsFn: buildValidBundleFactory({ storyId: "pub_story" }),
+      authObj: adminAuth,
+      apiOrigin
+    }),
+    /Read-only — Published Stories Only/
   );
-  assert.ok(clearRes.ok, "Emulator clear failed");
 
-  // Seed /admins/{uid} using emulator owner bypass token
-  const adminUid = "studio_admin_uid_1";
-  const adminEmail = "dr.developer.90@gmail.com";
-  await fetch(`${base}/admins?documentId=${adminUid}`, {
-    method: "POST",
-    headers: { "Authorization": "Bearer owner", "Content-Type": "application/json" },
-    body: JSON.stringify({
-      fields: {
-        email: { stringValue: adminEmail },
-        createdAt: { timestampValue: new Date(Date.now() - 60000).toISOString() }
-      }
-    })
+  // Non-PERMISSION_DENIED errors (e.g. 503 UNAVAILABLE) MUST NOT trigger fallback
+  const failingFetch = async () => new Response(
+    JSON.stringify({ error: { status: "UNAVAILABLE", message: "Backend down" } }),
+    { status: 503, headers: { "Content-Type": "application/json" } }
+  );
+  await assert.rejects(
+    () => core.loadCatalogStoriesCore({
+      authObj: adminAuth,
+      projectId: core.EXPECTED_PROJECT_ID,
+      databaseId: core.NAMED_DATABASE_ID,
+      apiOrigin,
+      fetchImpl: failingFetch
+    }),
+    /UNAVAILABLE/
+  );
+});
+
+test("11. Incomplete/probe records are blocked from V2 publish/update and require explicit confirmation for cleanup", async () => {
+  const core = await loadStudioCoreFromAdminHtml();
+  const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST || "127.0.0.1:8085";
+  const apiOrigin = `http://${emulatorHost}`;
+
+  const docBase = await clearAndSeedNamedDb({
+    emulatorHost,
+    projectId: core.EXPECTED_PROJECT_ID,
+    namedDb: core.NAMED_DATABASE_ID,
+    adminUid: core.AUTHORIZED_PUBLISHER_UID,
+    adminEmail: core.AUTHORIZED_PUBLISHER_EMAIL
+  });
+  const authObj = makeAuthObj({
+    projectId: core.EXPECTED_PROJECT_ID,
+    uid: core.AUTHORIZED_PUBLISHER_UID,
+    email: core.AUTHORIZED_PUBLISHER_EMAIL,
+    emailVerified: true
   });
 
-  // Seed a legacy snake_case story document (simulating the user's pre-migration failed-v1 state)
-  await fetch(`${base}/stories?documentId=lighthouse_signal`, {
+  // Seed incomplete probe record & valid v2 story
+  await fetch(`${docBase}/stories?documentId=admin_rules_probe`, {
+    method: "POST",
+    headers: { "Authorization": "Bearer owner", "Content-Type": "application/json" },
+    body: JSON.stringify({ fields: { isPublished: { booleanValue: false }, probeNote: { stringValue: "probe" } } })
+  });
+  const tsNow = new Date(Date.now() - 5000).toISOString();
+  await fetch(`${docBase}/stories?documentId=valid_story`, {
     method: "POST",
     headers: { "Authorization": "Bearer owner", "Content-Type": "application/json" },
     body: JSON.stringify({
       fields: {
-        title: { stringValue: "Legacy Story" },
+        title: { stringValue: "Valid" },
         category: { stringValue: "Mystery" },
-        cover_url: { stringValue: "https://example.com/cover.jpg" },
-        audio_url: { stringValue: "https://example.com/audio.mp3" },
-        json_url: { stringValue: "https://example.com/story.json" },
-        page_count: { integerValue: "3" },
-        created_at: { timestampValue: new Date(Date.now() - 60000).toISOString() },
-        updated_at: { timestampValue: new Date(Date.now() - 60000).toISOString() }
+        language: { stringValue: "en" },
+        coverUrl: { stringValue: "https://raw.githubusercontent.com/Mina990/storymotion-cdn/main/c.jpg" },
+        manifestUrl: { stringValue: "https://raw.githubusercontent.com/Mina990/storymotion-cdn/main/m.json" },
+        version: { integerValue: "1" },
+        pageCount: { integerValue: "2" },
+        durationMs: { integerValue: "8000" },
+        isPublished: { booleanValue: true },
+        ratingSum: { integerValue: "0" },
+        ratingCount: { integerValue: "0" },
+        averageRating: { doubleValue: 0.0 },
+        createdAt: { timestampValue: tsNow },
+        updatedAt: { timestampValue: tsNow }
       }
     })
   });
 
-  // Unsigned JWT accepted by Firestore Emulator for rule evaluation with exact claims
-  const b64u = (obj) => Buffer.from(JSON.stringify(obj)).toString("base64url");
-  const adminJwt = `${b64u({ alg: "none", typ: "JWT" })}.${b64u({
-    iss: `https://securetoken.google.com/${projectId}`,
-    aud: projectId,
-    auth_time: Math.floor(Date.now() / 1000) - 60,
-    user_id: adminUid,
-    sub: adminUid,
-    iat: Math.floor(Date.now() / 1000) - 60,
-    exp: Math.floor(Date.now() / 1000) + 3600,
-    email: adminEmail,
-    email_verified: true,
-    firebase: { sign_in_provider: "google.com" }
-  })}.`;
+  // commitFirestoreCatalogMetadata refuses incomplete record (never silently deletes it)
+  await assert.rejects(
+    () => core.commitFirestoreCatalogMetadata({
+      storyId: "admin_rules_probe",
+      title: "Overwrite Attempt",
+      category: "Mystery",
+      language: "en",
+      coverUrl: "https://raw.githubusercontent.com/Mina990/storymotion-cdn/main/c.jpg",
+      manifestUrl: "https://raw.githubusercontent.com/Mina990/storymotion-cdn/main/m.json",
+      version: 1,
+      pageCount: 2,
+      durationMs: 8000,
+      isPublished: false,
+      authObj,
+      apiOrigin
+    }),
+    /سجل غير مكتمل/
+  );
 
-  const docName = `projects/${projectId}/databases/${dbName}/documents/stories/lighthouse_signal`;
+  // deleteIncompleteRecordCore requires explicit confirmed: true and refuses valid_story
+  await assert.rejects(
+    () => core.deleteIncompleteRecordCore({ storyId: "admin_rules_probe", confirmed: false, authObj, apiOrigin }),
+    /تأكيد صريح/
+  );
+  await assert.rejects(
+    () => core.deleteIncompleteRecordCore({ storyId: "valid_story", confirmed: true, authObj, apiOrigin }),
+    /رفض الحذف عبر مسار السجل غير المكتمل/
+  );
 
-  // 1) Confirm legacy doc CANNOT be updated via merge/updateMask cleanly without migrating
-  const legacyMergeFail = await fetch(`${base}:commit`, {
-    method: "POST",
-    headers: { "Authorization": `Bearer ${adminJwt}`, "Content-Type": "application/json" },
-    body: JSON.stringify({
-      writes: [{
-        currentDocument: { exists: true },
-        updateMask: { fieldPaths: ["title", "category", "language", "coverUrl", "manifestUrl", "version", "pageCount", "durationMs", "isPublished"] },
-        update: {
-          name: docName,
-          fields: {
-            title: { stringValue: "Migrated" },
-            category: { stringValue: "Mystery" },
-            language: { stringValue: "en" },
-            coverUrl: { stringValue: "https://raw.githubusercontent.com/Mina990/storymotion-cdn/main/stories/lighthouse_signal/versions/v001/cover.webp" },
-            manifestUrl: { stringValue: "https://raw.githubusercontent.com/Mina990/storymotion-cdn/main/stories/lighthouse_signal/versions/v001/manifest.json" },
-            version: { integerValue: "1" },
-            pageCount: { integerValue: "3" },
-            durationMs: { integerValue: "24000" },
-            isPublished: { booleanValue: true }
-          }
-        },
-        updateTransforms: [{ fieldPath: "updatedAt", setToServerValue: "REQUEST_TIME" }]
-      }]
-    })
+  const probeStillExists = await fetch(`${docBase}/stories/admin_rules_probe`, {
+    headers: { "Authorization": "Bearer owner" }
   });
-  assert.equal(legacyMergeFail.status, 403, "Merging into legacy snake_case doc must be rejected by rules");
+  assert.equal(probeStillExists.status, 200);
 
-  // 2) Delete legacy doc + Create clean Schema v2 doc (exact Studio migration path)
-  const delLegacyRes = await fetch(`${base}/stories/lighthouse_signal`, {
-    method: "DELETE",
-    headers: { "Authorization": `Bearer ${adminJwt}` }
+  // Confirmed cleanup removes ONLY the incomplete record
+  const delRes = await core.deleteIncompleteRecordCore({
+    storyId: "admin_rules_probe",
+    confirmed: true,
+    authObj,
+    apiOrigin
   });
-  assert.equal(delLegacyRes.status, 200, `Legacy delete failed: ${await delLegacyRes.clone().text()}`);
+  assert.equal(delRes.deletedId, "admin_rules_probe");
 
-  const createV2Res = await fetch(`${base}:commit`, {
-    method: "POST",
-    headers: { "Authorization": `Bearer ${adminJwt}`, "Content-Type": "application/json" },
-    body: JSON.stringify({
-      writes: [{
-        currentDocument: { exists: false },
-        update: {
-          name: docName,
-          fields: {
-            title: { stringValue: "The Signal at Blackrock" },
-            category: { stringValue: "Mystery" },
-            language: { stringValue: "en" },
-            coverUrl: { stringValue: "https://raw.githubusercontent.com/Mina990/storymotion-cdn/main/stories/lighthouse_signal/versions/v001/cover.webp" },
-            manifestUrl: { stringValue: "https://raw.githubusercontent.com/Mina990/storymotion-cdn/main/stories/lighthouse_signal/versions/v001/manifest.json" },
-            version: { integerValue: "1" },
-            pageCount: { integerValue: "3" },
-            durationMs: { integerValue: "24000" },
-            isPublished: { booleanValue: true },
-            ratingSum: { integerValue: "0" },
-            ratingCount: { integerValue: "0" },
-            averageRating: { doubleValue: 0.0 }
-          }
-        },
-        updateTransforms: [
-          { fieldPath: "createdAt", setToServerValue: "REQUEST_TIME" },
-          { fieldPath: "updatedAt", setToServerValue: "REQUEST_TIME" }
-        ]
-      }]
-    })
+  const probeAfterDelete = await fetch(`${docBase}/stories/admin_rules_probe`, {
+    headers: { "Authorization": "Bearer owner" }
   });
-  assert.equal(createV2Res.status, 200, `Create Schema v2 failed: ${await createV2Res.clone().text()}`);
-
-  // 3) Simulate existing ratings added by readers, then republish v002 via updateMask preserving createdAt & aggregates
-  await fetch(`${base}/stories/lighthouse_signal?updateMask.fieldPaths=ratingCount&updateMask.fieldPaths=ratingSum&updateMask.fieldPaths=averageRating`, {
-    method: "PATCH",
-    headers: { "Authorization": "Bearer owner", "Content-Type": "application/json" },
-    body: JSON.stringify({
-      fields: {
-        ratingCount: { integerValue: "2" },
-        ratingSum: { integerValue: "17" },
-        averageRating: { doubleValue: 8.5 }
-      }
-    })
-  });
-
-  const updateV2Res = await fetch(`${base}:commit`, {
-    method: "POST",
-    headers: { "Authorization": `Bearer ${adminJwt}`, "Content-Type": "application/json" },
-    body: JSON.stringify({
-      writes: [{
-        currentDocument: { exists: true },
-        updateMask: {
-          fieldPaths: ["title", "category", "language", "coverUrl", "manifestUrl", "version", "pageCount", "durationMs", "isPublished"]
-        },
-        update: {
-          name: docName,
-          fields: {
-            title: { stringValue: "The Signal at Blackrock (Revised)" },
-            category: { stringValue: "Mystery" },
-            language: { stringValue: "en" },
-            coverUrl: { stringValue: "https://raw.githubusercontent.com/Mina990/storymotion-cdn/main/stories/lighthouse_signal/versions/v001/cover.webp" },
-            manifestUrl: { stringValue: "https://raw.githubusercontent.com/Mina990/storymotion-cdn/main/stories/lighthouse_signal/versions/v002/manifest.json" },
-            version: { integerValue: "2" },
-            pageCount: { integerValue: "3" },
-            durationMs: { integerValue: "24000" },
-            isPublished: { booleanValue: true }
-          }
-        },
-        updateTransforms: [{ fieldPath: "updatedAt", setToServerValue: "REQUEST_TIME" }]
-      }]
-    })
-  });
-  assert.equal(updateV2Res.status, 200, `Republish v2 updateMask failed: ${await updateV2Res.clone().text()}`);
-
-  const afterRepublish = await (await fetch(`${base}/stories/lighthouse_signal`, {
-    headers: { "Authorization": `Bearer ${adminJwt}` }
-  })).json();
-  assert.equal(afterRepublish.fields.version.integerValue, "2");
-  assert.equal(afterRepublish.fields.ratingCount.integerValue, "2");
-  assert.equal(afterRepublish.fields.ratingSum.integerValue, "17");
-  assert.equal(afterRepublish.fields.averageRating.doubleValue, 8.5);
-  assert.ok(afterRepublish.fields.createdAt.timestampValue, "createdAt must be preserved");
-
-  // 4) Non-admin user must be denied GET /admins/{adminUid} and write to /stories
-  const nonAdminJwt = `${b64u({ alg: "none", typ: "JWT" })}.${b64u({
-    iss: `https://securetoken.google.com/${projectId}`,
-    aud: projectId,
-    auth_time: Math.floor(Date.now() / 1000) - 60,
-    user_id: "random_reader_uid",
-    sub: "random_reader_uid",
-    iat: Math.floor(Date.now() / 1000) - 60,
-    exp: Math.floor(Date.now() / 1000) + 3600,
-    email: "reader@example.com",
-    email_verified: true,
-    firebase: { sign_in_provider: "google.com" }
-  })}.`;
-  const nonAdminAllowRes = await fetch(`${base}/admins/${adminUid}`, {
-    headers: { "Authorization": `Bearer ${nonAdminJwt}` }
-  });
-  assert.equal(nonAdminAllowRes.status, 403, "Non-admin must be denied reading /admins/{adminUid}");
-
-  const adminListRes = await fetch(`${base}/stories?pageSize=100`, {
-    headers: { "Authorization": `Bearer ${adminJwt}` }
-  });
-  assert.equal(adminListRes.status, 200, "Admin LIST /stories must succeed");
+  assert.equal(probeAfterDelete.status, 404);
 });
 
-test("computeGitBlobSha1 matches canonical Git object SHA-1", async () => {
-  const crypto = await import("node:crypto");
-  const scriptMatch = adminHtml.match(/<script type="module">([\s\S]*?)<\/script>/);
-  const fnMatch = scriptMatch[1].match(/async function computeGitBlobSha1[\s\S]*?\n  \}/);
-  assert.ok(fnMatch, "computeGitBlobSha1 must exist in admin.html");
-  const computeGitBlobSha1 = new Function(`${fnMatch[0]} return computeGitBlobSha1;`)();
-
-  const sample = new TextEncoder().encode("storymotion-test-payload");
-  const actual = await computeGitBlobSha1(sample);
-  const expected = crypto.createHash("sha1")
-    .update(Buffer.concat([Buffer.from(`blob ${sample.byteLength}\0`), Buffer.from(sample)]))
-    .digest("hex");
-  assert.equal(actual, expected);
-});

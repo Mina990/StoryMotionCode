@@ -9,9 +9,10 @@ const fs = require("node:fs");
 
 let testEnv;
 const PROJECT_ID = process.env.GCP_PROJECT || "storymotion-1d8cb";
+const NAMED_DB = "ai-studio-android-storymot-65b8753a-4916-4fea-ac52-592a6599b2c3";
 const ALICE_UID = "alice_reader_123";
 const BOB_UID = "bob_reader_456";
-const AUTHORIZED_ADMIN_UID = "story_admin_dr_dev";
+const AUTHORIZED_ADMIN_UID = "PHA14vbeWyQHeUWPArrnNoDTBYq1";
 const AUTHORIZED_ADMIN_EMAIL = "dr.developer.90@gmail.com";
 const OTHER_ADMIN_UID = "rogue_admin_999";
 const OTHER_ADMIN_EMAIL = "other.user@gmail.com";
@@ -99,6 +100,22 @@ async function seedAdminAndStory(storyId = "clockmaker_lanterne", published = tr
   });
 }
 
+function makeEmulatorBearerJwt({ uid, email, emailVerified = true }) {
+  const b64u = (obj) => Buffer.from(JSON.stringify(obj)).toString("base64url");
+  return `${b64u({ alg: "none", typ: "JWT" })}.${b64u({
+    iss: `https://securetoken.google.com/${PROJECT_ID}`,
+    aud: PROJECT_ID,
+    auth_time: Math.floor(Date.now() / 1000) - 60,
+    user_id: uid,
+    sub: uid,
+    iat: Math.floor(Date.now() / 1000) - 60,
+    exp: Math.floor(Date.now() / 1000) + 3600,
+    email,
+    email_verified: emailVerified,
+    firebase: { sign_in_provider: "google.com" },
+  })}.`;
+}
+
 before(async () => {
   const rules = fs.readFileSync("./firestore.rules", "utf8");
   testEnv = await initializeTestEnvironment({
@@ -131,9 +148,14 @@ test("Unauthenticated users cannot read or write catalog, config, admins, or use
   await assertFails(unauthDb.collection("users").doc(ALICE_UID).get());
 });
 
-test("Signed-in reader can list published stories via aligned query, but cannot read unpublished or unfiltered", async () => {
+test("Signed-in reader can list published stories via aligned query, but cannot read unpublished, incomplete, or unfiltered", async () => {
   await seedAdminAndStory("clockmaker_lanterne", true);
   await seedAdminAndStory("draft_story", false);
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("stories").doc("incomplete_missing_flag").set({
+      note: "probe without isPublished",
+    });
+  });
 
   const aliceDb = testEnv.authenticatedContext(ALICE_UID, {
     email: "alice@example.com",
@@ -145,56 +167,72 @@ test("Signed-in reader can list published stories via aligned query, but cannot 
   );
   await assertSucceeds(aliceDb.collection("stories").doc("clockmaker_lanterne").get());
 
-  // Unfiltered list or unpublished draft read must be denied for non-admin
+  // Unfiltered list, unpublished draft read, and missing-isPublished doc read must be denied for non-admin
   await assertFails(aliceDb.collection("stories").get());
   await assertFails(aliceDb.collection("stories").doc("draft_story").get());
+  await assertFails(aliceDb.collection("stories").doc("incomplete_missing_flag").get());
+
+  // Reader cannot favorite, record progress, or rate an unpublished or incomplete story
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("favorites").doc("draft_story").set({
+      createdAt: pastTime(500),
+    })
+  );
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("progress").doc("incomplete_missing_flag").set({
+      currentPage: 1,
+      positionMs: 100,
+      durationMs: 1000,
+      completed: false,
+      updatedAt: pastTime(500),
+    })
+  );
 });
 
-test("Single authorized publisher gate: only verified dr.developer.90@gmail.com with matching /admins/{uid} can publish", async () => {
-  // 1. dr.developer.90@gmail.com WITHOUT /admins/{uid} doc (even with token.admin custom claim) MUST fail
-  const unprovisionedOwnerDb = testEnv.authenticatedContext(AUTHORIZED_ADMIN_UID, {
-    email: AUTHORIZED_ADMIN_EMAIL,
-    email_verified: true,
-    admin: true,
-  }).firestore();
-  await assertFails(unprovisionedOwnerDb.collection("stories").doc("s1").set(validStoryPayload()));
-  await assertFails(unprovisionedOwnerDb.collection("app_config").doc("global").set(validAppConfigPayload()));
+test("Single authorized publisher gate: fixed UID PHA14vbeWyQHeUWPArrnNoDTBYq1 + verified dr.developer.90@gmail.com only", async () => {
+  // 1. Authorized UID + verified dr.developer.90@gmail.com succeeds EVEN WITHOUT /admins/{uid} doc
+  const ownerNoAllowlistDocDb = authorizedAdminDb();
+  await assertSucceeds(ownerNoAllowlistDocDb.collection("app_config").doc("global").set(validAppConfigPayload()));
+  await assertSucceeds(ownerNoAllowlistDocDb.collection("stories").doc("s0").set(validStoryPayload({ isPublished: false })));
+  await assertSucceeds(ownerNoAllowlistDocDb.collection("stories").doc("s0").get());
+  await assertSucceeds(ownerNoAllowlistDocDb.collection("stories").get());
+  await assertSucceeds(ownerNoAllowlistDocDb.collection("stories").doc("s0").delete());
 
-  // 2. Provision matching /admins/{uid} doc for AUTHORIZED_ADMIN_UID
+  // 2. Authorized UID + dr.developer.90@gmail.com with email_verified: false MUST fail even if /admins/{uid} exists
   await seedAdminDoc(AUTHORIZED_ADMIN_UID, AUTHORIZED_ADMIN_EMAIL);
-
-  // 3. dr.developer.90@gmail.com with email_verified: false MUST fail even when /admins/{uid} exists
   const unverifiedOwnerDb = testEnv.authenticatedContext(AUTHORIZED_ADMIN_UID, {
     email: AUTHORIZED_ADMIN_EMAIL,
     email_verified: false,
   }).firestore();
   await assertFails(unverifiedOwnerDb.collection("stories").doc("s1").set(validStoryPayload()));
+  await assertFails(unverifiedOwnerDb.collection("stories").get());
 
-  // 4. Different verified email EVEN WITH /admins/{uid} doc and token.admin MUST fail
-  await seedAdminDoc(OTHER_ADMIN_UID, OTHER_ADMIN_EMAIL);
-  const rogueEmailDb = testEnv.authenticatedContext(OTHER_ADMIN_UID, {
-    email: OTHER_ADMIN_EMAIL,
+  // 3. Same verified email (dr.developer.90@gmail.com) under a DIFFERENT UID MUST fail even with /admins/{uid} + token.admin
+  await seedAdminDoc(OTHER_ADMIN_UID, AUTHORIZED_ADMIN_EMAIL);
+  const wrongUidRightEmailDb = testEnv.authenticatedContext(OTHER_ADMIN_UID, {
+    email: AUTHORIZED_ADMIN_EMAIL,
     email_verified: true,
     admin: true,
   }).firestore();
-  await assertFails(rogueEmailDb.collection("stories").doc("s1").set(validStoryPayload()));
-  await assertFails(rogueEmailDb.collection("app_config").doc("global").set(validAppConfigPayload()));
+  await assertFails(wrongUidRightEmailDb.collection("stories").doc("s1").set(validStoryPayload()));
+  await assertFails(wrongUidRightEmailDb.collection("app_config").doc("global").set(validAppConfigPayload()));
+  await assertFails(wrongUidRightEmailDb.collection("stories").get());
 
-  // 5. /admins/{uid} with mismatched email field MUST fail even if signed in as verified dr.developer.90@gmail.com
-  const mismatchedDocUid = "mismatched_doc_uid";
-  await seedAdminDoc(mismatchedDocUid, OTHER_ADMIN_EMAIL);
-  const mismatchedDocDb = testEnv.authenticatedContext(mismatchedDocUid, {
-    email: AUTHORIZED_ADMIN_EMAIL,
+  // 4. Right UID (PHA14vbeWyQHeUWPArrnNoDTBYq1) with a DIFFERENT verified email MUST fail
+  const rightUidWrongEmailDb = testEnv.authenticatedContext(AUTHORIZED_ADMIN_UID, {
+    email: OTHER_ADMIN_EMAIL,
     email_verified: true,
   }).firestore();
-  await assertFails(mismatchedDocDb.collection("stories").doc("s1").set(validStoryPayload()));
+  await assertFails(rightUidWrongEmailDb.collection("stories").doc("s1").set(validStoryPayload()));
+  await assertFails(rightUidWrongEmailDb.collection("stories").get());
 
-  // 6. Ordinary authenticated user CANNOT write stories or escalate privileges into /admins
+  // 5. Ordinary authenticated user CANNOT write stories, app_config, or /admins
   const aliceDb = testEnv.authenticatedContext(ALICE_UID, {
     email: "alice@example.com",
     email_verified: true,
   }).firestore();
   await assertFails(aliceDb.collection("stories").doc("s1").set(validStoryPayload()));
+  await assertFails(aliceDb.collection("app_config").doc("global").set(validAppConfigPayload()));
   await assertFails(aliceDb.collection("admins").doc(ALICE_UID).set({
     email: AUTHORIZED_ADMIN_EMAIL,
     createdAt: pastTime(),
@@ -202,9 +240,11 @@ test("Single authorized publisher gate: only verified dr.developer.90@gmail.com 
   await assertFails(aliceDb.collection("admins").doc(AUTHORIZED_ADMIN_UID).get());
   await assertFails(aliceDb.collection("admins").get());
 
-  // 7. Verified dr.developer.90@gmail.com WITH matching /admins/{uid} succeeds
+  // 6. Authorized publisher can read /admins/{ownUid}, create/update/delete stories, but CANNOT list/write/delete /admins
   const adminDb = authorizedAdminDb();
   await assertSucceeds(adminDb.collection("admins").doc(AUTHORIZED_ADMIN_UID).get());
+  await assertFails(adminDb.collection("admins").get());
+  await assertFails(adminDb.collection("admins").doc(AUTHORIZED_ADMIN_UID).set({ email: AUTHORIZED_ADMIN_EMAIL }));
   await assertSucceeds(adminDb.collection("app_config").doc("global").set(validAppConfigPayload()));
   await assertSucceeds(adminDb.collection("stories").doc("s1").set(validStoryPayload()));
 
@@ -480,5 +520,115 @@ test("Ratings: true parallel concurrent writes (Promise.allSettled race protecti
   assert.equal(rAlice.get("rating"), 9);
   assert.equal(rBob.get("rating"), 7);
   assert.equal(rCharlie.get("rating"), 8);
+});
+
+test("Named DB REST catalog endpoints: listDocuments vs unfiltered runQuery vs published-only runQuery", async () => {
+  const emulatorBase = `http://${emulatorHost}:${emulatorPort}/emulator/v1/projects/${PROJECT_ID}/databases/${encodeURIComponent(NAMED_DB)}/documents`;
+  const docBase = `http://${emulatorHost}:${emulatorPort}/v1/projects/${PROJECT_ID}/databases/${encodeURIComponent(NAMED_DB)}/documents`;
+
+  const clearRes = await fetch(emulatorBase, { method: "DELETE" });
+  assert.equal(clearRes.status, 200);
+
+  const seedStory = async (id, fields) => {
+    const res = await fetch(`${docBase}/stories?documentId=${encodeURIComponent(id)}`, {
+      method: "POST",
+      headers: { "Authorization": "Bearer owner", "Content-Type": "application/json" },
+      body: JSON.stringify({ fields }),
+    });
+    assert.equal(res.status, 200);
+  };
+
+  const tsNow = new Date(Date.now() - 5000).toISOString();
+  const baseStoryFields = (published) => ({
+    title: { stringValue: published ? "Published Tale" : "Draft Tale" },
+    category: { stringValue: "Mystery" },
+    language: { stringValue: "en" },
+    coverUrl: { stringValue: "https://raw.githubusercontent.com/Mina990/storymotion-cdn/main/c.jpg" },
+    manifestUrl: { stringValue: "https://raw.githubusercontent.com/Mina990/storymotion-cdn/main/m.json" },
+    version: { integerValue: "1" },
+    pageCount: { integerValue: "2" },
+    durationMs: { integerValue: "8000" },
+    isPublished: { booleanValue: published },
+    ratingSum: { integerValue: "0" },
+    ratingCount: { integerValue: "0" },
+    averageRating: { doubleValue: 0.0 },
+    createdAt: { timestampValue: tsNow },
+    updatedAt: { timestampValue: tsNow },
+  });
+
+  await seedStory("pub_1", baseStoryFields(true));
+  await seedStory("draft_1", baseStoryFields(false));
+  await seedStory("admin_rules_probe", { probe: { booleanValue: true } });
+
+  const adminJwt = makeEmulatorBearerJwt({
+    uid: AUTHORIZED_ADMIN_UID,
+    email: AUTHORIZED_ADMIN_EMAIL,
+    emailVerified: true,
+  });
+  const readerJwt = makeEmulatorBearerJwt({
+    uid: ALICE_UID,
+    email: "alice@example.com",
+    emailVerified: true,
+  });
+
+  // 1. Authorized publisher: listDocuments (GET /stories?pageSize=100) returns all 3 docs
+  const adminListRes = await fetch(`${docBase}/stories?pageSize=100`, {
+    headers: { "Authorization": `Bearer ${adminJwt}` },
+  });
+  assert.equal(adminListRes.status, 200);
+  const adminListJson = await adminListRes.json();
+  assert.equal((adminListJson.documents || []).length, 3);
+
+  // 2. Authorized publisher: unfiltered POST :runQuery returns all 3 docs (including draft & incomplete probe)
+  const adminQueryRes = await fetch(`${docBase}:runQuery`, {
+    method: "POST",
+    headers: { "Authorization": `Bearer ${adminJwt}`, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      structuredQuery: {
+        from: [{ collectionId: "stories" }],
+        orderBy: [{ field: { fieldPath: "__name__" }, direction: "ASCENDING" }],
+        limit: 100,
+      },
+    }),
+  });
+  assert.equal(adminQueryRes.status, 200);
+  const adminQueryDocs = (await adminQueryRes.json()).filter((x) => x.document);
+  assert.equal(adminQueryDocs.length, 3);
+
+  // 3. Ordinary reader: listDocuments and unfiltered runQuery are DENIED (403)
+  const readerListRes = await fetch(`${docBase}/stories?pageSize=100`, {
+    headers: { "Authorization": `Bearer ${readerJwt}` },
+  });
+  assert.equal(readerListRes.status, 403);
+
+  const readerUnfilteredRes = await fetch(`${docBase}:runQuery`, {
+    method: "POST",
+    headers: { "Authorization": `Bearer ${readerJwt}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ structuredQuery: { from: [{ collectionId: "stories" }], limit: 100 } }),
+  });
+  assert.equal(readerUnfilteredRes.status, 403);
+
+  // 4. Ordinary reader: filtered isPublished == true runQuery succeeds and returns ONLY pub_1
+  const readerPublishedRes = await fetch(`${docBase}:runQuery`, {
+    method: "POST",
+    headers: { "Authorization": `Bearer ${readerJwt}`, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      structuredQuery: {
+        from: [{ collectionId: "stories" }],
+        where: {
+          fieldFilter: {
+            field: { fieldPath: "isPublished" },
+            op: "EQUAL",
+            value: { booleanValue: true },
+          },
+        },
+        limit: 100,
+      },
+    }),
+  });
+  assert.equal(readerPublishedRes.status, 200);
+  const readerPublishedDocs = (await readerPublishedRes.json()).filter((x) => x.document);
+  assert.equal(readerPublishedDocs.length, 1);
+  assert.ok(readerPublishedDocs[0].document.name.endsWith("/stories/pub_1"));
 });
 

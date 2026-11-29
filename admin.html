@@ -80,6 +80,7 @@
     .badge.ok { background: rgba(63, 185, 80, 0.16); color: var(--ok); }
     .badge.err { background: rgba(248, 81, 73, 0.16); color: var(--err); }
     .badge.warn { background: rgba(210, 153, 34, 0.18); color: var(--warn); }
+    .badge.info { background: rgba(88, 166, 255, 0.18); color: var(--info); }
     .badge.gold { background: var(--gold-dim); color: var(--gold); }
 
     .notice-box {
@@ -167,6 +168,24 @@
     .page-audio-box {
       margin-top: 12px; padding: 12px; background: var(--card);
       border: 1px solid var(--border); border-radius: 10px;
+    }
+    .word-timing-bar {
+      margin-top: 8px; padding: 8px 10px; background: #0d1117;
+      border: 1px solid #21262d; border-radius: 8px;
+      display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between;
+    }
+    .word-timing-editor {
+      margin-top: 8px; padding: 10px; background: #06080b;
+      border: 1px solid #30363d; border-radius: 8px; display: none;
+      max-height: 260px; overflow-y: auto;
+    }
+    .word-timing-row {
+      display: grid; grid-template-columns: 34px 1.2fr 92px 92px auto; gap: 6px;
+      align-items: center; padding: 4px 0; border-bottom: 1px solid #161b22; font-size: 12px;
+    }
+    .word-tapper-box {
+      margin-top: 8px; padding: 10px; background: rgba(255, 213, 79, 0.08);
+      border: 1px solid rgba(255, 213, 79, 0.4); border-radius: 8px; display: none;
     }
     .story-item, .sfx-row {
       display: flex; justify-content: space-between; align-items: center;
@@ -453,13 +472,18 @@
   <!-- 5. Story Pages -->
   <div class="card">
     <h2>
-      <span>5. صفحات القصة والتزامن الزمني</span>
+      <span>5. صفحات القصة والتزامن الزمني للكلمات</span>
       <div class="row">
         <button type="button" class="secondary tiny" onclick="addPage()">+ إضافة صفحة</button>
+        <button type="button" class="secondary tiny" onclick="document.getElementById('globalWordTimingFile').click()">📥 استيراد توقيت الكلمات (JSON)</button>
+        <input type="file" id="globalWordTimingFile" accept=".json,application/json" style="display:none;" onchange="importGlobalWordTimingFile(this.files[0]); this.value='';" />
         <button type="button" class="secondary tiny" onclick="previewJson()">فحص ومعاينة manifest.json (Schema v2)</button>
       </div>
     </h2>
-    <div id="pagesContainer"></div>
+    <div id="storyTimingGateBanner" class="notice-box warn">
+      ⏱️ حالة توقيت الكلمات: التوقيت التقديري (المعتمد على طول النص) للمعاينة فقط ولا يصلح للنشر النهائي. استورد توقيتاً محاذياً أو اضبط/اعتمد كلمات كل صفحة قبل النشر.
+    </div>
+    <div id="pagesContainer" style="margin-top:12px;"></div>
     <div id="schemaValidationStatus" class="notice-box" style="display:none;"></div>
     <pre id="jsonPreview" class="mono-ltr" style="display:none;background:#010409;padding:12px;border-radius:10px;max-height:260px;overflow:auto;"></pre>
   </div>
@@ -510,11 +534,25 @@
 
 <script type="module">
   import { initializeApp, getApps } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
-  import { getAuth, signInWithPopup, signOut, GoogleAuthProvider, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
+  import { getAuth, signInWithPopup, signOut, GoogleAuthProvider, onAuthStateChanged, getIdTokenResult } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
 
+  // === STUDIO_CORE_START ===
   const EXPECTED_PROJECT_ID = "storymotion-1d8cb";
   const NAMED_DATABASE_ID = "ai-studio-android-storymot-65b8753a-4916-4fea-ac52-592a6599b2c3";
+  const AUTHORIZED_PUBLISHER_UID = "PHA14vbeWyQHeUWPArrnNoDTBYq1";
   const AUTHORIZED_PUBLISHER_EMAIL = "dr.developer.90@gmail.com";
+
+  const STORY_CLASSIFICATION = Object.freeze({
+    VALID_V2: "valid_v2",
+    LEGACY_V1: "legacy_v1",
+    INCOMPLETE: "incomplete"
+  });
+
+  const TIMING_STATUS = Object.freeze({
+    ESTIMATED: "estimated",
+    IMPORTED: "imported",
+    APPROVED: "approved"
+  });
 
   const SLUG_RE = /^[a-z0-9]+(?:_[a-z0-9]+)*$/;
   const SFX_ID_RE = /^[a-z0-9_\-]+$/;
@@ -523,6 +561,1595 @@
   const NARRATION_EXT_RE = /\.(mp3|m4a|ogg|aac)$/i;
   const SFX_EXT_RE = /\.(mp3|ogg|wav|m4a)$/i;
   const IMAGE_EXT_RE = /\.(webp|png|jpg|jpeg)$/i;
+
+  function sanitizeLogText(msg) {
+    return String(msg || "")
+      .replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, "Bearer [REDACTED]")
+      .replace(/github_pat_[A-Za-z0-9_]+/g, "[REDACTED_PAT]")
+      .replace(/gh[pousr]_[A-Za-z0-9_]+/g, "[REDACTED_PAT]");
+  }
+
+  function safeUrlOrEmpty(raw) {
+    if (!raw || typeof raw !== "string") return "";
+    const trimmed = raw.trim();
+    if (trimmed.startsWith("https://") || trimmed.startsWith("blob:")) return trimmed;
+    return "";
+  }
+
+  function firestoreBaseUrl({ projectId = EXPECTED_PROJECT_ID, databaseId = NAMED_DATABASE_ID, apiOrigin = "https://firestore.googleapis.com" } = {}) {
+    if (!projectId) throw new Error("Firebase غير مفعل.");
+    const cleanOrigin = apiOrigin.replace(/\/+$/, "");
+    return `${cleanOrigin}/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents`;
+  }
+
+  function decodeFirestoreValue(val) {
+    if (!val || typeof val !== "object") return undefined;
+    if ("stringValue" in val) return val.stringValue;
+    if ("integerValue" in val) return parseInt(val.integerValue, 10);
+    if ("doubleValue" in val) return Number(val.doubleValue);
+    if ("booleanValue" in val) return Boolean(val.booleanValue);
+    if ("timestampValue" in val) return val.timestampValue;
+    if ("nullValue" in val) return null;
+    if ("arrayValue" in val) return (val.arrayValue.values || []).map(decodeFirestoreValue);
+    if ("mapValue" in val) {
+      const out = {};
+      for (const [k, v] of Object.entries(val.mapValue.fields || {})) {
+        out[k] = decodeFirestoreValue(v);
+      }
+      return out;
+    }
+    return undefined;
+  }
+
+  function decodeFirestoreDoc(docJson) {
+    const id = docJson.name.split("/").pop();
+    const fields = {};
+    for (const [k, v] of Object.entries(docJson.fields || {})) {
+      fields[k] = decodeFirestoreValue(v);
+    }
+    return { id, name: docJson.name, fields };
+  }
+
+  function encodeFirestoreValue(val) {
+    if (val === null || val === undefined) return { nullValue: null };
+    if (typeof val === "boolean") return { booleanValue: val };
+    if (typeof val === "number") {
+      return Number.isInteger(val) ? { integerValue: String(val) } : { doubleValue: val };
+    }
+    return { stringValue: String(val) };
+  }
+
+  function isLegacySnakeCaseStory(fields) {
+    return Boolean(
+      fields &&
+      ("cover_url" in fields || "audio_url" in fields || "json_url" in fields || "page_count" in fields || "created_at" in fields || "updated_at" in fields)
+    );
+  }
+
+  function decodeJwtClaimsSafe(idToken) {
+    try {
+      if (typeof idToken !== "string") return null;
+      const parts = idToken.split(".");
+      if (parts.length < 2 || !parts[1]) return null;
+      const b64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+      const padded = b64 + "=".repeat((4 - (b64.length % 4)) % 4);
+      const jsonStr = typeof atob === "function"
+        ? decodeURIComponent(escape(atob(padded)))
+        : Buffer.from(padded, "base64").toString("utf8");
+      const parsed = JSON.parse(jsonStr);
+      return parsed && typeof parsed === "object" ? parsed : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function classifyStoryCatalogDoc(docItem) {
+    const id = docItem?.id || "";
+    const f = docItem?.fields && typeof docItem.fields === "object" ? docItem.fields : {};
+    const diagnostics = [];
+
+    if (isLegacySnakeCaseStory(f)) {
+      if (typeof f.title !== "string" || f.title.trim().length === 0) diagnostics.push("missing legacy title");
+      if (!safeUrlOrEmpty(f.json_url).startsWith("https://")) diagnostics.push("invalid/missing https json_url");
+      if (!safeUrlOrEmpty(f.cover_url).startsWith("https://") && !safeUrlOrEmpty(f.audio_url).startsWith("https://")) {
+        diagnostics.push("missing https cover_url/audio_url");
+      }
+      if (diagnostics.length === 0) {
+        return {
+          classification: STORY_CLASSIFICATION.LEGACY_V1,
+          valid: false,
+          isLegacy: true,
+          isIncomplete: false,
+          isProbeOrTest: false,
+          diagnostics: []
+        };
+      }
+      return {
+        classification: STORY_CLASSIFICATION.INCOMPLETE,
+        valid: false,
+        isLegacy: false,
+        isIncomplete: true,
+        isProbeOrTest: /probe|test/i.test(id),
+        diagnostics
+      };
+    }
+
+    const isHttps = (v) => typeof v === "string" && v.length >= 8 && v.length <= 500 && v.startsWith("https://");
+    if (typeof f.title !== "string" || f.title.trim().length === 0 || f.title.length > 120) diagnostics.push("invalid/missing title");
+    if (typeof f.category !== "string" || f.category.trim().length === 0 || f.category.length > 50) diagnostics.push("invalid/missing category");
+    if (!["en", "ar"].includes(f.language)) diagnostics.push("invalid/missing language");
+    if (!isHttps(f.coverUrl)) diagnostics.push("invalid/missing https coverUrl");
+    if (!isHttps(f.manifestUrl)) diagnostics.push("invalid/missing https manifestUrl");
+    if (!Number.isInteger(f.version) || f.version < 1) diagnostics.push("invalid/missing version");
+    if (!Number.isInteger(f.pageCount) || f.pageCount < 1) diagnostics.push("invalid/missing pageCount");
+    if (!Number.isInteger(f.durationMs) || f.durationMs < 1) diagnostics.push("invalid/missing durationMs");
+    if (typeof f.isPublished !== "boolean") diagnostics.push("invalid/missing isPublished");
+    if (!Number.isInteger(f.ratingSum) || f.ratingSum < 0) diagnostics.push("invalid/missing ratingSum");
+    if (!Number.isInteger(f.ratingCount) || f.ratingCount < 0) diagnostics.push("invalid/missing ratingCount");
+    if (typeof f.averageRating !== "number" || Number.isNaN(f.averageRating) || f.averageRating < 0 || f.averageRating > 10) diagnostics.push("invalid/missing averageRating");
+    if (typeof f.createdAt !== "string" || !f.createdAt) diagnostics.push("missing createdAt");
+    if (typeof f.updatedAt !== "string" || !f.updatedAt) diagnostics.push("missing updatedAt");
+
+    if (diagnostics.length === 0) {
+      return {
+        classification: STORY_CLASSIFICATION.VALID_V2,
+        valid: true,
+        isLegacy: false,
+        isIncomplete: false,
+        isProbeOrTest: false,
+        diagnostics: []
+      };
+    }
+
+    const keys = Object.keys(f);
+    const isProbeOrTest = /probe|test/i.test(id) || keys.length <= 2;
+    return {
+      classification: STORY_CLASSIFICATION.INCOMPLETE,
+      valid: false,
+      isLegacy: false,
+      isIncomplete: true,
+      isProbeOrTest,
+      diagnostics
+    };
+  }
+
+  async function sha256HexBytes(bytes) {
+    const buf = bytes instanceof Blob
+      ? await bytes.arrayBuffer()
+      : bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+    const digest = await crypto.subtle.digest("SHA-256", buf);
+    return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  }
+
+  async function computeGitBlobSha1(bytes) {
+    const header = new TextEncoder().encode(`blob ${bytes.byteLength}\0`);
+    const combined = new Uint8Array(header.length + bytes.byteLength);
+    combined.set(header, 0);
+    combined.set(bytes, header.length);
+    const digest = await crypto.subtle.digest("SHA-1", combined);
+    return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  }
+
+  function uint8ToBase64(bytes) {
+    let binary = "";
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+    }
+    return btoa(binary);
+  }
+
+  function base64ToUint8(b64) {
+    const cleaned = String(b64 || "").replace(/\s+/g, "");
+    const bin = atob(cleaned);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  function parseWordsWithSfx(rawText) {
+    const normalized = String(rawText || "").replace(/\[sfx:([a-zA-Z0-9_\-]+)\]\s*/gi, "[sfx:$1]");
+    const rawTokens = normalized.split(/\s+/).filter(Boolean);
+    const result = [];
+    let pendingSfx = null;
+
+    for (const tok of rawTokens) {
+      const soloTag = tok.match(/^\[sfx:([a-zA-Z0-9_\-]+)\]$/i);
+      if (soloTag) { pendingSfx = soloTag[1].toLowerCase(); continue; }
+      const attachedTag = tok.match(/^\[sfx:([a-zA-Z0-9_\-]+)\](.+)$/i);
+      if (attachedTag) {
+        const cleaned = attachedTag[2].replace(/\[.*?\]/g, "");
+        if (cleaned) result.push({ text: cleaned, sfx: attachedTag[1].toLowerCase() });
+        pendingSfx = null;
+      } else {
+        const cleaned = tok.replace(/\[.*?\]/g, "");
+        if (cleaned) result.push({ text: cleaned, sfx: pendingSfx });
+        pendingSfx = null;
+      }
+    }
+    return result;
+  }
+
+  function computeWeightedWords(parsedWords, pageStart, pageEnd) {
+    const pageDuration = Math.max(pageEnd - pageStart, 400);
+    if (parsedWords.length === 0) return [];
+
+    const weights = parsedWords.map((w) => {
+      const lettersCount = w.text.replace(/[^\p{L}\p{N}]/gu, "").length;
+      let weight = Math.max(2.2, lettersCount);
+      if (/(\.\.\.|—|–)/.test(w.text)) weight += 5.5;
+      else if (/[.!?؟]$/.test(w.text)) weight += 4.2;
+      else if (/[,;:،؛]$/.test(w.text)) weight += 2.4;
+      return weight;
+    });
+
+    const totalWeight = weights.reduce((a, b) => a + b, 0);
+    let cursor = pageStart;
+
+    return parsedWords.map((w, idx) => {
+      const dur = (weights[idx] / totalWeight) * pageDuration;
+      const wStart = idx === 0 ? pageStart : Math.round(cursor);
+      const wEnd = idx === parsedWords.length - 1
+        ? pageEnd
+        : Math.max(wStart + 40, Math.min(pageEnd - (parsedWords.length - 1 - idx) * 40, Math.round(cursor + dur)));
+      cursor = wEnd;
+      return { text: w.text, startMs: wStart, endMs: wEnd, sfxId: w.sfx || null };
+    });
+  }
+
+  function applyImportedWordTimings(parsedWords, pageStartMs, pageEndMs, importedItems) {
+    const errors = [];
+    if (!Array.isArray(parsedWords) || parsedWords.length === 0) {
+      return { ok: false, errors: ["الصفحة لا تحتوي على كلمات نصية."] };
+    }
+    if (!Array.isArray(importedItems) || importedItems.length !== parsedWords.length) {
+      return {
+        ok: false,
+        errors: [`عدد الكلمات المستوردة (${Array.isArray(importedItems) ? importedItems.length : 0}) لا يطابق كلمات الصفحة (${parsedWords.length}).`]
+      };
+    }
+
+    const words = [];
+    let prevEnd = pageStartMs;
+    for (let i = 0; i < parsedWords.length; i++) {
+      const expected = parsedWords[i];
+      const item = importedItems[i];
+      const itemText = typeof item?.text === "string" ? item.text.trim() : "";
+      if (itemText !== expected.text.trim()) {
+        errors.push(`كلمة #${i + 1}: متوقع "${expected.text}" ولكن المستورد "${itemText}".`);
+      }
+      const startMs = Math.round(Number(item?.startMs));
+      const endMs = Math.round(Number(item?.endMs));
+      if (!Number.isInteger(startMs) || !Number.isInteger(endMs)) {
+        errors.push(`كلمة #${i + 1} ("${expected.text}"): startMs/endMs غير رقمي.`);
+      } else {
+        if (startMs < pageStartMs || endMs > pageEndMs) {
+          errors.push(`كلمة #${i + 1} (${startMs}..${endMs}) خارج حدود الصفحة [${pageStartMs}..${pageEndMs}].`);
+        }
+        if (endMs <= startMs) {
+          errors.push(`كلمة #${i + 1}: endMs (${endMs}) يجب أن يكون أكبر من startMs (${startMs}).`);
+        }
+        if (startMs < prevEnd) {
+          errors.push(`كلمة #${i + 1}: تتداخل زمنياً مع الكلمة السابقة (${startMs} < ${prevEnd}).`);
+        }
+        prevEnd = endMs;
+      }
+      words.push({
+        text: expected.text,
+        startMs,
+        endMs,
+        ...(expected.sfx ? { sfxId: expected.sfx } : {})
+      });
+    }
+
+    return errors.length === 0
+      ? { ok: true, words, timingStatus: TIMING_STATUS.IMPORTED, errors: [] }
+      : { ok: false, words: [], timingStatus: TIMING_STATUS.ESTIMATED, errors };
+  }
+
+  function validatePublicationTimingGate({ pageTimingReport, needsTimingReview = false }) {
+    const errors = [];
+    if (needsTimingReview) {
+      errors.push("تم تعديل الصوت الرئيسي أو دمجه: يجب مراجعة حدود الصفحات والكلمات وتأكيد المزامنة قبل النشر.");
+    }
+    if (!Array.isArray(pageTimingReport) || pageTimingReport.length === 0) {
+      errors.push("يجب وجود صفحة واحدة على الأقل بتوقيت كلمات معتمد.");
+      return errors;
+    }
+    const unverified = pageTimingReport.filter(
+      (p) => p.timingStatus !== TIMING_STATUS.IMPORTED && p.timingStatus !== TIMING_STATUS.APPROVED
+    );
+    if (unverified.length > 0) {
+      const pageList = unverified.map((p) => `الصفحة ${p.pageNumber}`).join("، ");
+      errors.push(`توقيت الكلمات في (${pageList}) ما زال "تقديرياً (Estimated)" للمعاينة فقط. استورد توقيتاً محاذياً (Imported) أو اضبط الكلمات واعتمدها يدوياً (Approved) قبل النشر.`);
+    }
+    return errors;
+  }
+
+  function validateManifestV2(manifest, durationToleranceMs = 1500) {
+    const errors = [];
+    if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
+      return ["Manifest must be a JSON object."];
+    }
+    if (manifest.schemaVersion !== 2) errors.push(`schemaVersion must be 2 (got ${manifest.schemaVersion}).`);
+    if (typeof manifest.storyId !== "string" || !SLUG_RE.test(manifest.storyId) || manifest.storyId.length < 2 || manifest.storyId.length > 64) {
+      errors.push("storyId must be a lowercase snake_case slug (2-64 chars).");
+    }
+    if (!Number.isInteger(manifest.version) || manifest.version < 1) errors.push("version must be an integer >= 1.");
+    if (typeof manifest.title !== "string" || manifest.title.trim().length === 0 || manifest.title.length > 120) {
+      errors.push("title must be a non-empty string up to 120 chars.");
+    }
+    if (!["en", "ar"].includes(manifest.language)) errors.push(`language must be 'en' or 'ar' (got ${manifest.language}).`);
+    if (!Number.isInteger(manifest.totalDurationMs) || manifest.totalDurationMs <= 0) {
+      errors.push("totalDurationMs must be a positive integer.");
+    }
+
+    const n = manifest.narration;
+    if (!n || typeof n !== "object") errors.push("narration object is required.");
+    else {
+      if (typeof n.file !== "string" || !RELATIVE_SAFE_RE.test(n.file) || !NARRATION_EXT_RE.test(n.file)) {
+        errors.push("narration.file must be a safe relative audio path (.mp3, .m4a, .ogg, .aac).");
+      }
+      if (!SHA256_RE.test(n.sha256 || "")) errors.push("narration.sha256 must be 64 lowercase hex chars.");
+      if (!Number.isInteger(n.sizeBytes) || n.sizeBytes <= 0) errors.push("narration.sizeBytes must be > 0.");
+    }
+
+    const c = manifest.cover;
+    if (!c || typeof c !== "object") errors.push("cover object is required.");
+    else {
+      if (typeof c.file !== "string" || !RELATIVE_SAFE_RE.test(c.file) || !IMAGE_EXT_RE.test(c.file)) {
+        errors.push("cover.file must be a safe relative image path (.webp, .png, .jpg, .jpeg).");
+      }
+      if (!SHA256_RE.test(c.sha256 || "")) errors.push("cover.sha256 must be 64 lowercase hex chars.");
+      if (!Number.isInteger(c.sizeBytes) || c.sizeBytes <= 0) errors.push("cover.sizeBytes must be > 0.");
+      if (!Number.isInteger(c.width) || c.width < 100 || !Number.isInteger(c.height) || c.height < 100) {
+        errors.push("cover width and height must be integers >= 100.");
+      }
+    }
+
+    if (!Array.isArray(manifest.pages) || manifest.pages.length === 0) {
+      errors.push("pages must be a non-empty array.");
+    } else {
+      let prevPageEnd = 0;
+      manifest.pages.forEach((page, idx) => {
+        const expectedNum = idx + 1;
+        if (page.pageNumber !== expectedNum) errors.push(`Page ${idx} must have pageNumber ${expectedNum}.`);
+        if (!Number.isInteger(page.startTimeMs) || page.startTimeMs < 0) errors.push(`Page ${expectedNum}: invalid startTimeMs.`);
+        if (!Number.isInteger(page.endTimeMs) || page.endTimeMs <= page.startTimeMs) errors.push(`Page ${expectedNum}: endTimeMs must be > startTimeMs.`);
+        if (idx > 0 && page.startTimeMs < prevPageEnd) errors.push(`Page ${expectedNum}: overlaps previous page.`);
+        prevPageEnd = page.endTimeMs;
+
+        if (typeof page.primaryImage !== "string" || !RELATIVE_SAFE_RE.test(page.primaryImage) || !page.primaryImage.startsWith("images/") || !IMAGE_EXT_RE.test(page.primaryImage)) {
+          errors.push(`Page ${expectedNum}: primaryImage must be images/*.webp|png|jpg|jpeg.`);
+        }
+        if (page.secondaryImage !== undefined && (typeof page.secondaryImage !== "string" || !RELATIVE_SAFE_RE.test(page.secondaryImage) || !page.secondaryImage.startsWith("images/") || !IMAGE_EXT_RE.test(page.secondaryImage))) {
+          errors.push(`Page ${expectedNum}: secondaryImage invalid.`);
+        }
+        if (page.swapAtMs !== undefined) {
+          if (!page.secondaryImage) errors.push(`Page ${expectedNum}: swapAtMs requires secondaryImage.`);
+          if (!Number.isInteger(page.swapAtMs) || page.swapAtMs < page.startTimeMs || page.swapAtMs > page.endTimeMs) {
+            errors.push(`Page ${expectedNum}: swapAtMs out of page bounds.`);
+          }
+        }
+        if (!Array.isArray(page.words) || page.words.length === 0) {
+          errors.push(`Page ${expectedNum}: words must be non-empty.`);
+        } else {
+          let prevWordEnd = page.startTimeMs;
+          page.words.forEach((w, wIdx) => {
+            if (typeof w.text !== "string" || !w.text.trim()) errors.push(`Page ${expectedNum} word ${wIdx}: empty text.`);
+            if (!Number.isInteger(w.startMs) || w.startMs < page.startTimeMs || !Number.isInteger(w.endMs) || w.endMs <= w.startMs || w.endMs > page.endTimeMs) {
+              errors.push(`Page ${expectedNum} word ${wIdx}: invalid word timing.`);
+            }
+            if (w.startMs < prevWordEnd) errors.push(`Page ${expectedNum} word ${wIdx}: overlaps previous word.`);
+            prevWordEnd = w.endMs;
+            if (w.sfx !== undefined) {
+              if (!SFX_ID_RE.test(w.sfx.id || "") || !RELATIVE_SAFE_RE.test(w.sfx.file || "") || !w.sfx.file.startsWith("sfx/") || !SFX_EXT_RE.test(w.sfx.file) || !SHA256_RE.test(w.sfx.sha256 || "")) {
+                errors.push(`Page ${expectedNum} word ${wIdx}: invalid sfx descriptor.`);
+              }
+            }
+          });
+        }
+      });
+
+      const lastPageEnd = manifest.pages[manifest.pages.length - 1]?.endTimeMs;
+      if (Number.isInteger(manifest.totalDurationMs) && Number.isInteger(lastPageEnd) && Math.abs(manifest.totalDurationMs - lastPageEnd) > durationToleranceMs) {
+        errors.push(`totalDurationMs (${manifest.totalDurationMs}) diverges from last page endTimeMs (${lastPageEnd}).`);
+      }
+    }
+    return errors;
+  }
+
+  async function resolveSfxAssetsForBuild({
+    uniqueSfxIds,
+    customSfxFiles,
+    remoteSfxMeta,
+    switchedToSynthIds = new Set(),
+    previousManifest = null,
+    renderSynthFn
+  }) {
+    const sfxDescriptors = new Map();
+    const sfxFilesToStage = [];
+
+    for (const sfxId of uniqueSfxIds) {
+      const custom = customSfxFiles?.get(sfxId);
+      const preservedRemote = remoteSfxMeta?.get(sfxId);
+      const prevSfx = (previousManifest?.pages || [])
+        .flatMap((p) => p.words || [])
+        .map((w) => w.sfx)
+        .find((s) => s && s.id === sfxId);
+
+      if (custom) {
+        const rel = `sfx/${sfxId}.${custom.ext}`;
+        sfxDescriptors.set(sfxId, { id: sfxId, file: rel, sha256: custom.sha256 });
+        sfxFilesToStage.push({
+          bundleRelPath: rel,
+          bytes: custom.bytes,
+          sha256: custom.sha256,
+          previousRelPath: prevSfx && prevSfx.sha256 === custom.sha256 ? prevSfx.file : undefined
+        });
+      } else if (preservedRemote && !switchedToSynthIds.has(sfxId)) {
+        sfxDescriptors.set(sfxId, { id: sfxId, file: preservedRemote.file, sha256: preservedRemote.sha256 });
+        sfxFilesToStage.push({
+          bundleRelPath: preservedRemote.file,
+          previousRelPath: preservedRemote.file,
+          expectedSha256: preservedRemote.sha256,
+          remoteUrl: preservedRemote.remoteUrl,
+          requiresRemotePreservation: true
+        });
+      } else {
+        if (!renderSynthFn) {
+          throw new Error(`تعذر توليد المؤثر الصوتي [${sfxId}] لعدم توفر محرك الصوت.`);
+        }
+        const rendered = await renderSynthFn(sfxId);
+        const rel = `sfx/${sfxId}.wav`;
+        sfxDescriptors.set(sfxId, { id: sfxId, file: rel, sha256: rendered.sha256 });
+        sfxFilesToStage.push({
+          bundleRelPath: rel,
+          bytes: rendered.bytes,
+          sha256: rendered.sha256,
+          previousRelPath: prevSfx && prevSfx.sha256 === rendered.sha256 ? prevSfx.file : undefined
+        });
+      }
+    }
+
+    return { sfxDescriptors, sfxFilesToStage };
+  }
+
+  async function firestoreRestRequest({
+    operation,
+    path,
+    method = "GET",
+    body = null,
+    fetchImpl = fetch,
+    authObj = null,
+    projectId = EXPECTED_PROJECT_ID,
+    databaseId = NAMED_DATABASE_ID,
+    apiOrigin = "https://firestore.googleapis.com",
+    logFn = () => {}
+  }) {
+    if (!authObj?.currentUser) throw new Error("المستخدم غير مسجل الدخول.");
+    const idToken = await authObj.currentUser.getIdToken();
+    const url = path.startsWith("https://") || path.startsWith("http://")
+      ? path
+      : `${firestoreBaseUrl({ projectId, databaseId, apiOrigin })}${path.startsWith("/") || path.startsWith(":") ? "" : "/"}${path}`;
+
+    const res = await fetchImpl(url, {
+      method,
+      headers: {
+        "Authorization": `Bearer ${idToken}`,
+        "Content-Type": "application/json"
+      },
+      body: body ? JSON.stringify(body) : undefined
+    });
+
+    const text = await res.text();
+    let parsed = null;
+    try { parsed = text ? JSON.parse(text) : null; } catch (_) {}
+
+    if (!res.ok) {
+      const fbErr = parsed?.error || {};
+      const statusCode = fbErr.status || `HTTP_${res.status}`;
+      const message = fbErr.message || text || `HTTP ${res.status}`;
+      const category = statusCode === "PERMISSION_DENIED"
+        ? "Authorization / Security Rules Rejection"
+        : statusCode === "INVALID_ARGUMENT"
+          ? "Invalid Payload / Schema Mismatch"
+          : statusCode === "NOT_FOUND"
+            ? "Document / Database Not Found"
+            : statusCode === "FAILED_PRECONDITION" || statusCode === "ALREADY_EXISTS"
+              ? "Document Precondition Conflict"
+              : "Firestore REST Error";
+
+      logFn(`❌ [${category}] op=${operation} | project=${projectId} | db=${databaseId} | path=${path} | user=${authObj.currentUser.email || "none"} (verified=${authObj.currentUser.emailVerified}) | code=${statusCode} | msg=${message}`);
+      const err = new Error(`${statusCode}: ${message}`);
+      err.httpStatus = res.status;
+      err.firestoreStatus = statusCode;
+      err.category = category;
+      throw err;
+    }
+
+    return parsed;
+  }
+
+  async function verifyAdminAccessCore({
+    user,
+    fetchImpl = fetch,
+    authObj = null,
+    projectId = EXPECTED_PROJECT_ID,
+    databaseId = NAMED_DATABASE_ID,
+    apiOrigin = "https://firestore.googleapis.com",
+    logFn = () => {},
+    getIdTokenResultFn = null
+  }) {
+    if (!user) {
+      return { ok: false, reason: "not_signed_in", title: "غير مسجل", details: "" };
+    }
+
+    const uid = user.uid || "";
+    const authEmail = user.email || "";
+    const authVerified = user.emailVerified === true;
+
+    if (uid !== AUTHORIZED_PUBLISHER_UID) {
+      logFn(`❌ [Authorization] op=VERIFY_ADMIN | db=${databaseId} | uid=${uid} | reason=uid_mismatch`);
+      return {
+        ok: false,
+        reason: "unauthorized_uid",
+        title: "رفض صلاحية الناشر (UID غير مطابق)",
+        details: `معرّف المستخدم الحالي (${uid || "unknown"}) غير مطابق لمعرّف الناشر الوحيد المعتمد (${AUTHORIZED_PUBLISHER_UID}).`
+      };
+    }
+
+    if (authEmail !== AUTHORIZED_PUBLISHER_EMAIL || !authVerified) {
+      logFn(`❌ [Authorization] op=VERIFY_ADMIN | db=${databaseId} | uid=${uid} | email=${authEmail} | emailVerified=${authVerified}`);
+      return {
+        ok: false,
+        reason: !authVerified ? "unverified_email" : "unauthorized_email",
+        title: "رفض صلاحية الناشر",
+        details: `الحساب الحالي (${authEmail || "unknown"}, emailVerified=${authVerified}) غير مطابق للناشر الوحيد المعتمد (${AUTHORIZED_PUBLISHER_EMAIL}).`
+      };
+    }
+
+    // Verify actual ID token claims (never log or return the raw token)
+    let claims = null;
+    try {
+      if (typeof getIdTokenResultFn === "function") {
+        const res = await getIdTokenResultFn(user, true);
+        claims = res?.claims || null;
+      } else if (typeof user.getIdTokenResult === "function") {
+        const res = await user.getIdTokenResult(true);
+        claims = res?.claims || null;
+      } else if (typeof user.getIdToken === "function") {
+        const rawTok = await user.getIdToken(true);
+        claims = decodeJwtClaimsSafe(rawTok);
+      }
+    } catch (tokErr) {
+      logFn(`❌ [Authorization] op=VERIFY_ADMIN_TOKEN | db=${databaseId} | uid=${uid} | msg=${tokErr.message}`);
+      return {
+        ok: false,
+        reason: "token_refresh_failed",
+        title: "تعذر تحديث رمز المصادقة",
+        details: `فشل قراءة claims الخاصة برمز الدخول: ${tokErr.message}`
+      };
+    }
+
+    const claimUid = claims?.user_id || claims?.sub || uid;
+    const claimEmail = typeof claims?.email === "string" ? claims.email : "";
+    const claimVerified = claims?.email_verified === true;
+
+    if (claimUid !== AUTHORIZED_PUBLISHER_UID || claimEmail !== AUTHORIZED_PUBLISHER_EMAIL || !claimVerified) {
+      logFn(`❌ [Authorization] op=VERIFY_ADMIN_CLAIMS | db=${databaseId} | uid=${uid} | claimEmail=${claimEmail} | claimVerified=${claimVerified}`);
+      return {
+        ok: false,
+        reason: "token_claim_mismatch",
+        title: "عدم تطابق claims في رمز الدخول",
+        details: `Token claims لا تطابق الناشر المعتمد (claimUid=${claimUid}, token.email=${claimEmail || "missing"}, token.email_verified=${claimVerified}).`
+      };
+    }
+
+    // Optional operational/diagnostic check of /admins/{uid} (never blocks or grants authority)
+    let allowlistStatus = "unchecked";
+    let allowlistNote = "";
+    try {
+      const adminDoc = await firestoreRestRequest({
+        operation: "GET_ADMIN_ALLOWLIST_DIAGNOSTIC",
+        path: `/admins/${encodeURIComponent(uid)}`,
+        method: "GET",
+        fetchImpl,
+        authObj: authObj || { currentUser: user },
+        projectId,
+        databaseId,
+        apiOrigin,
+        logFn
+      });
+      const decoded = decodeFirestoreDoc(adminDoc);
+      const docEmail = typeof decoded.fields.email === "string" ? decoded.fields.email : "";
+      if (docEmail === AUTHORIZED_PUBLISHER_EMAIL) {
+        allowlistStatus = "verified";
+        allowlistNote = `/admins/${uid} متطابق`;
+      } else {
+        allowlistStatus = "mismatch";
+        allowlistNote = `ملاحظة تشخيصية: /admins/${uid} يحتوي email="${docEmail}" بدلاً من ${AUTHORIZED_PUBLISHER_EMAIL}`;
+        logFn(`⚠️ [Diagnostic] ${allowlistNote}`);
+      }
+    } catch (e) {
+      allowlistStatus = e.httpStatus === 404 ? "missing" : "error";
+      allowlistNote = `ملاحظة تشخيصية (غير مانعة): تعذر قراءة /admins/${uid} (${e.firestoreStatus || e.message})`;
+      logFn(`⚠️ [Diagnostic] ${allowlistNote}`);
+    }
+
+    logFn(`✓ تم التحقق من الناشر الوحيد (UID=${uid}, email=${claimEmail}, email_verified=true) في القاعدة ${databaseId} [${allowlistStatus}]`);
+    return {
+      ok: true,
+      uid,
+      email: claimEmail,
+      allowlistStatus,
+      allowlistNote,
+      title: "✓ تم التحقق من صلاحية الناشر الوحيد",
+      details: `UID: ${uid} | Email: ${claimEmail} (email_verified=true) | Database: ${databaseId} | ${allowlistNote}`
+    };
+  }
+
+  async function runStoriesStructuredQueryPage({
+    operation,
+    where = null,
+    limit = 100,
+    startAfterDocName = null,
+    orderByName = true,
+    fetchImpl = fetch,
+    authObj = null,
+    projectId = EXPECTED_PROJECT_ID,
+    databaseId = NAMED_DATABASE_ID,
+    apiOrigin = "https://firestore.googleapis.com",
+    logFn = () => {}
+  }) {
+    const structuredQuery = {
+      from: [{ collectionId: "stories" }],
+      limit
+    };
+    if (where) structuredQuery.where = where;
+    if (orderByName) {
+      structuredQuery.orderBy = [{ field: { fieldPath: "__name__" }, direction: "ASCENDING" }];
+    }
+    if (startAfterDocName) {
+      structuredQuery.startAt = {
+        values: [{ referenceValue: startAfterDocName }],
+        before: false
+      };
+    }
+    const queryResult = await firestoreRestRequest({
+      operation,
+      path: ":runQuery",
+      method: "POST",
+      body: { structuredQuery },
+      fetchImpl,
+      authObj,
+      projectId,
+      databaseId,
+      apiOrigin,
+      logFn
+    });
+    if (!Array.isArray(queryResult)) {
+      throw new Error(`Unexpected Firestore response for ${operation}: runQuery did not return an array.`);
+    }
+    const docs = [];
+    const malformedEntries = [];
+    for (let i = 0; i < queryResult.length; i++) {
+      const item = queryResult[i];
+      if (!item || typeof item !== "object") {
+        malformedEntries.push(`item[${i}] is not an object`);
+        continue;
+      }
+      if (item.document) {
+        if (typeof item.document.name === "string" && item.document.name.includes("/documents/stories/")) {
+          docs.push(decodeFirestoreDoc(item.document));
+        } else {
+          malformedEntries.push(`item[${i}] missing valid document.name`);
+        }
+      } else if (
+        item.readTime === undefined &&
+        item.skippedResults === undefined &&
+        item.transaction === undefined &&
+        item.done === undefined
+      ) {
+        malformedEntries.push(`item[${i}] unrecognized runQuery entry keys=${Object.keys(item).join(",")}`);
+      }
+    }
+    return { docs, malformedEntries };
+  }
+
+  async function loadCatalogStoriesCore({
+    fetchImpl = fetch,
+    authObj = null,
+    projectId = EXPECTED_PROJECT_ID,
+    databaseId = NAMED_DATABASE_ID,
+    apiOrigin = "https://firestore.googleapis.com",
+    pageSize = 100,
+    maxPages = 20,
+    logFn = () => {}
+  }) {
+    if (!authObj?.currentUser) throw new Error("المستخدم غير مسجل الدخول.");
+
+    async function fetchAllPages({ operation, where, orderByName }) {
+      const allDocs = [];
+      const malformedEntries = [];
+      let cursorName = null;
+      for (let page = 0; page < maxPages; page++) {
+        const res = await runStoriesStructuredQueryPage({
+          operation,
+          where,
+          limit: pageSize,
+          startAfterDocName: cursorName,
+          orderByName,
+          fetchImpl,
+          authObj,
+          projectId,
+          databaseId,
+          apiOrigin,
+          logFn
+        });
+        allDocs.push(...res.docs);
+        malformedEntries.push(...res.malformedEntries);
+        if (res.docs.length < pageSize) break;
+        const lastDoc = res.docs[res.docs.length - 1];
+        if (!lastDoc?.name || lastDoc.name === cursorName) break;
+        cursorName = lastDoc.name;
+      }
+      return { docs: allDocs, malformedEntries };
+    }
+
+    try {
+      const primary = await fetchAllPages({
+        operation: "LIST_STORIES_ADMIN_QUERY",
+        where: null,
+        orderByName: true
+      });
+      const classified = primary.docs.map((docItem) => ({
+        ...docItem,
+        ...classifyStoryCatalogDoc(docItem)
+      }));
+      return {
+        mode: "admin_full",
+        readOnly: false,
+        mutationsDisabled: false,
+        warningLabel: null,
+        fullQueryError: null,
+        docs: classified,
+        malformedEntries: primary.malformedEntries
+      };
+    } catch (primaryErr) {
+      if (primaryErr.firestoreStatus !== "PERMISSION_DENIED") {
+        throw primaryErr;
+      }
+
+      logFn(`⚠️ [Catalog] تم رفض استعلام الكتالوج الكامل (PERMISSION_DENIED). جاري محاولة استعلام القراءة فقط (isPublished == true)...`);
+      try {
+        const fallback = await fetchAllPages({
+          operation: "QUERY_PUBLISHED_STORIES_READONLY_FALLBACK",
+          where: {
+            fieldFilter: {
+              field: { fieldPath: "isPublished" },
+              op: "EQUAL",
+              value: { booleanValue: true }
+            }
+          },
+          orderByName: false
+        });
+        // Defensive filter: never surface non-published drafts in fallback mode
+        const publishedOnlyDocs = fallback.docs
+          .filter((d) => d.fields?.isPublished === true)
+          .map((docItem) => ({
+            ...docItem,
+            ...classifyStoryCatalogDoc(docItem)
+          }));
+        return {
+          mode: "published_readonly_fallback",
+          readOnly: true,
+          mutationsDisabled: true,
+          warningLabel: "Read-only — Published Stories Only",
+          fullQueryError: {
+            code: primaryErr.firestoreStatus,
+            message: primaryErr.message
+          },
+          docs: publishedOnlyDocs,
+          malformedEntries: fallback.malformedEntries
+        };
+      } catch (fallbackErr) {
+        const combined = new Error(
+          `تعذر تحميل الكتالوج الكامل (${primaryErr.message})، كما فشل استعلام القصص المنشورة فقط (${fallbackErr.message}).`
+        );
+        combined.fullQueryError = primaryErr;
+        combined.fallbackError = fallbackErr;
+        throw combined;
+      }
+    }
+  }
+
+  async function ghApi({
+    owner,
+    repo,
+    token,
+    endpoint,
+    method = "GET",
+    body = null,
+    fetchImpl = fetch,
+    ghApiOrigin = "https://api.github.com"
+  }) {
+    const cleanOrigin = ghApiOrigin.replace(/\/+$/, "");
+    const res = await fetchImpl(`${cleanOrigin}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${endpoint}`, {
+      method,
+      headers: {
+        "Authorization": `Bearer ${token}`,
+        "Accept": "application/vnd.github+json",
+        "Content-Type": "application/json"
+      },
+      body: body ? JSON.stringify(body) : undefined
+    });
+    const text = await res.text();
+    let json = null;
+    try { json = text ? JSON.parse(text) : null; } catch (_) {}
+    if (!res.ok) {
+      throw new Error(`GitHub API ${method} ${endpoint} (${res.status}): ${json?.message || text}`);
+    }
+    return json;
+  }
+
+  function areManifestsEquivalentIgnoringVersion(a, b) {
+    if (!a || !b) return false;
+    if (a.storyId !== b.storyId || a.title !== b.title || a.language !== b.language || a.totalDurationMs !== b.totalDurationMs) {
+      return false;
+    }
+    if (a.narration?.file !== b.narration?.file || a.narration?.sha256 !== b.narration?.sha256 || a.narration?.sizeBytes !== b.narration?.sizeBytes) {
+      return false;
+    }
+    if (a.cover?.file !== b.cover?.file || a.cover?.sha256 !== b.cover?.sha256 || a.cover?.sizeBytes !== b.cover?.sizeBytes) {
+      return false;
+    }
+    if (!Array.isArray(a.pages) || !Array.isArray(b.pages) || a.pages.length !== b.pages.length) return false;
+    for (let i = 0; i < a.pages.length; i++) {
+      const pa = a.pages[i];
+      const pb = b.pages[i];
+      if (pa.pageNumber !== pb.pageNumber || pa.startTimeMs !== pb.startTimeMs || pa.endTimeMs !== pb.endTimeMs) return false;
+      if (pa.primaryImage !== pb.primaryImage || pa.secondaryImage !== pb.secondaryImage || pa.swapAtMs !== pb.swapAtMs) return false;
+      if (!Array.isArray(pa.words) || !Array.isArray(pb.words) || pa.words.length !== pb.words.length) return false;
+      for (let w = 0; w < pa.words.length; w++) {
+        const wa = pa.words[w];
+        const wb = pb.words[w];
+        if (wa.text !== wb.text || wa.startMs !== wb.startMs || wa.endMs !== wb.endMs) return false;
+        if ((wa.sfx?.id || null) !== (wb.sfx?.id || null) || (wa.sfx?.file || null) !== (wb.sfx?.file || null) || (wa.sfx?.sha256 || null) !== (wb.sfx?.sha256 || null)) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  function hasAllManifestAssetsInTree(manifest, relPathSet) {
+    if (!manifest || !relPathSet) return false;
+    if (!relPathSet.has(manifest.narration?.file)) return false;
+    if (!relPathSet.has(manifest.cover?.file)) return false;
+    for (const p of manifest.pages || []) {
+      if (!relPathSet.has(p.primaryImage)) return false;
+      if (p.secondaryImage && !relPathSet.has(p.secondaryImage)) return false;
+      for (const w of p.words || []) {
+        if (w.sfx && !relPathSet.has(w.sfx.file)) return false;
+      }
+    }
+    return true;
+  }
+
+  async function resolveGitHubVersionPlan({
+    owner,
+    repo,
+    token,
+    storyId,
+    firestoreDoc = null,
+    candidateManifest = null,
+    fetchImpl = fetch,
+    ghApiOrigin = "https://api.github.com",
+    rawBaseOrigin = "https://raw.githubusercontent.com",
+    logFn = () => {}
+  }) {
+    const refData = await ghApi({ owner, repo, token, endpoint: "git/ref/heads/main", fetchImpl, ghApiOrigin });
+    const baseCommitSha = refData.object.sha;
+    const commitData = await ghApi({ owner, repo, token, endpoint: `git/commits/${baseCommitSha}`, fetchImpl, ghApiOrigin });
+    const baseTreeSha = commitData.tree.sha;
+    const fullTree = await ghApi({ owner, repo, token, endpoint: `git/trees/${baseTreeSha}?recursive=1`, fetchImpl, ghApiOrigin });
+
+    const pathToGitBlobSha = new Map();
+    const existingBlobShaSet = new Set();
+    const legacyArtifacts = [];
+    const versionsFilesMap = new Map(); // versionInt -> Map<relPath, blobSha>
+    const versionPrefix = `stories/${storyId}/versions/`;
+
+    for (const entry of fullTree.tree || []) {
+      if (entry.type !== "blob") continue;
+      pathToGitBlobSha.set(entry.path, { sha: entry.sha, size: entry.size || 0 });
+      existingBlobShaSet.add(entry.sha);
+
+      if (entry.path.startsWith(`stories/${storyId}/`) && !entry.path.startsWith(versionPrefix)) {
+        legacyArtifacts.push(entry.path);
+      }
+      if (entry.path.startsWith(versionPrefix)) {
+        const rest = entry.path.slice(versionPrefix.length);
+        const match = rest.match(/^v(\d+)\/(.+)$/);
+        if (match) {
+          const verNum = parseInt(match[1], 10);
+          const relPath = match[2];
+          if (!versionsFilesMap.has(verNum)) versionsFilesMap.set(verNum, new Map());
+          versionsFilesMap.get(verNum).set(relPath, entry.sha);
+        }
+      }
+    }
+
+    if (legacyArtifacts.length > 0) {
+      logFn(`ℹ️ ملفات قديمة مرصودة في stories/${storyId}/ (لن يُعاد رفعها): ${legacyArtifacts.join(", ")}`);
+    }
+
+    const existingGitVersions = [...versionsFilesMap.keys()].sort((a, b) => a - b);
+    const maxGitVersion = existingGitVersions.length > 0 ? existingGitVersions[existingGitVersions.length - 1] : 0;
+    const existingIsLegacy = firestoreDoc && isLegacySnakeCaseStory(firestoreDoc.fields);
+    const firestoreVersion = firestoreDoc && !existingIsLegacy && Number.isInteger(firestoreDoc.fields?.version)
+      ? firestoreDoc.fields.version
+      : 0;
+
+    const orphanedVersions = existingGitVersions.filter((v) => v > firestoreVersion);
+    if (orphanedVersions.length > 0) {
+      logFn(`⚠️ تم رصد حزم غير مربوطة بـ Firestore على GitHub لـ "${storyId}": ${orphanedVersions.map((v) => `v${String(v).padStart(3, "0")}`).join(", ")} (Firestore version=${firestoreVersion})`);
+    }
+
+    // Check if the highest orphaned version already matches this exact bundle -> safely resume without duplicate commit
+    if (candidateManifest && orphanedVersions.length > 0) {
+      const highestOrphan = orphanedVersions[orphanedVersions.length - 1];
+      const relMap = versionsFilesMap.get(highestOrphan);
+      const manifestBlobSha = relMap?.get("manifest.json");
+      if (manifestBlobSha) {
+        try {
+          const blobData = await ghApi({ owner, repo, token, endpoint: `git/blobs/${manifestBlobSha}`, fetchImpl, ghApiOrigin });
+          const decodedText = new TextDecoder().decode(base64ToUint8(blobData.content));
+          const orphanManifest = JSON.parse(decodedText);
+          if (
+            areManifestsEquivalentIgnoringVersion(orphanManifest, candidateManifest) &&
+            hasAllManifestAssetsInTree(orphanManifest, relMap)
+          ) {
+            const versionDir = `stories/${storyId}/versions/v${String(highestOrphan).padStart(3, "0")}`;
+            const rawBase = `${rawBaseOrigin.replace(/\/+$/, "")}/${owner}/${repo}/main/${versionDir}`;
+            logFn(`✓ الحزمة اليتيمة v${String(highestOrphan).padStart(3, "0")} مطابقة تماماً للحزمة الحالية — سيتم استئناف ربطها بـ Firestore دون الكتابة فوق أي مجلد أو إنشاء التزام مكرر.`);
+            return {
+              action: "resume_existing_version",
+              targetVersion: highestOrphan,
+              existingGitVersions,
+              orphanedVersions,
+              coverUrl: `${rawBase}/${orphanManifest.cover.file}`,
+              manifestUrl: `${rawBase}/manifest.json`,
+              commitSha: baseCommitSha,
+              reusedCount: relMap.size,
+              uploadedCount: 0,
+              uploadedBytes: 0,
+              treeState: { baseCommitSha, baseTreeSha, pathToGitBlobSha, existingBlobShaSet, existingGitVersions, versionsFilesMap }
+            };
+          }
+        } catch (err) {
+          logFn(`ℹ️ تعذر فحص manifest.json في الحزمة اليتيمة v${String(highestOrphan).padStart(3, "0")}: ${err.message}`);
+        }
+      }
+    }
+
+    const targetVersion = Math.max(firestoreVersion, maxGitVersion) + 1;
+    if (versionsFilesMap.has(targetVersion)) {
+      throw new Error(`تضارب إصدار غير قابل للتجاوز: المجلد v${String(targetVersion).padStart(3, "0")} موجود بالفعل في GitHub.`);
+    }
+
+    return {
+      action: "new_commit",
+      targetVersion,
+      existingGitVersions,
+      orphanedVersions,
+      treeState: { baseCommitSha, baseTreeSha, pathToGitBlobSha, existingBlobShaSet, existingGitVersions, versionsFilesMap }
+    };
+  }
+
+  async function commitVersionBundleAtomically({
+    owner,
+    repo,
+    token,
+    storyId,
+    targetVersion,
+    prevVersion = null,
+    sourceVersionDir = null,
+    manifest,
+    filesToStage,
+    preloadedTreeState = null,
+    fetchImpl = fetch,
+    ghApiOrigin = "https://api.github.com",
+    rawBaseOrigin = "https://raw.githubusercontent.com",
+    logFn = () => {}
+  }) {
+    let treeState = preloadedTreeState;
+    if (!treeState) {
+      const refData = await ghApi({ owner, repo, token, endpoint: "git/ref/heads/main", fetchImpl, ghApiOrigin });
+      const baseCommitSha = refData.object.sha;
+      const commitData = await ghApi({ owner, repo, token, endpoint: `git/commits/${baseCommitSha}`, fetchImpl, ghApiOrigin });
+      const baseTreeSha = commitData.tree.sha;
+      const fullTree = await ghApi({ owner, repo, token, endpoint: `git/trees/${baseTreeSha}?recursive=1`, fetchImpl, ghApiOrigin });
+      const pathToGitBlobSha = new Map();
+      const existingBlobShaSet = new Set();
+      const versionsFilesMap = new Map();
+      const versionPrefix = `stories/${storyId}/versions/`;
+      for (const entry of fullTree.tree || []) {
+        if (entry.type === "blob") {
+          pathToGitBlobSha.set(entry.path, { sha: entry.sha, size: entry.size || 0 });
+          existingBlobShaSet.add(entry.sha);
+          if (entry.path.startsWith(versionPrefix)) {
+            const match = entry.path.slice(versionPrefix.length).match(/^v(\d+)\/(.+)$/);
+            if (match) {
+              const vNum = parseInt(match[1], 10);
+              if (!versionsFilesMap.has(vNum)) versionsFilesMap.set(vNum, new Map());
+              versionsFilesMap.get(vNum).set(match[2], entry.sha);
+            }
+          }
+        }
+      }
+      treeState = { baseCommitSha, baseTreeSha, pathToGitBlobSha, existingBlobShaSet, versionsFilesMap };
+    }
+
+    const { baseCommitSha, baseTreeSha, pathToGitBlobSha, existingBlobShaSet, versionsFilesMap } = treeState;
+    const versionDir = `stories/${storyId}/versions/v${String(targetVersion).padStart(3, "0")}`;
+
+    // Strict immutable version guard: NEVER overwrite an existing vNNN directory
+    if (versionsFilesMap?.has(targetVersion) || [...pathToGitBlobSha.keys()].some((p) => p.startsWith(`${versionDir}/`))) {
+      throw new Error(`ممنوع استبدال إصدار منشور أو موجود مسبقاً: ${versionDir}/ موجود بالفعل في GitHub.`);
+    }
+
+    const prevVersionDir = sourceVersionDir || (prevVersion ? `stories/${storyId}/versions/v${String(prevVersion).padStart(3, "0")}` : null);
+    const treeEntries = [];
+    let reusedCount = 0;
+    let uploadedBytes = 0;
+    let uploadedCount = 0;
+
+    for (const item of filesToStage) {
+      const targetRepoPath = `${versionDir}/${item.bundleRelPath}`;
+      const candidatePrevPath = item.previousRelPath && prevVersionDir ? `${prevVersionDir}/${item.previousRelPath}` : null;
+      const existingPrevBlob = candidatePrevPath ? pathToGitBlobSha.get(candidatePrevPath) : null;
+
+      if (item.bytes) {
+        const localBlobSha = await computeGitBlobSha1(item.bytes);
+        if (existingBlobShaSet.has(localBlobSha)) {
+          treeEntries.push({ path: targetRepoPath, mode: "100644", type: "blob", sha: localBlobSha });
+          reusedCount++;
+          continue;
+        }
+      } else if (existingPrevBlob) {
+        treeEntries.push({ path: targetRepoPath, mode: "100644", type: "blob", sha: existingPrevBlob.sha });
+        reusedCount++;
+        continue;
+      } else if (item.requiresRemotePreservation && item.remoteUrl) {
+        try {
+          const safeRemote = safeUrlOrEmpty(item.remoteUrl);
+          if (safeRemote || item.remoteUrl.startsWith("http://127.0.0.1")) {
+            const resp = await fetchImpl(item.remoteUrl);
+            if (resp.ok) {
+              const fetchedBytes = new Uint8Array(await resp.arrayBuffer());
+              const fetchedSha = await sha256HexBytes(fetchedBytes);
+              if (fetchedSha === item.expectedSha256) {
+                const blobSha1 = await computeGitBlobSha1(fetchedBytes);
+                if (existingBlobShaSet.has(blobSha1)) {
+                  treeEntries.push({ path: targetRepoPath, mode: "100644", type: "blob", sha: blobSha1 });
+                  reusedCount++;
+                  continue;
+                }
+                const blobResp = await ghApi({
+                  owner, repo, token, endpoint: "git/blobs", method: "POST",
+                  body: { content: uint8ToBase64(fetchedBytes), encoding: "base64" },
+                  fetchImpl, ghApiOrigin
+                });
+                existingBlobShaSet.add(blobResp.sha);
+                treeEntries.push({ path: targetRepoPath, mode: "100644", type: "blob", sha: blobResp.sha });
+                uploadedBytes += fetchedBytes.byteLength;
+                uploadedCount++;
+                continue;
+              }
+            }
+          }
+        } catch (_) {}
+      }
+
+      if (item.requiresRemotePreservation) {
+        throw new Error(
+          `تعذر الحفاظ على المؤثر الصوتي المخصص "${item.bundleRelPath}" (SHA-256: ${item.expectedSha256}). ` +
+          `لن يتم استبداله بتوليد آلي؛ يرجى إعادة رفع الملف المخصص يدوياً أو اختيار التوليد المدمج صراحةً.`
+        );
+      }
+
+      if (!item.bytes) {
+        throw new Error(`تعذر العثور على الملف السابق (${candidatePrevPath || item.bundleRelPath}) في المستودع لإعادة استخدامه؛ يرجى اختيار الملف محلياً.`);
+      }
+
+      const b64 = uint8ToBase64(item.bytes);
+      const blobResp = await ghApi({
+        owner, repo, token, endpoint: "git/blobs", method: "POST",
+        body: { content: b64, encoding: "base64" },
+        fetchImpl, ghApiOrigin
+      });
+      existingBlobShaSet.add(blobResp.sha);
+      treeEntries.push({ path: targetRepoPath, mode: "100644", type: "blob", sha: blobResp.sha });
+      uploadedBytes += item.bytes.byteLength;
+      uploadedCount++;
+    }
+
+    const manifestBytes = new TextEncoder().encode(JSON.stringify(manifest, null, 2));
+    const manifestLocalBlobSha = await computeGitBlobSha1(manifestBytes);
+    if (existingBlobShaSet.has(manifestLocalBlobSha)) {
+      treeEntries.push({ path: `${versionDir}/manifest.json`, mode: "100644", type: "blob", sha: manifestLocalBlobSha });
+      reusedCount++;
+    } else {
+      const manifestBlob = await ghApi({
+        owner, repo, token, endpoint: "git/blobs", method: "POST",
+        body: { content: uint8ToBase64(manifestBytes), encoding: "base64" },
+        fetchImpl, ghApiOrigin
+      });
+      treeEntries.push({ path: `${versionDir}/manifest.json`, mode: "100644", type: "blob", sha: manifestBlob.sha });
+      uploadedBytes += manifestBytes.byteLength;
+      uploadedCount++;
+    }
+
+    const newTree = await ghApi({
+      owner, repo, token, endpoint: "git/trees", method: "POST",
+      body: { base_tree: baseTreeSha, tree: treeEntries },
+      fetchImpl, ghApiOrigin
+    });
+    const newCommit = await ghApi({
+      owner, repo, token, endpoint: "git/commits", method: "POST",
+      body: {
+        message: `Publish ${storyId} v${String(targetVersion).padStart(3, "0")} (Schema v2)`,
+        tree: newTree.sha,
+        parents: [baseCommitSha]
+      },
+      fetchImpl, ghApiOrigin
+    });
+    await ghApi({
+      owner, repo, token, endpoint: "git/refs/heads/main", method: "PATCH",
+      body: { sha: newCommit.sha, force: false },
+      fetchImpl, ghApiOrigin
+    });
+
+    const rawBase = `${rawBaseOrigin.replace(/\/+$/, "")}/${owner}/${repo}/main/${versionDir}`;
+    return {
+      commitSha: newCommit.sha,
+      coverUrl: `${rawBase}/${manifest.cover.file}`,
+      manifestUrl: `${rawBase}/manifest.json`,
+      reusedCount,
+      uploadedCount,
+      uploadedBytes
+    };
+  }
+
+  function isMatchingSchemaV2CatalogFields(liveFields, target) {
+    if (!liveFields || isLegacySnakeCaseStory(liveFields)) return false;
+    return (
+      liveFields.title === target.title &&
+      liveFields.category === target.category &&
+      liveFields.language === target.language &&
+      liveFields.coverUrl === target.coverUrl &&
+      liveFields.manifestUrl === target.manifestUrl &&
+      liveFields.version === target.version &&
+      liveFields.pageCount === target.pageCount &&
+      liveFields.durationMs === target.durationMs &&
+      liveFields.isPublished === target.isPublished
+    );
+  }
+
+  async function commitFirestoreCatalogMetadata({
+    storyId,
+    title,
+    category,
+    language,
+    coverUrl,
+    manifestUrl,
+    version,
+    pageCount,
+    durationMs,
+    isPublished,
+    fetchImpl = fetch,
+    authObj = null,
+    projectId = EXPECTED_PROJECT_ID,
+    databaseId = NAMED_DATABASE_ID,
+    apiOrigin = "https://firestore.googleapis.com",
+    logFn = () => {}
+  }) {
+    const docName = `projects/${projectId}/databases/${databaseId}/documents/stories/${storyId}`;
+    const targetPayload = { title, category, language, coverUrl, manifestUrl, version, pageCount, durationMs, isPublished };
+
+    // ALWAYS re-read live Firestore document so retries safely reconcile partial/lost states
+    let liveDoc = null;
+    try {
+      const rawDoc = await firestoreRestRequest({
+        operation: "GET_STORY_LIVE_STATE",
+        path: `/stories/${encodeURIComponent(storyId)}`,
+        method: "GET",
+        fetchImpl,
+        authObj,
+        projectId,
+        databaseId,
+        apiOrigin,
+        logFn
+      });
+      liveDoc = decodeFirestoreDoc(rawDoc);
+    } catch (e) {
+      if (e.httpStatus !== 404) throw e;
+    }
+
+    const liveFields = liveDoc?.fields || null;
+    const liveClass = liveDoc ? classifyStoryCatalogDoc(liveDoc) : null;
+    const isLegacy = liveClass?.classification === STORY_CLASSIFICATION.LEGACY_V1;
+    const isIncomplete = liveClass?.classification === STORY_CLASSIFICATION.INCOMPLETE;
+
+    if (isIncomplete) {
+      throw new Error(
+        `المستند stories/${storyId} مصنّف كسجل غير مكتمل أو تجريبي (Incomplete record: ${liveClass.diagnostics.join(", ")}). ` +
+        `يُمنع تحديثه عبر مسار Schema v2 أو حذفه تلقائياً دون مراجعة؛ نفّذ تنظيفاً مؤكداً أو استعادة يدوية أولاً.`
+      );
+    }
+
+    if (isLegacy) {
+      const legacyRatingCount = Number(liveFields.ratingCount ?? liveFields.rating_count ?? 0);
+      const legacyRatingSum = Number(liveFields.ratingSum ?? liveFields.rating_sum ?? 0);
+      if (legacyRatingCount > 0 || legacyRatingSum > 0) {
+        throw new Error(`المستند القديم stories/${storyId} يحتوي على تقييمات غير صفرية (ratingCount=${legacyRatingCount}, ratingSum=${legacyRatingSum}). لا يمكن حذفه تلقائياً دون فقدان التقييمات؛ راجع المستند في Firebase Console أولاً.`);
+      }
+      logFn(`⚠️ تم رصد مستند Legacy v1 في stories/${storyId}. سيتم حذفه واستبداله بمستند Schema v2 نظيف.`);
+      await firestoreRestRequest({
+        operation: "DELETE_LEGACY_STORY_BEFORE_V2_CREATE",
+        path: `/stories/${encodeURIComponent(storyId)}`,
+        method: "DELETE",
+        fetchImpl,
+        authObj,
+        projectId,
+        databaseId,
+        apiOrigin,
+        logFn
+      });
+    }
+
+    if (!liveFields || isLegacy) {
+      await firestoreRestRequest({
+        operation: "COMMIT_CREATE_STORY_V2",
+        path: ":commit",
+        method: "POST",
+        body: {
+          writes: [
+            {
+              currentDocument: { exists: false },
+              update: {
+                name: docName,
+                fields: {
+                  title: encodeFirestoreValue(title),
+                  category: encodeFirestoreValue(category),
+                  language: encodeFirestoreValue(language),
+                  coverUrl: encodeFirestoreValue(coverUrl),
+                  manifestUrl: encodeFirestoreValue(manifestUrl),
+                  version: encodeFirestoreValue(version),
+                  pageCount: encodeFirestoreValue(pageCount),
+                  durationMs: encodeFirestoreValue(durationMs),
+                  isPublished: encodeFirestoreValue(isPublished),
+                  ratingSum: encodeFirestoreValue(0),
+                  ratingCount: encodeFirestoreValue(0),
+                  averageRating: { doubleValue: 0.0 }
+                }
+              },
+              updateTransforms: [
+                { fieldPath: "createdAt", setToServerValue: "REQUEST_TIME" },
+                { fieldPath: "updatedAt", setToServerValue: "REQUEST_TIME" }
+              ]
+            }
+          ]
+        },
+        fetchImpl,
+        authObj,
+        projectId,
+        databaseId,
+        apiOrigin,
+        logFn
+      });
+      return { action: isLegacy ? "migrated_legacy_to_v2" : "created_v2", version };
+    }
+
+    // Live Schema v2 document already exists: check idempotent lost-response reconciliation first
+    if (isMatchingSchemaV2CatalogFields(liveFields, targetPayload)) {
+      logFn(`✓ المستند stories/${storyId} (v${String(version).padStart(3, "0")}) محدّث بالفعل على Firestore — تمت المطابقة بأمان دون إعادة كتابة.`);
+      return { action: "already_reconciled", version };
+    }
+
+    if (Number.isInteger(liveFields.version) && liveFields.version > version) {
+      throw new Error(`رفض الكتابة: Firestore يحتوي بالفعل على إصدار أحدث v${liveFields.version} من الإصدار المطلوب v${version}.`);
+    }
+
+    await firestoreRestRequest({
+      operation: "COMMIT_UPDATE_STORY_V2",
+      path: ":commit",
+      method: "POST",
+      body: {
+        writes: [
+          {
+            currentDocument: { exists: true },
+            updateMask: {
+              fieldPaths: [
+                "title", "category", "language", "coverUrl", "manifestUrl",
+                "version", "pageCount", "durationMs", "isPublished"
+              ]
+            },
+            update: {
+              name: docName,
+              fields: {
+                title: encodeFirestoreValue(title),
+                category: encodeFirestoreValue(category),
+                language: encodeFirestoreValue(language),
+                coverUrl: encodeFirestoreValue(coverUrl),
+                manifestUrl: encodeFirestoreValue(manifestUrl),
+                version: encodeFirestoreValue(version),
+                pageCount: encodeFirestoreValue(pageCount),
+                durationMs: encodeFirestoreValue(durationMs),
+                isPublished: encodeFirestoreValue(isPublished)
+              }
+            },
+            updateTransforms: [
+              { fieldPath: "updatedAt", setToServerValue: "REQUEST_TIME" }
+            ]
+          }
+        ]
+      },
+      fetchImpl,
+      authObj,
+      projectId,
+      databaseId,
+      apiOrigin,
+      logFn
+    });
+    return { action: "updated_v2", version };
+  }
+
+  async function deleteIncompleteRecordCore({
+    storyId,
+    confirmed = false,
+    fetchImpl = fetch,
+    authObj = null,
+    projectId = EXPECTED_PROJECT_ID,
+    databaseId = NAMED_DATABASE_ID,
+    apiOrigin = "https://firestore.googleapis.com",
+    logFn = () => {}
+  }) {
+    if (!confirmed) {
+      throw new Error("يلزم تأكيد صريح قبل حذف سجل غير مكتمل أو تجريبي.");
+    }
+    const rawDoc = await firestoreRestRequest({
+      operation: "INSPECT_INCOMPLETE_STORY_BEFORE_DELETE",
+      path: `/stories/${encodeURIComponent(storyId)}`,
+      method: "GET",
+      fetchImpl,
+      authObj,
+      projectId,
+      databaseId,
+      apiOrigin,
+      logFn
+    });
+    const decoded = decodeFirestoreDoc(rawDoc);
+    const classified = classifyStoryCatalogDoc(decoded);
+    if (classified.classification !== STORY_CLASSIFICATION.INCOMPLETE) {
+      throw new Error(`رفض الحذف عبر مسار السجل غير المكتمل: stories/${storyId} مصنّف كـ ${classified.classification}.`);
+    }
+    logFn(`⚠️ تنظيف مؤكد لسجل غير مكتمل stories/${storyId} (fields=${Object.keys(decoded.fields).join(",") || "none"})`);
+    await firestoreRestRequest({
+      operation: "DELETE_INCOMPLETE_STORY_RECORD",
+      path: `/stories/${encodeURIComponent(storyId)}`,
+      method: "DELETE",
+      fetchImpl,
+      authObj,
+      projectId,
+      databaseId,
+      apiOrigin,
+      logFn
+    });
+    return { deletedId: storyId, inspectedKeys: Object.keys(decoded.fields) };
+  }
+
+  async function publishStoryCore({
+    owner,
+    repo,
+    token,
+    storyId,
+    title,
+    category,
+    language,
+    isPublished,
+    sourceVersionDir = null,
+    pageTimingReport,
+    needsTimingReview = false,
+    isReadOnlyFallback = false,
+    buildManifestAndAssetsFn,
+    fetchImpl = fetch,
+    authObj = null,
+    projectId = EXPECTED_PROJECT_ID,
+    databaseId = NAMED_DATABASE_ID,
+    apiOrigin = "https://firestore.googleapis.com",
+    ghApiOrigin = "https://api.github.com",
+    rawBaseOrigin = "https://raw.githubusercontent.com",
+    logFn = () => {},
+    onProgress = () => {}
+  }) {
+    if (isReadOnlyFallback) {
+      throw new Error("الاستوديو في وضع Read-only — Published Stories Only بسبب رفض استعلام الكتالوج الكامل. النشر معطّل حتى يُحلّ التصريح.");
+    }
+    if (!authObj?.currentUser) throw new Error("يرجى تسجيل الدخول بحساب Google أولاً.");
+    const adminCheck = await verifyAdminAccessCore({
+      user: authObj.currentUser,
+      fetchImpl,
+      authObj,
+      projectId,
+      databaseId,
+      apiOrigin,
+      logFn
+    });
+    if (!adminCheck.ok) {
+      throw new Error(`الحساب غير مصرح له بالنشر في القاعدة ${databaseId}: ${adminCheck.details}`);
+    }
+
+    if (!owner || !repo || !token) throw new Error("أدخل بيانات GitHub (بما فيها PAT في الذاكرة) قبل النشر.");
+    if (!SLUG_RE.test(storyId)) throw new Error("معرّف القصة (storyId) يجب أن يكون أحرفاً صغيرة وأرقاماً و _ فقط.");
+
+    const timingErrors = validatePublicationTimingGate({ pageTimingReport, needsTimingReview });
+    if (timingErrors.length > 0) {
+      throw new Error(`بوابة توقيت الكلمات منعت النشر:\n- ${timingErrors.join("\n- ")}`);
+    }
+
+    onProgress(10);
+
+    // Step 1: Read existing Firestore document (may be 404, legacy snake_case, or v2)
+    let existingDoc = null;
+    try {
+      const rawDoc = await firestoreRestRequest({
+        operation: "GET_STORY_PREFLIGHT",
+        path: `/stories/${encodeURIComponent(storyId)}`,
+        method: "GET",
+        fetchImpl,
+        authObj,
+        projectId,
+        databaseId,
+        apiOrigin,
+        logFn
+      });
+      existingDoc = decodeFirestoreDoc(rawDoc);
+    } catch (e) {
+      if (e.httpStatus !== 404) throw e;
+    }
+
+    onProgress(22);
+
+    // Step 2: Build draft manifest & stage assets, then inspect GitHub tree for collision protection
+    const probeDraft = await buildManifestAndAssetsFn(1);
+    const versionPlan = await resolveGitHubVersionPlan({
+      owner,
+      repo,
+      token,
+      storyId,
+      firestoreDoc: existingDoc,
+      candidateManifest: probeDraft.manifest,
+      fetchImpl,
+      ghApiOrigin,
+      rawBaseOrigin,
+      logFn
+    });
+
+    const targetVersion = versionPlan.targetVersion;
+    const { manifest, filesToStage } = targetVersion === 1
+      ? probeDraft
+      : await buildManifestAndAssetsFn(targetVersion);
+
+    const validationErrors = validateManifestV2(manifest);
+    if (validationErrors.length > 0) {
+      throw new Error(`فشل التحقق من Schema v2:\n- ${validationErrors.join("\n- ")}`);
+    }
+    logFn(`✓ اجتاز manifest.json التحقق من Schema v2 (v${String(targetVersion).padStart(3, "0")})`);
+    onProgress(45);
+
+    // Step 3: Resume verified orphaned GitHub bundle OR create single atomic commit
+    let gitResult;
+    if (versionPlan.action === "resume_existing_version") {
+      gitResult = versionPlan;
+    } else {
+      const existingClass = existingDoc ? classifyStoryCatalogDoc(existingDoc) : null;
+      if (existingClass?.classification === STORY_CLASSIFICATION.INCOMPLETE) {
+        throw new Error(
+          `المستند stories/${storyId} مصنّف كسجل غير مكتمل (Incomplete record: ${existingClass.diagnostics.join(", ")}). ` +
+          `أزل السجل غير المكتمل بصورة مؤكدة أو أصلحه قبل النشر عليه.`
+        );
+      }
+      const existingIsLegacy = existingClass?.classification === STORY_CLASSIFICATION.LEGACY_V1;
+      const prevVersion = existingDoc && !existingIsLegacy && Number.isInteger(existingDoc.fields.version)
+        ? existingDoc.fields.version
+        : null;
+      gitResult = await commitVersionBundleAtomically({
+        owner,
+        repo,
+        token,
+        storyId,
+        targetVersion,
+        prevVersion,
+        sourceVersionDir,
+        manifest,
+        filesToStage,
+        preloadedTreeState: versionPlan.treeState,
+        fetchImpl,
+        ghApiOrigin,
+        rawBaseOrigin,
+        logFn
+      });
+      logFn(
+        `✓ التزام ذري على GitHub (commit=${gitResult.commitSha.slice(0, 8)}): ` +
+        `تم رفع ${gitResult.uploadedCount} ملفات (${(gitResult.uploadedBytes / 1024).toFixed(1)} KB)، ` +
+        `وإعادة استخدام ${gitResult.reusedCount} blobs غير معدلة`
+      );
+    }
+
+    onProgress(78);
+
+    // Step 4: Firestore Named DB Catalog Update ONLY after CDN bundle is present
+    const firestoreArgs = {
+      storyId,
+      title,
+      category,
+      language,
+      coverUrl: gitResult.coverUrl,
+      manifestUrl: gitResult.manifestUrl,
+      version: targetVersion,
+      pageCount: manifest.pages.length,
+      durationMs: manifest.totalDurationMs,
+      isPublished
+    };
+
+    try {
+      const fsResult = await commitFirestoreCatalogMetadata({
+        ...firestoreArgs,
+        fetchImpl,
+        authObj,
+        projectId,
+        databaseId,
+        apiOrigin,
+        logFn
+      });
+      onProgress(100);
+      return { gitResult, firestoreResult: fsResult, versionPlan, targetVersion, manifest };
+    } catch (fsErr) {
+      const err = new Error(
+        `تم حفظ حزمة GitHub (${gitResult.commitSha.slice(0, 8)}) لكن فشل تحديث Firestore. ` +
+        `يمكنك إعادة محاولة Firestore فقط دون إعادة رفع الملفات. التفاصيل: ${fsErr.message}`
+      );
+      err.pendingRetryState = firestoreArgs;
+      err.gitResult = gitResult;
+      err.cause = fsErr;
+      throw err;
+    }
+  }
+
+  async function retryFirestoreOnlyCore({
+    pendingRetryState,
+    fetchImpl = fetch,
+    authObj = null,
+    projectId = EXPECTED_PROJECT_ID,
+    databaseId = NAMED_DATABASE_ID,
+    apiOrigin = "https://firestore.googleapis.com",
+    logFn = () => {}
+  }) {
+    if (!pendingRetryState) throw new Error("لا توجد عملية Firestore معلقة لإعادة المحاولة.");
+    return commitFirestoreCatalogMetadata({
+      ...pendingRetryState,
+      fetchImpl,
+      authObj,
+      projectId,
+      databaseId,
+      apiOrigin,
+      logFn
+    });
+  }
+  // === STUDIO_CORE_END ===
 
   let fbApp = null;
   let auth = null;
@@ -543,6 +2170,7 @@
   let needsTimingReview = false;
   let pageIdCounter = 1;
   let pendingFirestoreRetryState = null;
+  let activeWordTapper = null;
 
   // Keyed by stable pageId (NOT DOM array index)
   const pagePreviewClipUrls = new Map();
@@ -550,9 +2178,13 @@
   let coverObjectUrl = "";
   let mergedWavObjectUrl = "";
 
-  // Custom SFX files keyed by sfxId -> { file, ext, sha256, sizeBytes }
+  // Custom SFX files keyed by sfxId -> { file, ext, sha256, sizeBytes, previewUrl }
   const customSfxFiles = new Map();
-  // Rendered built-in synth SFX cache keyed by sfxId -> { blob, ext: "wav", sha256, sizeBytes }
+  // Remote SFX descriptors preserved when editing an existing Schema v2 story
+  const remoteSfxMeta = new Map();
+  // SFX IDs explicitly switched back to deterministic built-in synth by the author
+  const switchedToSynthIds = new Set();
+  // Rendered built-in synth SFX cache keyed by sfxId -> { blob, ext: "wav", sha256, sizeBytes, bytes }
   const renderedSynthSfxCache = new Map();
 
   // Remote image/audio blob metadata loaded from previous manifest when editing
@@ -580,13 +2212,6 @@
     };
   }
 
-  function sanitizeLogText(msg) {
-    return String(msg || "")
-      .replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, "Bearer [REDACTED]")
-      .replace(/github_pat_[A-Za-z0-9_]+/g, "[REDACTED_PAT]")
-      .replace(/gh[pousr]_[A-Za-z0-9_]+/g, "[REDACTED_PAT]");
-  }
-
   function log(msg) {
     const el = document.getElementById("log");
     const ts = new Date().toISOString().split("T")[1].slice(0, 8);
@@ -609,13 +2234,6 @@
     if (percent <= 0) { wrap.style.display = "none"; fill.style.width = "0%"; return; }
     wrap.style.display = "block";
     fill.style.width = `${Math.min(100, percent)}%`;
-  }
-
-  function safeUrlOrEmpty(raw) {
-    if (!raw || typeof raw !== "string") return "";
-    const trimmed = raw.trim();
-    if (trimmed.startsWith("https://") || trimmed.startsWith("blob:")) return trimmed;
-    return "";
   }
 
   function getAudioContext() {
@@ -775,6 +2393,12 @@
         await audio.play();
         return;
       }
+      const remoteSfx = !switchedToSynthIds.has(id) ? remoteSfxMeta.get(id) : null;
+      if (remoteSfx && remoteSfx.remoteUrl) {
+        const audio = new Audio(remoteSfx.remoteUrl);
+        await audio.play();
+        return;
+      }
       const ctx = getAudioContext();
       scheduleSynthSfxGraph(ctx, id, ctx.currentTime);
     } catch (e) {
@@ -793,16 +2417,14 @@
     const renderedBuffer = await offline.startRendering();
     const blob = encodeAudioBufferSliceToWav(renderedBuffer, 0, Math.round(renderedBuffer.duration * 1000));
     const bytes = new Uint8Array(await blob.arrayBuffer());
-    const sha256 = await sha256Hex(bytes);
+    const sha256 = await sha256HexBytes(bytes);
     const meta = { blob, ext: "wav", sha256, sizeBytes: bytes.byteLength, bytes };
     renderedSynthSfxCache.set(sfxId, meta);
     return meta;
   }
 
   async function sha256Hex(uint8OrBlob) {
-    const buf = uint8OrBlob instanceof Blob ? await uint8OrBlob.arrayBuffer() : uint8OrBlob.buffer.slice(uint8OrBlob.byteOffset, uint8OrBlob.byteOffset + uint8OrBlob.byteLength);
-    const digest = await crypto.subtle.digest("SHA-256", buf);
-    return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+    return sha256HexBytes(uint8OrBlob);
   }
 
   function getImageDimensions(url) {
@@ -853,99 +2475,6 @@
     }
   }
 
-  // --- Firebase Auth + Named Database Firestore REST Layer ---
-  function firestoreBaseUrl() {
-    if (!activeConfig?.projectId) throw new Error("Firebase غير مفعل.");
-    return `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(activeConfig.projectId)}/databases/${encodeURIComponent(NAMED_DATABASE_ID)}/documents`;
-  }
-
-  function decodeFirestoreValue(val) {
-    if (!val || typeof val !== "object") return undefined;
-    if ("stringValue" in val) return val.stringValue;
-    if ("integerValue" in val) return parseInt(val.integerValue, 10);
-    if ("doubleValue" in val) return Number(val.doubleValue);
-    if ("booleanValue" in val) return Boolean(val.booleanValue);
-    if ("timestampValue" in val) return val.timestampValue;
-    if ("nullValue" in val) return null;
-    if ("arrayValue" in val) return (val.arrayValue.values || []).map(decodeFirestoreValue);
-    if ("mapValue" in val) {
-      const out = {};
-      for (const [k, v] of Object.entries(val.mapValue.fields || {})) {
-        out[k] = decodeFirestoreValue(v);
-      }
-      return out;
-    }
-    return undefined;
-  }
-
-  function decodeFirestoreDoc(docJson) {
-    const id = docJson.name.split("/").pop();
-    const fields = {};
-    for (const [k, v] of Object.entries(docJson.fields || {})) {
-      fields[k] = decodeFirestoreValue(v);
-    }
-    return { id, name: docJson.name, fields };
-  }
-
-  function encodeFirestoreValue(val) {
-    if (val === null || val === undefined) return { nullValue: null };
-    if (typeof val === "boolean") return { booleanValue: val };
-    if (typeof val === "number") {
-      return Number.isInteger(val) ? { integerValue: String(val) } : { doubleValue: val };
-    }
-    return { stringValue: String(val) };
-  }
-
-  function isLegacySnakeCaseStory(fields) {
-    return Boolean(
-      fields &&
-      ("cover_url" in fields || "audio_url" in fields || "json_url" in fields || "page_count" in fields || "created_at" in fields || "updated_at" in fields)
-    );
-  }
-
-  async function firestoreRestRequest({ operation, path, method = "GET", body = null }) {
-    if (!auth?.currentUser) throw new Error("المستخدم غير مسجل الدخول.");
-    const idToken = await auth.currentUser.getIdToken();
-    const url = path.startsWith("https://")
-      ? path
-      : `${firestoreBaseUrl()}${path.startsWith("/") || path.startsWith(":") ? "" : "/"}${path}`;
-
-    const res = await fetch(url, {
-      method,
-      headers: {
-        "Authorization": `Bearer ${idToken}`,
-        "Content-Type": "application/json"
-      },
-      body: body ? JSON.stringify(body) : undefined
-    });
-
-    const text = await res.text();
-    let parsed = null;
-    try { parsed = text ? JSON.parse(text) : null; } catch (_) {}
-
-    if (!res.ok) {
-      const fbErr = parsed?.error || {};
-      const statusCode = fbErr.status || `HTTP_${res.status}`;
-      const message = fbErr.message || text || `HTTP ${res.status}`;
-      const category = statusCode === "PERMISSION_DENIED"
-        ? "Authorization / Security Rules Rejection"
-        : statusCode === "INVALID_ARGUMENT"
-          ? "Invalid Payload / Schema Mismatch"
-          : statusCode === "NOT_FOUND"
-            ? "Document / Database Not Found"
-            : "Firestore REST Error";
-
-      log(`❌ [${category}] op=${operation} | project=${activeConfig.projectId} | db=${NAMED_DATABASE_ID} | path=${path} | user=${auth.currentUser.email || "none"} (verified=${auth.currentUser.emailVerified}) | code=${statusCode} | msg=${message}`);
-      const err = new Error(`${statusCode}: ${message}`);
-      err.httpStatus = res.status;
-      err.firestoreStatus = statusCode;
-      err.category = category;
-      throw err;
-    }
-
-    return parsed;
-  }
-
   function renderPublisherDiagnostic(ok, titleText, detailsText) {
     const box = document.getElementById("publisherDiagnosticBox");
     box.style.display = "block";
@@ -959,6 +2488,19 @@
     box.append(strong, detail);
   }
 
+  let catalogReadOnlyFallback = false;
+
+  function setCatalogMutationLock(locked) {
+    catalogReadOnlyFallback = Boolean(locked);
+    const pubBtn = document.getElementById("btnPublish");
+    const retryBtn = document.getElementById("btnRetryFirestore");
+    if (pubBtn) pubBtn.disabled = catalogReadOnlyFallback;
+    if (retryBtn) retryBtn.disabled = catalogReadOnlyFallback;
+    document.querySelectorAll(".story-mutate-btn").forEach((el) => {
+      el.disabled = catalogReadOnlyFallback;
+    });
+  }
+
   async function verifyAdminAccess(user) {
     adminVerified = false;
     const gateBadge = document.getElementById("adminGateBadge");
@@ -966,61 +2508,35 @@
       gateBadge.textContent = "Admin: غير مسجل";
       gateBadge.className = "badge";
       document.getElementById("publisherDiagnosticBox").style.display = "none";
+      setCatalogMutationLock(false);
       return false;
     }
 
-    const email = (user.email || "").toLowerCase();
-    if (email !== AUTHORIZED_PUBLISHER_EMAIL || !user.emailVerified) {
-      gateBadge.textContent = "Admin: حساب غير مخول";
-      gateBadge.className = "badge err";
-      renderPublisherDiagnostic(
-        false,
-        "رفض صلاحية الناشر",
-        `الحساب الحالي (${user.email || "unknown"}, emailVerified=${user.emailVerified}) غير مطابق للناشر الوحيد المعتمد (${AUTHORIZED_PUBLISHER_EMAIL}).`
-      );
-      log(`❌ [Authorization] op=VERIFY_ADMIN | db=${NAMED_DATABASE_ID} | uid=${user.uid} | email=${user.email} | emailVerified=${user.emailVerified}`);
-      return false;
-    }
+    const res = await verifyAdminAccessCore({
+      user,
+      authObj: auth,
+      projectId: activeConfig?.projectId || EXPECTED_PROJECT_ID,
+      databaseId: NAMED_DATABASE_ID,
+      logFn: log,
+      getIdTokenResultFn: (u, force) => getIdTokenResult(u, force)
+    });
 
-    try {
-      const adminDoc = await firestoreRestRequest({
-        operation: "GET_ADMIN_ALLOWLIST",
-        path: `/admins/${encodeURIComponent(user.uid)}`,
-        method: "GET"
-      });
-      const decoded = decodeFirestoreDoc(adminDoc);
-      const docEmail = (decoded.fields.email || "").toLowerCase();
-      if (docEmail !== AUTHORIZED_PUBLISHER_EMAIL) {
-        gateBadge.textContent = "Admin: بريد /admins غير متطابق";
-        gateBadge.className = "badge err";
-        renderPublisherDiagnostic(
-          false,
-          "عدم تطابق مستند الصلاحيات",
-          `المستند admins/${user.uid} في القاعدة ${NAMED_DATABASE_ID} يحتوي email="${decoded.fields.email || ""}" بدلاً من ${AUTHORIZED_PUBLISHER_EMAIL}.`
-        );
-        return false;
-      }
-
+    if (res.ok) {
       adminVerified = true;
-      gateBadge.textContent = `Admin: مصرح (${user.email})`;
+      gateBadge.textContent = `Admin: مصرح (${res.email})`;
       gateBadge.className = "badge ok";
-      renderPublisherDiagnostic(
-        true,
-        "✓ تم التحقق من صلاحية الناشر الوحيد",
-        `UID: ${user.uid} | Email: ${user.email} | Database: ${NAMED_DATABASE_ID}`
-      );
-      log(`✓ تم التحقق من /admins/${user.uid} بنجاح في القاعدة ${NAMED_DATABASE_ID}`);
+      renderPublisherDiagnostic(true, res.title, res.details);
       return true;
-    } catch (e) {
-      gateBadge.textContent = "Admin: غير مفعل في /admins";
-      gateBadge.className = "badge err";
-      renderPublisherDiagnostic(
-        false,
-        "تعذر التحقق من مستند /admins/{uid}",
-        `أنشئ المستند admins/${user.uid} داخل القاعدة ${NAMED_DATABASE_ID} بالحقول { email: "${AUTHORIZED_PUBLISHER_EMAIL}", createdAt: <ServerTimestamp> }. السبب: ${e.message}`
-      );
-      return false;
     }
+
+    gateBadge.textContent = res.reason === "unauthorized_uid"
+      ? "Admin: UID غير مخول"
+      : res.reason === "token_claim_mismatch"
+        ? "Admin: عدم تطابق Token Claims"
+        : "Admin: حساب غير مخول";
+    gateBadge.className = "badge err";
+    renderPublisherDiagnostic(false, res.title, res.details);
+    return false;
   }
 
   window.initFirebaseFromInput = () => {
@@ -1066,6 +2582,7 @@
         if (ok) await loadPublishedStories();
       } else {
         adminVerified = false;
+        setCatalogMutationLock(false);
         badge.textContent = "Firebase: غير مسجل";
         badge.className = "badge";
         logoutBtn.style.display = "none";
@@ -1082,7 +2599,7 @@
       showToast("✓ تم التحقق من صلاحية الناشر في القاعدة المعتمدة", "ok");
       await loadPublishedStories();
     } else {
-      showToast("تعذر التحقق من /admins/{uid} بعد — راجع التفاصيل أسفل الزر", "err");
+      showToast("فشل التحقق من صلاحية الناشر — راجع التفاصيل أسفل الزر", "err");
     }
   };
 
@@ -1106,35 +2623,104 @@
     }
   };
 
-  // --- Safe DOM Catalog List ---
+  // --- Safe DOM Catalog List (Single authoritative implementation) ---
   window.loadPublishedStories = async () => {
     if (!auth?.currentUser) return;
+    if (!adminVerified) {
+      const ok = await verifyAdminAccess(auth.currentUser);
+      if (!ok) return;
+    }
     const listEl = document.getElementById("publishedList");
     listEl.textContent = "جاري التحميل من القاعدة المعتمدة...";
     try {
-      const data = await firestoreRestRequest({
-        operation: "LIST_STORIES",
-        path: "/stories?pageSize=100",
-        method: "GET"
+      const result = await loadCatalogStoriesCore({
+        authObj: auth,
+        projectId: activeConfig?.projectId || EXPECTED_PROJECT_ID,
+        databaseId: NAMED_DATABASE_ID,
+        logFn: log
       });
-      const docs = (data.documents || []).map(decodeFirestoreDoc);
+
+      const isFallback = result.mode === "published_readonly_fallback";
+      setCatalogMutationLock(isFallback);
       listEl.textContent = "";
-      if (docs.length === 0) {
-        listEl.textContent = "لا توجد قصص مسجلة في الكتالوج حالياً.";
+
+      if (isFallback) {
+        const warnBox = document.createElement("div");
+        warnBox.className = "notice-box warn";
+        warnBox.dataset.readonlyMode = "true";
+        const strong = document.createElement("strong");
+        strong.textContent = "Read-only — Published Stories Only";
+        const msg = document.createElement("div");
+        msg.style.marginTop = "4px";
+        msg.textContent =
+          `تم تفعيل وضع القراءة فقط (القصص المنشورة فقط) بعد رفض الاستعلام الكامل (${result.fullQueryError?.code}: ${result.fullQueryError?.message}). ` +
+          `المسودات غير ظاهرة، وجميع أزرار التعديل والحذف والنشر معطلة حتى مراجعة تصاريح Firestore.`;
+        warnBox.append(strong, msg);
+        listEl.appendChild(warnBox);
+      }
+
+      if (result.malformedEntries.length > 0) {
+        const malBox = document.createElement("div");
+        malBox.className = "notice-box err";
+        malBox.textContent = `تحذير تشخيصي: تم تجاهل ${result.malformedEntries.length} عناصر استجابة غير مكتملة: ${result.malformedEntries.join("; ")}`;
+        listEl.appendChild(malBox);
+      }
+
+      if (result.docs.length === 0) {
+        const empty = document.createElement("div");
+        empty.style.cssText = "color:var(--muted);font-size:13px;padding:10px;";
+        empty.textContent = isFallback
+          ? "لا توجد قصص منشورة (isPublished == true) في وضع القراءة فقط."
+          : "لا توجد قصص مسجلة في الكتالوج حالياً.";
+        listEl.appendChild(empty);
         return;
       }
 
-      docs.forEach((docItem) => {
+      result.docs.forEach((docItem) => {
         const f = docItem.fields;
         const slug = docItem.id;
-        const isLegacy = isLegacySnakeCaseStory(f);
+        const cls = docItem.classification;
 
         const rowDiv = document.createElement("div");
         rowDiv.className = "story-item";
+        rowDiv.dataset.classification = cls;
 
         const left = document.createElement("div");
         left.className = "row";
 
+        if (cls === STORY_CLASSIFICATION.INCOMPLETE) {
+          const infoWrap = document.createElement("div");
+          const titleEl = document.createElement("strong");
+          titleEl.style.color = "var(--err)";
+          titleEl.textContent = `${slug} — Incomplete record`;
+
+          const metaEl = document.createElement("div");
+          metaEl.style.cssText = "font-size:12px;color:var(--muted);";
+          const presentKeys = Object.keys(f).join(", ") || "none";
+          metaEl.textContent = `سجل غير مكتمل/تجريبي • الحقول الموجودة: [${presentKeys}] • النواقص: ${docItem.diagnostics.join(" | ")}`;
+
+          infoWrap.append(titleEl, metaEl);
+          const incBadge = document.createElement("span");
+          incBadge.className = "badge err";
+          incBadge.textContent = docItem.isProbeOrTest ? "Incomplete / Probe" : "Incomplete record";
+          left.append(infoWrap, incBadge);
+
+          const right = document.createElement("div");
+          right.className = "row";
+          const cleanBtn = document.createElement("button");
+          cleanBtn.type = "button";
+          cleanBtn.className = "danger tiny story-mutate-btn";
+          cleanBtn.textContent = "تنظيف سجل غير مكتمل";
+          cleanBtn.disabled = isFallback;
+          cleanBtn.addEventListener("click", () => deleteIncompleteStory(slug, f));
+          right.appendChild(cleanBtn);
+
+          rowDiv.append(left, right);
+          listEl.appendChild(rowDiv);
+          return;
+        }
+
+        const isLegacy = cls === STORY_CLASSIFICATION.LEGACY_V1;
         const img = document.createElement("img");
         img.src = safeUrlOrEmpty(f.coverUrl || f.cover_url);
         img.alt = String(f.title || slug);
@@ -1151,7 +2737,9 @@
         const pages = f.pageCount ?? f.page_count ?? "?";
         const ver = f.version ? `v${String(f.version).padStart(3, "0")}` : "legacy";
         const pubState = f.isPublished === false ? "مسودة" : "منشور";
-        const avg = typeof f.averageRating === "number" ? `${f.averageRating.toFixed(1)}/10 (${f.ratingCount || 0})` : "بدون تقييم";
+        const avg = typeof f.ratingCount === "number" && f.ratingCount > 0 && typeof f.averageRating === "number"
+          ? `${f.averageRating.toFixed(1)}/10 (${f.ratingCount})`
+          : "New";
         metaEl.textContent = `${slug} • ${f.category || ""} • ${lang} • ${pages} صفحات • ${ver} • ${pubState} • ★ ${avg}`;
 
         infoWrap.append(titleEl, metaEl);
@@ -1169,14 +2757,16 @@
 
         const editBtn = document.createElement("button");
         editBtn.type = "button";
-        editBtn.className = "secondary tiny";
+        editBtn.className = "secondary tiny story-mutate-btn";
         editBtn.textContent = isLegacy ? "ترحيل وتعديل" : "تعديل";
+        editBtn.disabled = isFallback;
         editBtn.addEventListener("click", () => editStory(slug, f));
 
         const delBtn = document.createElement("button");
         delBtn.type = "button";
-        delBtn.className = "danger tiny";
+        delBtn.className = "danger tiny story-mutate-btn";
         delBtn.textContent = "حذف";
+        delBtn.disabled = isFallback;
         delBtn.addEventListener("click", () => deleteStory(slug));
 
         right.append(editBtn, delBtn);
@@ -1184,14 +2774,50 @@
         listEl.appendChild(rowDiv);
       });
     } catch (e) {
-      listEl.textContent = `تعذر تحميل الكتالوج: ${e.message}`;
+      setCatalogMutationLock(false);
+      listEl.textContent = "";
+      const errBox = document.createElement("div");
+      errBox.className = "notice-box err";
+      errBox.textContent = `تعذر تحميل الكتالوج (لا يوجد fallback لهذا النوع من الأخطاء): ${e.message}`;
+      listEl.appendChild(errBox);
+    }
+  };
+
+  window.deleteIncompleteStory = async (slug, fields) => {
+    if (catalogReadOnlyFallback) {
+      return showToast("التنظيف معطّل في وضع القراءة فقط (Read-only — Published Stories Only).", "err");
+    }
+    const previewFields = JSON.stringify(fields || {});
+    if (!confirm(`تنظيف مؤكد لسجل غير مكتمل:\nالمعرف: ${slug}\nالحقول: ${previewFields}\n\nهل تؤكد حذف هذا السجل غير المكتمل من Firestore فقط؟`)) {
+      return;
+    }
+    try {
+      await deleteIncompleteRecordCore({
+        storyId: slug,
+        confirmed: true,
+        authObj: auth,
+        projectId: activeConfig?.projectId || EXPECTED_PROJECT_ID,
+        databaseId: NAMED_DATABASE_ID,
+        logFn: log
+      });
+      showToast(`تم تنظيف السجل غير المكتمل "${slug}"`, "ok");
+      await loadPublishedStories();
+    } catch (e) {
+      showToast("تعذر حذف السجل غير المكتمل: " + e.message, "err");
     }
   };
 
   window.editStory = async (slug, fields) => {
+    if (catalogReadOnlyFallback) {
+      return showToast("التعديل معطّل في وضع القراءة فقط (Read-only — Published Stories Only).", "err");
+    }
     try {
+      const classified = classifyStoryCatalogDoc({ id: slug, fields });
+      if (classified.classification === STORY_CLASSIFICATION.INCOMPLETE) {
+        throw new Error(`لا يمكن فتح "${slug}" للتعديل لأنه سجل غير مكتمل (${classified.diagnostics.join(", ")}).`);
+      }
       showToast(`جاري تحميل "${fields.title || slug}"...`);
-      const isLegacy = isLegacySnakeCaseStory(fields);
+      const isLegacy = classified.classification === STORY_CLASSIFICATION.LEGACY_V1;
       editState = {
         slug,
         isLegacy,
@@ -1209,6 +2835,8 @@
       onLanguageChanged();
 
       remoteAssetMeta.clear();
+      remoteSfxMeta.clear();
+      switchedToSynthIds.clear();
       for (const prevSfx of customSfxFiles.values()) {
         if (prevSfx?.previewUrl) URL.revokeObjectURL(prevSfx.previewUrl);
       }
@@ -1239,7 +2867,8 @@
           const reconstructedText = (p.words || []).map((w) => (w.sfx ? `[sfx:${w.sfx}]${w.text}` : w.text)).join(" ");
           const img1Url = p.primary_image ? (p.primary_image.startsWith("http") ? safeUrlOrEmpty(p.primary_image) : `${baseDir}/${p.primary_image}`) : "";
           const img2Url = p.secondary_image ? (p.secondary_image.startsWith("http") ? safeUrlOrEmpty(p.secondary_image) : `${baseDir}/${p.secondary_image}`) : "";
-          addPage(reconstructedText, p.start_ms ?? p.startTimeMs ?? "", p.end_ms ?? p.endTimeMs ?? "", img1Url, img2Url, p.swap_at_ms ?? p.swapAtMs ?? "");
+          const box = addPage(reconstructedText, p.start_ms ?? p.startTimeMs ?? "", p.end_ms ?? p.endTimeMs ?? "", img1Url, img2Url, p.swap_at_ms ?? p.swapAtMs ?? "");
+          setPageTimingStatus(box, TIMING_STATUS.ESTIMATED, null);
         });
 
         const legacyAudioUrl = safeUrlOrEmpty(fields.audio_url);
@@ -1247,7 +2876,7 @@
         if (legacyAudioUrl) {
           player.src = legacyAudioUrl;
         }
-        showToast("تم تحميل القصة القديمة — أضف الصوت الرئيسي MP3/AAC وتأكد من البيانات للترحيل", "ok");
+        showToast("تم تحميل القصة القديمة — أضف الصوت الرئيسي MP3/AAC واضبط توقيت الكلمات للترحيل", "ok");
       } else {
         const manifestUrl = safeUrlOrEmpty(fields.manifestUrl);
         if (!manifestUrl) throw new Error("رابط manifestUrl في المستند غير صالح أو غير آمن (يجب أن يبدأ بـ https://).");
@@ -1262,6 +2891,20 @@
         masterAudioIsExportable = true;
         remoteAssetMeta.set("cover", { ...manifest.cover, remoteUrl: `${baseDir}/${manifest.cover.file}` });
         remoteAssetMeta.set("narration", { ...manifest.narration, remoteUrl: narrationUrl });
+
+        // Preserve existing custom or bundled SFX descriptors across edits
+        (manifest.pages || []).forEach((p) => {
+          (p.words || []).forEach((w) => {
+            if (w.sfx && w.sfx.id && !remoteSfxMeta.has(w.sfx.id)) {
+              remoteSfxMeta.set(w.sfx.id, {
+                id: w.sfx.id,
+                file: w.sfx.file,
+                sha256: w.sfx.sha256,
+                remoteUrl: `${baseDir}/${w.sfx.file}`
+              });
+            }
+          });
+        });
 
         try {
           const audioRes = await fetch(narrationUrl);
@@ -1284,7 +2927,7 @@
           const pageBox = addPage(reconstructedText, p.startTimeMs, p.endTimeMs, img1Url, img2Url, p.swapAtMs ?? "");
           pageBox.dataset.prevPrimaryImage = p.primaryImage;
           if (p.secondaryImage) pageBox.dataset.prevSecondaryImage = p.secondaryImage;
-          pageBox._importedWords = p.words;
+          setPageTimingStatus(pageBox, TIMING_STATUS.IMPORTED, p.words);
         });
 
         needsTimingReview = false;
@@ -1296,6 +2939,7 @@
       refreshAllPageSlices();
       refreshSfxManager();
       updateDraftBadge();
+      updateStoryTimingGateBanner();
     } catch (e) {
       showToast("فشل تحميل القصة: " + e.message, "err");
       log("❌ خطأ تحميل القصة: " + e.message);
@@ -1303,6 +2947,9 @@
   };
 
   window.deleteStory = async (slug) => {
+    if (catalogReadOnlyFallback) {
+      return showToast("الحذف معطّل في وضع القراءة فقط (Read-only — Published Stories Only).", "err");
+    }
     if (!confirm(`هل أنت متأكد من حذف مستند القصة "${slug}" من كتالوج Firestore؟ (لن يتم حذف ملفات GitHub التاريخية لضمان عدم انقطاع الجلسات الحالية)`)) {
       return;
     }
@@ -1310,7 +2957,11 @@
       await firestoreRestRequest({
         operation: "DELETE_STORY",
         path: `/stories/${encodeURIComponent(slug)}`,
-        method: "DELETE"
+        method: "DELETE",
+        authObj: auth,
+        projectId: activeConfig?.projectId || EXPECTED_PROJECT_ID,
+        databaseId: NAMED_DATABASE_ID,
+        logFn: log
       });
       showToast(`تم حذف "${slug}" من كتالوج Firestore`, "ok");
       log(`✓ تم حذف documents/stories/${slug} من القاعدة ${NAMED_DATABASE_ID}. (ملفات CDN محفوظة على GitHub)`);
@@ -1359,7 +3010,9 @@
         text: box.querySelector(".p-text").value,
         startTimeMs: parseInt(box.querySelector(".p-start-ms").value, 10) || 0,
         endTimeMs: parseInt(box.querySelector(".p-end-ms").value, 10) || 0,
-        swapAtMs: box.querySelector(".p-swap-ms").value
+        swapAtMs: box.querySelector(".p-swap-ms").value,
+        timingStatus: box.dataset.timingStatus || TIMING_STATUS.ESTIMATED,
+        words: Array.isArray(box._alignedWords) ? box._alignedWords : null
       }))
     };
     localStorage.setItem(draftStorageKey(slug), JSON.stringify(draft));
@@ -1381,10 +3034,14 @@
 
       clearPagesContainer();
       (draft.pages || []).forEach((p) => {
-        addPage(p.text || "", p.startTimeMs ?? "", p.endTimeMs ?? "", "", "", p.swapAtMs ?? "");
+        const box = addPage(p.text || "", p.startTimeMs ?? "", p.endTimeMs ?? "", "", "", p.swapAtMs ?? "");
+        if (Array.isArray(p.words) && (p.timingStatus === TIMING_STATUS.IMPORTED || p.timingStatus === TIMING_STATUS.APPROVED)) {
+          setPageTimingStatus(box, p.timingStatus, p.words);
+        }
       });
       refreshAllPageSlices();
       refreshSfxManager();
+      updateStoryTimingGateBanner();
       showToast("تم استرجاع المسودة المحلية (اختر ملفات الوسائط المحلية عند النشر)", "ok");
     } catch (e) {
       showToast("فشل قراءة المسودة: " + e.message, "err");
@@ -1426,6 +3083,8 @@
     pendingFirestoreRetryState = null;
     document.getElementById("btnRetryFirestore").style.display = "none";
     remoteAssetMeta.clear();
+    remoteSfxMeta.clear();
+    switchedToSynthIds.clear();
     for (const prevSfx of customSfxFiles.values()) {
       if (prevSfx?.previewUrl) URL.revokeObjectURL(prevSfx.previewUrl);
     }
@@ -1465,6 +3124,7 @@
     drawMasterWaveform();
     refreshSfxManager();
     updateDraftBadge();
+    updateStoryTimingGateBanner();
   };
 
   function bindDropzone(zoneEl, inputEl, onFileReady) {
@@ -1533,7 +3193,7 @@
         needsTimingReview = true;
         document.getElementById("timingStaleBanner").style.display = "block";
         boxes.forEach((b) => {
-          b._importedWords = null;
+          setPageTimingStatus(b, TIMING_STATUS.ESTIMATED, null);
           b.querySelector(".p-end-ms").value = "";
           b.querySelector(".p-swap-ms").value = "";
         });
@@ -1541,6 +3201,7 @@
 
       resetSyncTapper();
       refreshAllPageSlices();
+      updateStoryTimingGateBanner();
       showToast("تم رسم الموجة الصوتية وتحديث التقسيمات", "ok");
     } catch (e) {
       showToast("تعذر قراءة الملف الصوتي: " + e.message, "err");
@@ -1588,7 +3249,7 @@
         if (boxes[idx]) {
           boxes[idx].querySelector(".p-start-ms").value = rng.startMs;
           boxes[idx].querySelector(".p-end-ms").value = rng.endMs;
-          boxes[idx]._importedWords = null;
+          setPageTimingStatus(boxes[idx], TIMING_STATUS.ESTIMATED, null);
         }
       });
 
@@ -1610,6 +3271,7 @@
         `تم دمج ${files.length} مقاطع (${(merged.duration).toFixed(2)}s). حمّل WAV المدمج وحوّله إلى MP3/AAC ثم ارفعه في خانة الصوت الرئيسي للنشر.`;
 
       refreshAllPageSlices();
+      updateStoryTimingGateBanner();
       showToast(`تم دمج ${files.length} مقاطع في تسلسل واحد — حوّل الناتج إلى MP3/AAC للنشر`, "ok");
     } catch (e) {
       showToast("فشل دمج المقاطع الصوتية: " + e.message, "err");
@@ -1627,11 +3289,12 @@
     if (syncCursorPage > boxes.length) return;
     const currentMs = Math.round(player.currentTime * 1000);
     boxes[syncCursorPage - 1].querySelector(".p-end-ms").value = currentMs;
-    boxes[syncCursorPage - 1]._importedWords = null;
+    setPageTimingStatus(boxes[syncCursorPage - 1], TIMING_STATUS.ESTIMATED, null);
     showToast(`تم تثبيت نهاية الصفحة ${syncCursorPage} عند ${(currentMs / 1000).toFixed(2)}s`, "ok");
     syncCursorPage++;
     document.getElementById("syncTargetPage").textContent = Math.min(syncCursorPage, boxes.length);
     refreshAllPageSlices();
+    updateStoryTimingGateBanner();
   };
 
   function computePeaks(audioBuffer, numBins = 260) {
@@ -1772,8 +3435,8 @@
 
       curBox.querySelector(".p-end-ms").value = clampedMs;
       nextBox.querySelector(".p-start-ms").value = clampedMs;
-      curBox._importedWords = null;
-      nextBox._importedWords = null;
+      setPageTimingStatus(curBox, TIMING_STATUS.ESTIMATED, null);
+      setPageTimingStatus(nextBox, TIMING_STATUS.ESTIMATED, null);
       drawMasterWaveform();
     });
 
@@ -1781,6 +3444,7 @@
       if (draggingDividerIdx >= 0) {
         draggingDividerIdx = -1;
         refreshAllPageSlices();
+        updateStoryTimingGateBanner();
       }
     });
 
@@ -1826,10 +3490,11 @@
       }
       const splitMs = Math.round(((quietestWin * winSamples) / sr) * 1000);
       boxes[s - 1].querySelector(".p-end-ms").value = splitMs;
-      boxes[s - 1]._importedWords = null;
+      setPageTimingStatus(boxes[s - 1], TIMING_STATUS.ESTIMATED, null);
     }
 
     refreshAllPageSlices();
+    updateStoryTimingGateBanner();
     showToast("✨ تم اقتراح فواصل الصفحات عند لحظات السكون", "ok");
   };
 
@@ -1880,56 +3545,6 @@
     return new Blob([buffer], { type: "audio/wav" });
   }
 
-  // --- Multilingual Words & SFX Parsing ---
-  function parseWordsWithSfx(rawText) {
-    const normalized = rawText.replace(/\[sfx:([a-zA-Z0-9_\-]+)\]\s*/gi, "[sfx:$1]");
-    const rawTokens = normalized.split(/\s+/).filter(Boolean);
-    const result = [];
-    let pendingSfx = null;
-
-    for (const tok of rawTokens) {
-      const soloTag = tok.match(/^\[sfx:([a-zA-Z0-9_\-]+)\]$/i);
-      if (soloTag) { pendingSfx = soloTag[1].toLowerCase(); continue; }
-      const attachedTag = tok.match(/^\[sfx:([a-zA-Z0-9_\-]+)\](.+)$/i);
-      if (attachedTag) {
-        const cleaned = attachedTag[2].replace(/\[.*?\]/g, "");
-        if (cleaned) result.push({ text: cleaned, sfx: attachedTag[1].toLowerCase() });
-        pendingSfx = null;
-      } else {
-        const cleaned = tok.replace(/\[.*?\]/g, "");
-        if (cleaned) result.push({ text: cleaned, sfx: pendingSfx });
-        pendingSfx = null;
-      }
-    }
-    return result;
-  }
-
-  function computeWeightedWords(parsedWords, pageStart, pageEnd) {
-    const pageDuration = Math.max(pageEnd - pageStart, 400);
-    if (parsedWords.length === 0) return [];
-
-    const weights = parsedWords.map((w) => {
-      const lettersCount = w.text.replace(/[^\p{L}\p{N}]/gu, "").length;
-      let weight = Math.max(2.2, lettersCount);
-      if (/(\.\.\.|—|–)/.test(w.text)) weight += 5.5;
-      else if (/[.!?؟]$/.test(w.text)) weight += 4.2;
-      else if (/[,;:،؛]$/.test(w.text)) weight += 2.4;
-      return weight;
-    });
-
-    const totalWeight = weights.reduce((a, b) => a + b, 0);
-    let cursor = pageStart;
-
-    return parsedWords.map((w, idx) => {
-      const dur = (weights[idx] / totalWeight) * pageDuration;
-      const wStart = idx === 0 ? pageStart : Math.round(cursor);
-      const wEnd = idx === parsedWords.length - 1
-        ? pageEnd
-        : Math.max(wStart + 40, Math.min(pageEnd - (parsedWords.length - 1 - idx) * 40, Math.round(cursor + dur)));
-      cursor = wEnd;
-      return { text: w.text, startMs: wStart, endMs: wEnd, sfxId: w.sfx || null };
-    });
-  }
 
   window.renderWordPills = (textareaEl) => {
     const box = textareaEl.closest(".page-box");
@@ -1972,10 +3587,11 @@
     ta.value = ta.value.slice(0, start) + tag + ta.value.slice(end);
     ta.focus();
     ta.selectionStart = ta.selectionEnd = start + tag.length;
-    box._importedWords = null;
+    setPageTimingStatus(box, TIMING_STATUS.ESTIMATED, null);
     renderWordPills(ta);
     refreshAllPageSlices();
     refreshSfxManager();
+    updateStoryTimingGateBanner();
     playSynthSfx(sfxName, btn);
   };
 
@@ -2008,11 +3624,18 @@
       title.style.color = "var(--gold)";
       title.textContent = `[sfx:${sfxId}] `;
       const badge = document.createElement("span");
-      badge.className = "badge";
       const custom = customSfxFiles.get(sfxId);
-      badge.textContent = custom
-        ? `ملف مخصص (${custom.file.name}) • مستخدم ${count}×`
-        : `توليد WAV حتمي (OfflineAudioContext) • مستخدم ${count}×`;
+      const preservedRemote = !switchedToSynthIds.has(sfxId) ? remoteSfxMeta.get(sfxId) : null;
+      if (custom) {
+        badge.className = "badge ok";
+        badge.textContent = `ملف مخصص جديد (${custom.file.name}) • مستخدم ${count}×`;
+      } else if (preservedRemote) {
+        badge.className = "badge info";
+        badge.textContent = `ملف مخصص محفوظ (${preservedRemote.file}) • مستخدم ${count}×`;
+      } else {
+        badge.className = "badge";
+        badge.textContent = `توليد WAV حتمي (OfflineAudioContext) • مستخدم ${count}×`;
+      }
       left.append(title, badge);
 
       const right = document.createElement("div");
@@ -2039,6 +3662,7 @@
         const bytes = new Uint8Array(await f.arrayBuffer());
         const sha256 = await sha256Hex(bytes);
         const ext = f.name.split(".").pop().toLowerCase();
+        switchedToSynthIds.delete(sfxId);
         customSfxFiles.set(sfxId, {
           file: f,
           bytes,
@@ -2059,17 +3683,30 @@
 
       right.append(playBtn, uploadBtn, uploadInp);
 
-      if (custom) {
-        const clearBtn = document.createElement("button");
-        clearBtn.type = "button";
-        clearBtn.className = "danger tiny";
-        clearBtn.textContent = "استخدام التوليد المدمج";
-        clearBtn.addEventListener("click", () => {
-          if (custom.previewUrl) URL.revokeObjectURL(custom.previewUrl);
+      if (custom || preservedRemote) {
+        const synthBtn = document.createElement("button");
+        synthBtn.type = "button";
+        synthBtn.className = "danger tiny";
+        synthBtn.textContent = "تبديل إلى التوليد المدمج";
+        synthBtn.addEventListener("click", () => {
+          if (custom?.previewUrl) URL.revokeObjectURL(custom.previewUrl);
           customSfxFiles.delete(sfxId);
+          switchedToSynthIds.add(sfxId);
           refreshSfxManager();
+          showToast(`تم التحويل إلى التوليد المدمج للمؤثر ${sfxId}`, "ok");
         });
-        right.appendChild(clearBtn);
+        right.appendChild(synthBtn);
+      } else if (switchedToSynthIds.has(sfxId) && remoteSfxMeta.has(sfxId)) {
+        const restoreBtn = document.createElement("button");
+        restoreBtn.type = "button";
+        restoreBtn.className = "secondary tiny";
+        restoreBtn.textContent = "↺ استعادة الملف المخصص السابق";
+        restoreBtn.addEventListener("click", () => {
+          switchedToSynthIds.delete(sfxId);
+          refreshSfxManager();
+          showToast(`تمت استعادة حفظ الملف المخصص ${remoteSfxMeta.get(sfxId).file}`, "ok");
+        });
+        right.appendChild(restoreBtn);
       }
 
       row.append(left, right);
@@ -2135,13 +3772,364 @@
     drawMasterWaveform();
   };
 
+  function setPageTimingStatus(box, status = TIMING_STATUS.ESTIMATED, alignedWords = null) {
+    if (!box) return;
+    box.dataset.timingStatus = status;
+    if (Array.isArray(alignedWords) && alignedWords.length > 0) {
+      box._alignedWords = alignedWords.map((w) => {
+        const sfxId = w.sfx?.id || w.sfxId || null;
+        return {
+          text: w.text,
+          startMs: Math.round(Number(w.startMs)),
+          endMs: Math.round(Number(w.endMs)),
+          ...(sfxId ? { sfxId } : {})
+        };
+      });
+    } else {
+      box._alignedWords = null;
+    }
+    const badge = box.querySelector(".p-timing-badge");
+    if (badge) {
+      if (status === TIMING_STATUS.APPROVED) {
+        badge.className = "badge ok p-timing-badge";
+        badge.textContent = "✓ توقيت كلمات معتمد للنشر";
+      } else if (status === TIMING_STATUS.IMPORTED) {
+        badge.className = "badge info p-timing-badge";
+        badge.textContent = "📥 توقيت مستورد (جاهز للنشر)";
+      } else {
+        badge.className = "badge warn p-timing-badge";
+        badge.textContent = "⏱️ توقيت تقديري (للمعاينة فقط — يمنع النشر)";
+      }
+    }
+    const editorEl = box.querySelector(".word-timing-editor");
+    if (editorEl && editorEl.style.display === "block") {
+      renderWordTimingEditor(box);
+    }
+  }
+
+  function updateStoryTimingGateBanner() {
+    const banner = document.getElementById("storyTimingGateBanner");
+    if (!banner) return;
+    const boxes = [...document.querySelectorAll(".page-box")];
+    const report = boxes.map((b, idx) => ({
+      pageNumber: idx + 1,
+      timingStatus: b.dataset.timingStatus || TIMING_STATUS.ESTIMATED
+    }));
+    const errs = validatePublicationTimingGate({ pageTimingReport: report, needsTimingReview });
+    if (errs.length === 0) {
+      banner.className = "notice-box ok";
+      banner.textContent = "✓ جميع الصفحات تمتلك توقيت كلمات مستورد أو معتمد — القصة جاهزة للتحقق من Schema v2 والنشر.";
+    } else {
+      banner.className = "notice-box warn";
+      banner.textContent = `⏱️ بوابة توقيت الكلمات: ${errs.join(" | ")}`;
+    }
+  }
+
+  function getEffectivePageWords(box) {
+    const pageStart = parseInt(box.querySelector(".p-start-ms").value, 10) || 0;
+    const pageEnd = parseInt(box.querySelector(".p-end-ms").value, 10) || detectedDurationMs;
+    const parsedWords = parseWordsWithSfx(box.querySelector(".p-text").value.trim());
+    const aligned = Array.isArray(box._alignedWords) ? box._alignedWords : null;
+    const canReuseAligned = aligned &&
+      aligned.length === parsedWords.length &&
+      aligned.every((aw, wi) => aw.text === parsedWords[wi].text && (aw.sfxId || null) === (parsedWords[wi].sfx || null));
+
+    if (canReuseAligned) {
+      return aligned.map((aw) => ({
+        text: aw.text,
+        startMs: Math.round(aw.startMs),
+        endMs: Math.round(aw.endMs),
+        sfxId: aw.sfxId || null
+      }));
+    }
+    return computeWeightedWords(parsedWords, pageStart, pageEnd);
+  }
+
+  function playWordSnippetMs(startMs, endMs) {
+    const player = document.getElementById("audioPlayer");
+    if (!player || !player.src) {
+      return showToast("اختر الملف الصوتي الرئيسي أولاً لسماع الكلمة", "err");
+    }
+    if (player._snippetTimer) clearTimeout(player._snippetTimer);
+    player.currentTime = Math.max(0, startMs / 1000);
+    player.play();
+    const waitMs = Math.max(120, endMs - startMs);
+    player._snippetTimer = setTimeout(() => {
+      player.pause();
+    }, waitMs);
+  }
+
+  function renderWordTimingEditor(box) {
+    const editorEl = box.querySelector(".word-timing-editor");
+    if (!editorEl) return;
+    editorEl.textContent = "";
+
+    const pageStart = parseInt(box.querySelector(".p-start-ms").value, 10) || 0;
+    const pageEnd = parseInt(box.querySelector(".p-end-ms").value, 10) || detectedDurationMs;
+    const words = getEffectivePageWords(box);
+
+    if (words.length === 0) {
+      const emptyMsg = document.createElement("div");
+      emptyMsg.style.cssText = "font-size:12px;color:var(--muted);";
+      emptyMsg.textContent = "أدخل نص الصفحة أولاً لعرض محرر توقيت الكلمات.";
+      editorEl.appendChild(emptyMsg);
+      return;
+    }
+
+    const headRow = document.createElement("div");
+    headRow.className = "row";
+    headRow.style.cssText = "justify-content:space-between;margin-bottom:8px;";
+    const hint = document.createElement("span");
+    hint.style.cssText = "font-size:11px;color:var(--muted);";
+    hint.textContent = `نطاق الصفحة الكلي: ${pageStart}ms → ${pageEnd}ms (اضبط كل كلمة ثم اضغط اعتماد)`;
+
+    const approveBtn = document.createElement("button");
+    approveBtn.type = "button";
+    approveBtn.className = "tiny";
+    approveBtn.textContent = "✓ اعتماد توقيت كلمات الصفحة";
+    approveBtn.addEventListener("click", () => {
+      const currentRows = [...editorEl.querySelectorAll(".word-timing-row")].map((rowEl, idx) => ({
+        text: words[idx].text,
+        startMs: parseInt(rowEl.querySelector(".wt-start").value, 10),
+        endMs: parseInt(rowEl.querySelector(".wt-end").value, 10)
+      }));
+      const parsed = parseWordsWithSfx(box.querySelector(".p-text").value.trim());
+      const check = applyImportedWordTimings(parsed, pageStart, pageEnd, currentRows);
+      if (!check.ok) {
+        return showToast(check.errors[0], "err");
+      }
+      setPageTimingStatus(box, TIMING_STATUS.APPROVED, check.words);
+      updateStoryTimingGateBanner();
+      showToast("✓ تم اعتماد توقيت كلمات الصفحة للنشر", "ok");
+    });
+
+    headRow.append(hint, approveBtn);
+    editorEl.appendChild(headRow);
+
+    words.forEach((w, idx) => {
+      const rowEl = document.createElement("div");
+      rowEl.className = "word-timing-row";
+
+      const numSpan = document.createElement("span");
+      numSpan.style.color = "var(--muted)";
+      numSpan.textContent = `#${idx + 1}`;
+
+      const wordSpan = document.createElement("span");
+      wordSpan.style.fontWeight = "700";
+      wordSpan.textContent = w.sfxId ? `${w.text} [🔊${w.sfxId}]` : w.text;
+
+      const sInp = document.createElement("input");
+      sInp.type = "number";
+      sInp.className = "wt-start";
+      sInp.value = String(w.startMs);
+      sInp.style.cssText = "padding:4px 6px;font-size:12px;";
+
+      const eInp = document.createElement("input");
+      eInp.type = "number";
+      eInp.className = "wt-end";
+      eInp.value = String(w.endMs);
+      eInp.style.cssText = "padding:4px 6px;font-size:12px;";
+
+      const syncFromInputs = () => {
+        const snapshot = [...editorEl.querySelectorAll(".word-timing-row")].map((r, ri) => ({
+          text: words[ri].text,
+          startMs: parseInt(r.querySelector(".wt-start").value, 10) || 0,
+          endMs: parseInt(r.querySelector(".wt-end").value, 10) || 0,
+          ...(words[ri].sfxId ? { sfxId: words[ri].sfxId } : {})
+        }));
+        box._alignedWords = snapshot;
+        box.dataset.timingStatus = TIMING_STATUS.APPROVED;
+        const badge = box.querySelector(".p-timing-badge");
+        if (badge) {
+          badge.className = "badge ok p-timing-badge";
+          badge.textContent = "✓ توقيت كلمات معتمد للنشر";
+        }
+        updateStoryTimingGateBanner();
+      };
+      sInp.addEventListener("change", syncFromInputs);
+      eInp.addEventListener("change", syncFromInputs);
+
+      const actWrap = document.createElement("div");
+      actWrap.className = "row";
+      actWrap.style.gap = "4px";
+
+      const minusBtn = document.createElement("button");
+      minusBtn.type = "button";
+      minusBtn.className = "secondary tiny";
+      minusBtn.textContent = "-100ms";
+      minusBtn.addEventListener("click", () => {
+        const curS = parseInt(sInp.value, 10) || pageStart;
+        const curE = parseInt(eInp.value, 10) || (curS + 100);
+        eInp.value = String(Math.max(curS + 50, curE - 100));
+        syncFromInputs();
+      });
+
+      const plusBtn = document.createElement("button");
+      plusBtn.type = "button";
+      plusBtn.className = "secondary tiny";
+      plusBtn.textContent = "+100ms";
+      plusBtn.addEventListener("click", () => {
+        const curE = parseInt(eInp.value, 10) || pageStart;
+        eInp.value = String(Math.min(pageEnd, curE + 100));
+        syncFromInputs();
+      });
+
+      const playWordBtn = document.createElement("button");
+      playWordBtn.type = "button";
+      playWordBtn.className = "secondary tiny";
+      playWordBtn.textContent = "▶";
+      playWordBtn.title = "سماع مقطع الكلمة";
+      playWordBtn.addEventListener("click", () => {
+        playWordSnippetMs(parseInt(sInp.value, 10) || 0, parseInt(eInp.value, 10) || 0);
+      });
+
+      actWrap.append(minusBtn, plusBtn, playWordBtn);
+      rowEl.append(numSpan, wordSpan, sInp, eInp, actWrap);
+      editorEl.appendChild(rowEl);
+    });
+  }
+
+  function stopWordTapper() {
+    if (!activeWordTapper) return;
+    if (activeWordTapper.keyHandler) {
+      window.removeEventListener("keydown", activeWordTapper.keyHandler);
+    }
+    if (activeWordTapper.tapperBox) {
+      activeWordTapper.tapperBox.style.display = "none";
+    }
+    activeWordTapper = null;
+  }
+
+  function startWordTapperForPage(box) {
+    const player = document.getElementById("audioPlayer");
+    if (!player || !player.src) {
+      return showToast("اختر الملف الصوتي الرئيسي أولاً لاستخدام المسجّل التفاعلي", "err");
+    }
+    const parsedWords = parseWordsWithSfx(box.querySelector(".p-text").value.trim());
+    if (parsedWords.length === 0) {
+      return showToast("أدخل كلمات الصفحة أولاً", "err");
+    }
+
+    stopWordTapper();
+    const pageStart = parseInt(box.querySelector(".p-start-ms").value, 10) || 0;
+    const pageEnd = parseInt(box.querySelector(".p-end-ms").value, 10) || detectedDurationMs;
+    const tapperBox = box.querySelector(".word-tapper-box");
+    const statusLabel = box.querySelector(".wt-tapper-label");
+    tapperBox.style.display = "block";
+
+    const recorded = [];
+    let wordIdx = 0;
+    let cursorMs = pageStart;
+
+    const refreshLabel = () => {
+      if (wordIdx < parsedWords.length) {
+        statusLabel.textContent = `الكلمة ${wordIdx + 1}/${parsedWords.length}: "${parsedWords[wordIdx].text}" — اضغط [مسافة Space] أو زر التثبيت عند انتهائها`;
+      }
+    };
+
+    const stampWord = () => {
+      if (!activeWordTapper || wordIdx >= parsedWords.length) return;
+      const isLast = wordIdx === parsedWords.length - 1;
+      const minRemainingWords = parsedWords.length - 1 - wordIdx;
+      const rawMs = Math.round(player.currentTime * 1000);
+      const endMs = isLast
+        ? pageEnd
+        : Math.max(cursorMs + 60, Math.min(pageEnd - minRemainingWords * 60, rawMs));
+
+      recorded.push({
+        text: parsedWords[wordIdx].text,
+        startMs: cursorMs,
+        endMs,
+        ...(parsedWords[wordIdx].sfx ? { sfxId: parsedWords[wordIdx].sfx } : {})
+      });
+      cursorMs = endMs;
+      wordIdx++;
+
+      if (wordIdx >= parsedWords.length) {
+        player.pause();
+        setPageTimingStatus(box, TIMING_STATUS.APPROVED, recorded);
+        updateStoryTimingGateBanner();
+        stopWordTapper();
+        const editorEl = box.querySelector(".word-timing-editor");
+        if (editorEl) {
+          editorEl.style.display = "block";
+          renderWordTimingEditor(box);
+        }
+        showToast("✓ اكتمل التقاط توقيت كلمات الصفحة واعتماده!", "ok");
+      } else {
+        refreshLabel();
+      }
+    };
+
+    const keyHandler = (e) => {
+      if (e.code === "Space" && document.activeElement?.tagName !== "TEXTAREA" && document.activeElement?.tagName !== "INPUT") {
+        e.preventDefault();
+        stampWord();
+      }
+    };
+
+    activeWordTapper = { box, tapperBox, keyHandler, stampWord };
+    window.addEventListener("keydown", keyHandler);
+    refreshLabel();
+    player.currentTime = Math.max(0, pageStart / 1000);
+    player.play();
+  }
+
+  function importWordTimingsForBox(box, items) {
+    const pageStart = parseInt(box.querySelector(".p-start-ms").value, 10) || 0;
+    const pageEnd = parseInt(box.querySelector(".p-end-ms").value, 10) || detectedDurationMs;
+    const parsedWords = parseWordsWithSfx(box.querySelector(".p-text").value.trim());
+    const res = applyImportedWordTimings(parsedWords, pageStart, pageEnd, items);
+    if (!res.ok) {
+      throw new Error(res.errors.join(" | "));
+    }
+    setPageTimingStatus(box, TIMING_STATUS.IMPORTED, res.words);
+    updateStoryTimingGateBanner();
+    const editorEl = box.querySelector(".word-timing-editor");
+    if (editorEl && editorEl.style.display === "block") renderWordTimingEditor(box);
+  }
+
+  window.importGlobalWordTimingFile = async (file) => {
+    if (!file) return;
+    try {
+      const json = JSON.parse(await file.text());
+      const boxes = [...document.querySelectorAll(".page-box")];
+      if (boxes.length === 0) throw new Error("أضف صفحات القصة أولاً.");
+
+      if (Array.isArray(json.pages)) {
+        if (json.pages.length !== boxes.length) {
+          throw new Error(`عدد صفحات ملف المحاذاة (${json.pages.length}) لا يطابق صفحات الاستوديو (${boxes.length}).`);
+        }
+        for (let i = 0; i < boxes.length; i++) {
+          const pData = json.pages[i];
+          if (Number.isInteger(pData.startTimeMs)) boxes[i].querySelector(".p-start-ms").value = pData.startTimeMs;
+          if (Number.isInteger(pData.endTimeMs)) boxes[i].querySelector(".p-end-ms").value = pData.endTimeMs;
+        }
+        refreshAllPageSlices();
+        for (let i = 0; i < boxes.length; i++) {
+          importWordTimingsForBox(boxes[i], json.pages[i].words);
+        }
+        showToast(`📥 تم استيراد محاذاة الكلمات لـ ${boxes.length} صفحات بنجاح`, "ok");
+      } else if (Array.isArray(json.words) && boxes.length === 1) {
+        importWordTimingsForBox(boxes[0], json.words);
+        showToast("📥 تم استيراد محاذاة الصفحة الأولى بنجاح", "ok");
+      } else {
+        throw new Error("صيغة JSON غير مدعومة: يجب أن يحتوي الملف على مصفوفة pages[{ words:[...] }].");
+      }
+    } catch (e) {
+      showToast("فشل استيراد ملف التوقيت: " + e.message, "err");
+      log("❌ استيراد التوقيت: " + e.message);
+    }
+  };
+
   window.autoDistributeAndSlice = () => {
     document.querySelectorAll(".page-box").forEach((box) => {
-      box._importedWords = null;
+      setPageTimingStatus(box, TIMING_STATUS.ESTIMATED, null);
       box.querySelector(".p-end-ms").value = "";
     });
     refreshAllPageSlices();
-    showToast("تم توزيع المقاطع حسب طول النص (توقيت تقديري)", "ok");
+    updateStoryTimingGateBanner();
+    showToast("تم توزيع المقاطع حسب طول النص (توقيت تقديري للمعاينة فقط)", "ok");
   };
 
   window.nudgePageEnd = (btn, deltaMs) => {
@@ -2150,8 +4138,9 @@
     const startVal = parseInt(box.querySelector(".p-start-ms").value, 10) || 0;
     const currentEnd = parseInt(endInput.value, 10) || (startVal + 1000);
     endInput.value = Math.min(detectedDurationMs, Math.max(startVal + 250, currentEnd + deltaMs));
-    box._importedWords = null;
+    setPageTimingStatus(box, TIMING_STATUS.ESTIMATED, null);
     refreshAllPageSlices();
+    updateStoryTimingGateBanner();
   };
 
   window.addPage = (text = "", startMs = "", endMs = "", existingImg1Url = "", existingImg2Url = "", swapAtMs = "") => {
@@ -2163,6 +4152,7 @@
     const div = document.createElement("div");
     div.className = "page-box";
     div.dataset.pageId = pageId;
+    div.dataset.timingStatus = TIMING_STATUS.ESTIMATED;
 
     const header = document.createElement("div");
     header.className = "row";
@@ -2177,6 +4167,7 @@
     removeBtn.className = "danger tiny";
     removeBtn.textContent = "حذف الصفحة";
     removeBtn.addEventListener("click", () => {
+      if (activeWordTapper?.box === div) stopWordTapper();
       const clipUrl = pagePreviewClipUrls.get(pageId);
       if (clipUrl) { URL.revokeObjectURL(clipUrl); pagePreviewClipUrls.delete(pageId); }
       const imgs = pageImageObjectUrls.get(pageId);
@@ -2188,6 +4179,7 @@
       div.remove();
       refreshAllPageSlices();
       refreshSfxManager();
+      updateStoryTimingGateBanner();
     });
     header.append(titleLabel, removeBtn);
 
@@ -2249,7 +4241,7 @@
     const dz2 = buildImgDropzone("dz-secondary", "85px", "+ مشهد ثاني (اختياري)", existingImg2Url, "img2");
     imgsCol.append(dz1, dz2);
 
-    // Right Column: Text + SFX + Preview Audio
+    // Right Column: Text + SFX + Preview Audio + Word Timing Controls
     const rightCol = document.createElement("div");
 
     const sfxBar = document.createElement("div");
@@ -2278,10 +4270,11 @@
     ta.style.direction = langDir;
     ta.value = text;
     ta.addEventListener("input", () => {
-      div._importedWords = null;
+      setPageTimingStatus(div, TIMING_STATUS.ESTIMATED, null);
       renderWordPills(ta);
       refreshAllPageSlices();
       refreshSfxManager();
+      updateStoryTimingGateBanner();
     });
 
     const pills = document.createElement("div");
@@ -2339,7 +4332,11 @@
     inpE.type = "number"; inpE.className = "p-end-ms";
     inpE.value = endMs === "" ? "" : String(endMs);
     inpE.style.cssText = "width:86px;padding:4px 7px;";
-    inpE.addEventListener("change", () => { div._importedWords = null; refreshAllPageSlices(); });
+    inpE.addEventListener("change", () => {
+      setPageTimingStatus(div, TIMING_STATUS.ESTIMATED, null);
+      refreshAllPageSlices();
+      updateStoryTimingGateBanner();
+    });
 
     const nudgeMinus = document.createElement("button");
     nudgeMinus.type = "button"; nudgeMinus.className = "secondary tiny"; nudgeMinus.textContent = "-0.25s";
@@ -2359,13 +4356,93 @@
     timingInputs.append(lblS, inpS, lblE, inpE, nudgeMinus, nudgePlus, lblSwap, inpSwap);
     timingRow.appendChild(timingInputs);
 
-    audioBox.append(audioTop, miniWave, playerRow, timingRow);
+    // Word Timing Gate Bar + Collapsible Table Editor + Interactive Word Tapper
+    const wtBar = document.createElement("div");
+    wtBar.className = "word-timing-bar";
+    const wtBadge = document.createElement("span");
+    wtBadge.className = "badge warn p-timing-badge";
+    wtBadge.textContent = "⏱️ توقيت تقديري (للمعاينة فقط — يمنع النشر)";
+
+    const wtActions = document.createElement("div");
+    wtActions.className = "row";
+
+    const editWordsBtn = document.createElement("button");
+    editWordsBtn.type = "button";
+    editWordsBtn.className = "secondary tiny";
+    editWordsBtn.textContent = "⏱️ ضبط واعتماد الكلمات";
+
+    const tapWordsBtn = document.createElement("button");
+    tapWordsBtn.type = "button";
+    tapWordsBtn.className = "secondary tiny";
+    tapWordsBtn.textContent = "🥁 التقاط توقيت تفاعلي";
+    tapWordsBtn.addEventListener("click", () => startWordTapperForPage(div));
+
+    const pageJsonInp = document.createElement("input");
+    pageJsonInp.type = "file";
+    pageJsonInp.accept = ".json,application/json";
+    pageJsonInp.style.display = "none";
+    pageJsonInp.addEventListener("change", async () => {
+      const f = pageJsonInp.files[0];
+      pageJsonInp.value = "";
+      if (!f) return;
+      try {
+        const parsedJson = JSON.parse(await f.text());
+        const items = Array.isArray(parsedJson) ? parsedJson : parsedJson.words;
+        importWordTimingsForBox(div, items);
+        showToast("📥 تم استيراد محاذاة كلمات الصفحة بنجاح", "ok");
+      } catch (e) {
+        showToast("خطأ في استيراد محاذاة الصفحة: " + e.message, "err");
+      }
+    });
+
+    const importPageBtn = document.createElement("button");
+    importPageBtn.type = "button";
+    importPageBtn.className = "secondary tiny";
+    importPageBtn.textContent = "📥 JSON صفحة";
+    importPageBtn.addEventListener("click", () => pageJsonInp.click());
+
+    const wtEditor = document.createElement("div");
+    wtEditor.className = "word-timing-editor";
+    editWordsBtn.addEventListener("click", () => {
+      const opening = wtEditor.style.display !== "block";
+      wtEditor.style.display = opening ? "block" : "none";
+      if (opening) renderWordTimingEditor(div);
+    });
+
+    const tapperBox = document.createElement("div");
+    tapperBox.className = "word-tapper-box";
+    const tapperLabel = document.createElement("div");
+    tapperLabel.className = "wt-tapper-label";
+    tapperLabel.style.cssText = "font-size:12px;color:var(--gold);margin-bottom:6px;font-weight:700;";
+    const tapperRow = document.createElement("div");
+    tapperRow.className = "row";
+    const tapStampBtn = document.createElement("button");
+    tapStampBtn.type = "button";
+    tapStampBtn.className = "tiny";
+    tapStampBtn.textContent = "⚡ تثبيت نهاية الكلمة الآن (Space)";
+    tapStampBtn.addEventListener("click", () => activeWordTapper?.stampWord?.());
+    const tapCancelBtn = document.createElement("button");
+    tapCancelBtn.type = "button";
+    tapCancelBtn.className = "danger tiny";
+    tapCancelBtn.textContent = "إلغاء الالتقاط";
+    tapCancelBtn.addEventListener("click", () => {
+      document.getElementById("audioPlayer")?.pause();
+      stopWordTapper();
+    });
+    tapperRow.append(tapStampBtn, tapCancelBtn);
+    tapperBox.append(tapperLabel, tapperRow);
+
+    wtActions.append(editWordsBtn, tapWordsBtn, importPageBtn, pageJsonInp);
+    wtBar.append(wtBadge, wtActions);
+
+    audioBox.append(audioTop, miniWave, playerRow, timingRow, wtBar, tapperBox, wtEditor);
     rightCol.append(sfxBar, ta, pills, audioBox);
     grid.append(imgsCol, rightCol);
     div.append(header, grid);
     container.appendChild(div);
 
     renderWordPills(ta);
+    updateStoryTimingGateBanner();
     return div;
   };
 
@@ -2384,101 +4461,9 @@
     resetSyncTapper();
     refreshAllPageSlices();
     refreshSfxManager();
+    updateStoryTimingGateBanner();
   };
 
-  // --- Schema v2 Validation (mirrors schema/validate-story-bundle.mjs 1:1) ---
-  function validateManifestV2(manifest, durationToleranceMs = 1500) {
-    const errors = [];
-    if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
-      return ["Manifest must be a JSON object."];
-    }
-    if (manifest.schemaVersion !== 2) errors.push(`schemaVersion must be 2 (got ${manifest.schemaVersion}).`);
-    if (typeof manifest.storyId !== "string" || !SLUG_RE.test(manifest.storyId) || manifest.storyId.length < 2 || manifest.storyId.length > 64) {
-      errors.push("storyId must be a lowercase snake_case slug (2-64 chars).");
-    }
-    if (!Number.isInteger(manifest.version) || manifest.version < 1) errors.push("version must be an integer >= 1.");
-    if (typeof manifest.title !== "string" || manifest.title.trim().length === 0 || manifest.title.length > 120) {
-      errors.push("title must be a non-empty string up to 120 chars.");
-    }
-    if (!["en", "ar"].includes(manifest.language)) errors.push(`language must be 'en' or 'ar' (got ${manifest.language}).`);
-    if (!Number.isInteger(manifest.totalDurationMs) || manifest.totalDurationMs <= 0) {
-      errors.push("totalDurationMs must be a positive integer.");
-    }
-
-    const n = manifest.narration;
-    if (!n || typeof n !== "object") errors.push("narration object is required.");
-    else {
-      if (typeof n.file !== "string" || !RELATIVE_SAFE_RE.test(n.file) || !NARRATION_EXT_RE.test(n.file)) {
-        errors.push("narration.file must be a safe relative audio path (.mp3, .m4a, .ogg, .aac).");
-      }
-      if (!SHA256_RE.test(n.sha256 || "")) errors.push("narration.sha256 must be 64 lowercase hex chars.");
-      if (!Number.isInteger(n.sizeBytes) || n.sizeBytes <= 0) errors.push("narration.sizeBytes must be > 0.");
-    }
-
-    const c = manifest.cover;
-    if (!c || typeof c !== "object") errors.push("cover object is required.");
-    else {
-      if (typeof c.file !== "string" || !RELATIVE_SAFE_RE.test(c.file) || !IMAGE_EXT_RE.test(c.file)) {
-        errors.push("cover.file must be a safe relative image path (.webp, .png, .jpg, .jpeg).");
-      }
-      if (!SHA256_RE.test(c.sha256 || "")) errors.push("cover.sha256 must be 64 lowercase hex chars.");
-      if (!Number.isInteger(c.sizeBytes) || c.sizeBytes <= 0) errors.push("cover.sizeBytes must be > 0.");
-      if (!Number.isInteger(c.width) || c.width < 100 || !Number.isInteger(c.height) || c.height < 100) {
-        errors.push("cover width and height must be integers >= 100.");
-      }
-    }
-
-    if (!Array.isArray(manifest.pages) || manifest.pages.length === 0) {
-      errors.push("pages must be a non-empty array.");
-    } else {
-      let prevPageEnd = 0;
-      manifest.pages.forEach((page, idx) => {
-        const expectedNum = idx + 1;
-        if (page.pageNumber !== expectedNum) errors.push(`Page ${idx} must have pageNumber ${expectedNum}.`);
-        if (!Number.isInteger(page.startTimeMs) || page.startTimeMs < 0) errors.push(`Page ${expectedNum}: invalid startTimeMs.`);
-        if (!Number.isInteger(page.endTimeMs) || page.endTimeMs <= page.startTimeMs) errors.push(`Page ${expectedNum}: endTimeMs must be > startTimeMs.`);
-        if (idx > 0 && page.startTimeMs < prevPageEnd) errors.push(`Page ${expectedNum}: overlaps previous page.`);
-        prevPageEnd = page.endTimeMs;
-
-        if (typeof page.primaryImage !== "string" || !RELATIVE_SAFE_RE.test(page.primaryImage) || !page.primaryImage.startsWith("images/") || !IMAGE_EXT_RE.test(page.primaryImage)) {
-          errors.push(`Page ${expectedNum}: primaryImage must be images/*.webp|png|jpg|jpeg.`);
-        }
-        if (page.secondaryImage !== undefined && (typeof page.secondaryImage !== "string" || !RELATIVE_SAFE_RE.test(page.secondaryImage) || !page.secondaryImage.startsWith("images/") || !IMAGE_EXT_RE.test(page.secondaryImage))) {
-          errors.push(`Page ${expectedNum}: secondaryImage invalid.`);
-        }
-        if (page.swapAtMs !== undefined) {
-          if (!page.secondaryImage) errors.push(`Page ${expectedNum}: swapAtMs requires secondaryImage.`);
-          if (!Number.isInteger(page.swapAtMs) || page.swapAtMs < page.startTimeMs || page.swapAtMs > page.endTimeMs) {
-            errors.push(`Page ${expectedNum}: swapAtMs out of page bounds.`);
-          }
-        }
-        if (!Array.isArray(page.words) || page.words.length === 0) {
-          errors.push(`Page ${expectedNum}: words must be non-empty.`);
-        } else {
-          let prevWordEnd = page.startTimeMs;
-          page.words.forEach((w, wIdx) => {
-            if (typeof w.text !== "string" || !w.text.trim()) errors.push(`Page ${expectedNum} word ${wIdx}: empty text.`);
-            if (!Number.isInteger(w.startMs) || w.startMs < page.startTimeMs || !Number.isInteger(w.endMs) || w.endMs <= w.startMs || w.endMs > page.endTimeMs) {
-              errors.push(`Page ${expectedNum} word ${wIdx}: invalid word timing.`);
-            }
-            if (w.startMs < prevWordEnd) errors.push(`Page ${expectedNum} word ${wIdx}: overlaps previous word.`);
-            prevWordEnd = w.endMs;
-            if (w.sfx !== undefined) {
-              if (!SFX_ID_RE.test(w.sfx.id || "") || !RELATIVE_SAFE_RE.test(w.sfx.file || "") || !w.sfx.file.startsWith("sfx/") || !SFX_EXT_RE.test(w.sfx.file) || !SHA256_RE.test(w.sfx.sha256 || "")) {
-                errors.push(`Page ${expectedNum} word ${wIdx}: invalid sfx descriptor.`);
-              }
-            }
-          });
-        }
-      });
-
-      const lastPageEnd = manifest.pages[manifest.pages.length - 1]?.endTimeMs;
-      if (Number.isInteger(manifest.totalDurationMs) && Number.isInteger(lastPageEnd) && Math.abs(manifest.totalDurationMs - lastPageEnd) > durationToleranceMs) {
-        errors.push(`totalDurationMs (${manifest.totalDurationMs}) diverges from last page endTimeMs (${lastPageEnd}).`);
-      }
-    }
-    return errors;
-  }
 
   async function buildBundleDraftAndAssets({ forPreviewOnly = false, targetVersion = 1 } = {}) {
     refreshAllPageSlices();
@@ -2548,38 +4533,16 @@
       });
     });
 
-    for (const sfxId of uniqueSfxIds) {
-      const custom = customSfxFiles.get(sfxId);
-      const prevSfx = (editState?.previousManifest?.pages || [])
-        .flatMap((p) => p.words || [])
-        .map((w) => w.sfx)
-        .find((s) => s && s.id === sfxId);
-      if (custom) {
-        const rel = `sfx/${sfxId}.${custom.ext}`;
-        sfxDescriptors.set(sfxId, { id: sfxId, file: rel, sha256: custom.sha256 });
-        filesToStage.push({
-          bundleRelPath: rel,
-          bytes: custom.bytes,
-          sha256: custom.sha256,
-          previousRelPath: prevSfx && prevSfx.sha256 === custom.sha256 ? prevSfx.file : undefined
-        });
-      } else {
-        const prevSfx = (editState?.previousManifest?.pages || [])
-          .flatMap((p) => p.words || [])
-          .map((w) => w.sfx)
-          .find((s) => s && s.id === sfxId);
-
-        const rendered = await renderSynthSfxToWavBlob(sfxId);
-        const rel = `sfx/${sfxId}.wav`;
-        sfxDescriptors.set(sfxId, { id: sfxId, file: rel, sha256: rendered.sha256 });
-        filesToStage.push({
-          bundleRelPath: rel,
-          bytes: rendered.bytes,
-          sha256: rendered.sha256,
-          previousRelPath: prevSfx && prevSfx.sha256 === rendered.sha256 ? prevSfx.file : undefined
-        });
-      }
-    }
+    const { sfxDescriptors: resolvedSfxDescriptors, sfxFilesToStage } = await resolveSfxAssetsForBuild({
+      uniqueSfxIds,
+      customSfxFiles,
+      remoteSfxMeta,
+      switchedToSynthIds,
+      previousManifest: editState?.previousManifest || null,
+      renderSynthFn: renderSynthSfxToWavBlob
+    });
+    for (const [k, v] of resolvedSfxDescriptors.entries()) sfxDescriptors.set(k, v);
+    filesToStage.push(...sfxFilesToStage);
 
     // Build Schema v2 pages
     const pages = [];
@@ -2622,24 +4585,12 @@
         swapAtMs = rawSwap !== "" ? parseInt(rawSwap, 10) : Math.round((pageStart + pageEnd) / 2);
       }
 
-      const parsedWords = parseWordsWithSfx(box.querySelector(".p-text").value.trim());
-      const imported = Array.isArray(box._importedWords) ? box._importedWords : null;
-      const canReuseImported = imported &&
-        imported.length === parsedWords.length &&
-        imported.every((iw, wi) => iw.text === parsedWords[wi].text && (iw.sfx?.id || null) === (parsedWords[wi].sfx || null));
-
-      const words = canReuseImported
-        ? imported.map((iw) => {
-            const out = { text: iw.text, startMs: iw.startMs, endMs: iw.endMs };
-            const sfxId = iw.sfx?.id || null;
-            if (sfxId && sfxDescriptors.has(sfxId)) out.sfx = sfxDescriptors.get(sfxId);
-            return out;
-          })
-        : computeWeightedWords(parsedWords, pageStart, pageEnd).map((w) => {
-            const out = { text: w.text, startMs: w.startMs, endMs: w.endMs };
-            if (w.sfxId && sfxDescriptors.has(w.sfxId)) out.sfx = sfxDescriptors.get(w.sfxId);
-            return out;
-          });
+      const effectiveWords = getEffectivePageWords(box);
+      const words = effectiveWords.map((w) => {
+        const out = { text: w.text, startMs: w.startMs, endMs: w.endMs };
+        if (w.sfxId && sfxDescriptors.has(w.sfxId)) out.sfx = sfxDescriptors.get(w.sfxId);
+        return out;
+      });
 
       const pageObj = {
         pageNumber: pageNum,
@@ -2668,26 +4619,36 @@
       pages
     };
 
-    return { manifest, filesToStage };
+    const pageTimingReport = boxes.map((box, idx) => ({
+      pageNumber: idx + 1,
+      timingStatus: box.dataset.timingStatus || TIMING_STATUS.ESTIMATED,
+      wordCount: pages[idx]?.words?.length || 0
+    }));
+
+    return { manifest, filesToStage, pageTimingReport };
   }
 
   window.previewJson = async () => {
     const pre = document.getElementById("jsonPreview");
     const statusBox = document.getElementById("schemaValidationStatus");
     const nextVersion = editState?.previousManifest?.version ? editState.previousManifest.version + 1 : 1;
-    const { manifest } = await buildBundleDraftAndAssets({ forPreviewOnly: true, targetVersion: nextVersion });
+    const { manifest, pageTimingReport } = await buildBundleDraftAndAssets({ forPreviewOnly: true, targetVersion: nextVersion });
 
     pre.style.display = "block";
     pre.textContent = JSON.stringify(manifest, null, 2);
 
     const errs = validateManifestV2(manifest);
+    const gateErrs = validatePublicationTimingGate({ pageTimingReport, needsTimingReview });
     statusBox.style.display = "block";
-    if (errs.length === 0) {
+    if (errs.length === 0 && gateErrs.length === 0) {
       statusBox.className = "notice-box ok";
-      statusBox.textContent = "✓ البنية متوافقة مبدئياً مع Story JSON Schema v2 (تتحقق البصمات النهائية عند النشر).";
+      statusBox.textContent = "✓ البنية وتوقيت الكلمات متوافقان مع Story JSON Schema v2 وجاهزان للنشر.";
+    } else if (errs.length === 0) {
+      statusBox.className = "notice-box warn";
+      statusBox.textContent = "⚠️ Schema v2 سليم بنيوياً، لكن بوابة النشر تطلب: " + gateErrs.join(" | ");
     } else {
       statusBox.className = "notice-box warn";
-      statusBox.textContent = "⚠️ ملاحظات التحقق الحالية: " + errs.join(" | ");
+      statusBox.textContent = "⚠️ ملاحظات التحقق الحالية: " + [...errs, ...gateErrs].join(" | ");
     }
   };
 
@@ -2826,243 +4787,21 @@
     if (simAnimFrame) cancelAnimationFrame(simAnimFrame);
   };
 
-  // --- Atomic Git Data API Publisher with Blob Reuse ---
-  function uint8ToBase64(bytes) {
-    let binary = "";
-    const chunk = 0x8000;
-    for (let i = 0; i < bytes.length; i += chunk) {
-      binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
-    }
-    return btoa(binary);
-  }
-
-  async function ghApi(owner, repo, token, endpoint, method = "GET", body = null) {
-    const res = await fetch(`https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${endpoint}`, {
-      method,
-      headers: {
-        "Authorization": `Bearer ${token}`,
-        "Accept": "application/vnd.github+json",
-        "Content-Type": "application/json"
-      },
-      body: body ? JSON.stringify(body) : undefined
-    });
-    const text = await res.text();
-    let json = null;
-    try { json = text ? JSON.parse(text) : null; } catch (_) {}
-    if (!res.ok) {
-      throw new Error(`GitHub API ${method} ${endpoint} (${res.status}): ${json?.message || text}`);
-    }
-    return json;
-  }
-
-  async function computeGitBlobSha1(bytes) {
-    const header = new TextEncoder().encode(`blob ${bytes.byteLength}\0`);
-    const combined = new Uint8Array(header.length + bytes.byteLength);
-    combined.set(header, 0);
-    combined.set(bytes, header.length);
-    const digest = await crypto.subtle.digest("SHA-1", combined);
-    return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
-  }
-
-  async function commitVersionBundleAtomically({ owner, repo, token, storyId, targetVersion, prevVersion, sourceVersionDir, manifest, filesToStage }) {
-    const refData = await ghApi(owner, repo, token, "git/ref/heads/main");
-    const baseCommitSha = refData.object.sha;
-    const commitData = await ghApi(owner, repo, token, `git/commits/${baseCommitSha}`);
-    const baseTreeSha = commitData.tree.sha;
-    const fullTree = await ghApi(owner, repo, token, `git/trees/${baseTreeSha}?recursive=1`);
-
-    const pathToGitBlobSha = new Map();
-    const existingBlobShaSet = new Set();
-    const legacyArtifacts = [];
-    for (const entry of fullTree.tree || []) {
-      if (entry.type === "blob") {
-        pathToGitBlobSha.set(entry.path, { sha: entry.sha, size: entry.size || 0 });
-        existingBlobShaSet.add(entry.sha);
-        if (entry.path.startsWith(`stories/${storyId}/`) && !entry.path.startsWith(`stories/${storyId}/versions/`)) {
-          legacyArtifacts.push(entry.path);
-        }
-      }
-    }
-    if (legacyArtifacts.length > 0) {
-      log(`ℹ️ ملفات قديمة مرصودة في stories/${storyId}/ (لن يُعاد رفعها): ${legacyArtifacts.join(", ")}`);
-    }
-
-    const versionDir = `stories/${storyId}/versions/v${String(targetVersion).padStart(3, "0")}`;
-    const prevVersionDir = sourceVersionDir || (prevVersion ? `stories/${storyId}/versions/v${String(prevVersion).padStart(3, "0")}` : null);
-
-    const treeEntries = [];
-    let reusedCount = 0;
-    let uploadedBytes = 0;
-    let uploadedCount = 0;
-
-    for (const item of filesToStage) {
-      const targetRepoPath = `${versionDir}/${item.bundleRelPath}`;
-      const candidatePrevPath = item.previousRelPath && prevVersionDir ? `${prevVersionDir}/${item.previousRelPath}` : null;
-      const existingPrevBlob = candidatePrevPath ? pathToGitBlobSha.get(candidatePrevPath) : null;
-
-      if (item.bytes) {
-        const localBlobSha = await computeGitBlobSha1(item.bytes);
-        if (existingBlobShaSet.has(localBlobSha)) {
-          treeEntries.push({ path: targetRepoPath, mode: "100644", type: "blob", sha: localBlobSha });
-          reusedCount++;
-          continue;
-        }
-      } else if (existingPrevBlob) {
-        treeEntries.push({ path: targetRepoPath, mode: "100644", type: "blob", sha: existingPrevBlob.sha });
-        reusedCount++;
-        continue;
-      }
-
-      if (!item.bytes) {
-        throw new Error(`تعذر العثور على الملف السابق (${candidatePrevPath || item.bundleRelPath}) في المستودع لإعادة استخدامه؛ يرجى اختيار الملف محلياً.`);
-      }
-
-      const b64 = uint8ToBase64(item.bytes);
-      const blobResp = await ghApi(owner, repo, token, "git/blobs", "POST", { content: b64, encoding: "base64" });
-      existingBlobShaSet.add(blobResp.sha);
-      treeEntries.push({ path: targetRepoPath, mode: "100644", type: "blob", sha: blobResp.sha });
-      uploadedBytes += item.bytes.byteLength;
-      uploadedCount++;
-    }
-
-    const manifestBytes = new TextEncoder().encode(JSON.stringify(manifest, null, 2));
-    const manifestLocalBlobSha = await computeGitBlobSha1(manifestBytes);
-    if (existingBlobShaSet.has(manifestLocalBlobSha)) {
-      treeEntries.push({ path: `${versionDir}/manifest.json`, mode: "100644", type: "blob", sha: manifestLocalBlobSha });
-      reusedCount++;
-    } else {
-      const manifestBlob = await ghApi(owner, repo, token, "git/blobs", "POST", {
-        content: uint8ToBase64(manifestBytes),
-        encoding: "base64"
-      });
-      treeEntries.push({ path: `${versionDir}/manifest.json`, mode: "100644", type: "blob", sha: manifestBlob.sha });
-      uploadedBytes += manifestBytes.byteLength;
-      uploadedCount++;
-    }
-
-    const newTree = await ghApi(owner, repo, token, "git/trees", "POST", {
-      base_tree: baseTreeSha,
-      tree: treeEntries
-    });
-    const newCommit = await ghApi(owner, repo, token, "git/commits", "POST", {
-      message: `Publish ${storyId} v${String(targetVersion).padStart(3, "0")} (Schema v2)`,
-      tree: newTree.sha,
-      parents: [baseCommitSha]
-    });
-    await ghApi(owner, repo, token, "git/refs/heads/main", "PATCH", {
-      sha: newCommit.sha,
-      force: false
-    });
-
-    const rawBase = `https://raw.githubusercontent.com/${owner}/${repo}/main/${versionDir}`;
-    return {
-      commitSha: newCommit.sha,
-      coverUrl: `${rawBase}/${manifest.cover.file}`,
-      manifestUrl: `${rawBase}/manifest.json`,
-      reusedCount,
-      uploadedCount,
-      uploadedBytes
-    };
-  }
-
-  async function commitFirestoreCatalogMetadata({ storyId, existingDoc, title, category, language, coverUrl, manifestUrl, version, pageCount, durationMs, isPublished }) {
-    const docName = `projects/${activeConfig.projectId}/databases/${NAMED_DATABASE_ID}/documents/stories/${storyId}`;
-    const existingFields = existingDoc?.fields || null;
-    const isLegacy = existingFields && isLegacySnakeCaseStory(existingFields);
-
-    if (isLegacy) {
-      const legacyRatingCount = Number(existingFields.ratingCount ?? existingFields.rating_count ?? 0);
-      const legacyRatingSum = Number(existingFields.ratingSum ?? existingFields.rating_sum ?? 0);
-      if (legacyRatingCount > 0 || legacyRatingSum > 0) {
-        throw new Error(`المستند القديم stories/${storyId} يحتوي على تقييمات غير صفرية (ratingCount=${legacyRatingCount}, ratingSum=${legacyRatingSum}). لا يمكن حذفه تلقائياً دون فقدان التقييمات؛ راجع المستند في Firebase Console أولاً.`);
-      }
-      log(`⚠️ تم رصد مستند Legacy v1 في stories/${storyId}. سيتم حذفه واستبداله بمستند Schema v2 نظيف (تجنباً للاحتفاظ بحقول snake_case عبر merge:true).`);
-      await firestoreRestRequest({
-        operation: "DELETE_LEGACY_STORY_BEFORE_V2_CREATE",
-        path: `/stories/${encodeURIComponent(storyId)}`,
-        method: "DELETE"
-      });
-    }
-
-    if (!existingFields || isLegacy) {
-      await firestoreRestRequest({
-        operation: "COMMIT_CREATE_STORY_V2",
-        path: ":commit",
-        method: "POST",
-        body: {
-          writes: [
-            {
-              currentDocument: { exists: false },
-              update: {
-                name: docName,
-                fields: {
-                  title: encodeFirestoreValue(title),
-                  category: encodeFirestoreValue(category),
-                  language: encodeFirestoreValue(language),
-                  coverUrl: encodeFirestoreValue(coverUrl),
-                  manifestUrl: encodeFirestoreValue(manifestUrl),
-                  version: encodeFirestoreValue(version),
-                  pageCount: encodeFirestoreValue(pageCount),
-                  durationMs: encodeFirestoreValue(durationMs),
-                  isPublished: encodeFirestoreValue(isPublished),
-                  ratingSum: encodeFirestoreValue(0),
-                  ratingCount: encodeFirestoreValue(0),
-                  averageRating: { doubleValue: 0.0 }
-                }
-              },
-              updateTransforms: [
-                { fieldPath: "createdAt", setToServerValue: "REQUEST_TIME" },
-                { fieldPath: "updatedAt", setToServerValue: "REQUEST_TIME" }
-              ]
-            }
-          ]
-        }
-      });
-    } else {
-      await firestoreRestRequest({
-        operation: "COMMIT_UPDATE_STORY_V2",
-        path: ":commit",
-        method: "POST",
-        body: {
-          writes: [
-            {
-              currentDocument: { exists: true },
-              updateMask: {
-                fieldPaths: [
-                  "title", "category", "language", "coverUrl", "manifestUrl",
-                  "version", "pageCount", "durationMs", "isPublished"
-                ]
-              },
-              update: {
-                name: docName,
-                fields: {
-                  title: encodeFirestoreValue(title),
-                  category: encodeFirestoreValue(category),
-                  language: encodeFirestoreValue(language),
-                  coverUrl: encodeFirestoreValue(coverUrl),
-                  manifestUrl: encodeFirestoreValue(manifestUrl),
-                  version: encodeFirestoreValue(version),
-                  pageCount: encodeFirestoreValue(pageCount),
-                  durationMs: encodeFirestoreValue(durationMs),
-                  isPublished: encodeFirestoreValue(isPublished)
-                }
-              },
-              updateTransforms: [
-                { fieldPath: "updatedAt", setToServerValue: "REQUEST_TIME" }
-              ]
-            }
-          ]
-        }
-      });
-    }
-  }
-
   window.retryFirestoreOnly = async () => {
+    if (catalogReadOnlyFallback) {
+      return showToast("التعديل معطّل في وضع القراءة فقط (Read-only — Published Stories Only).", "err");
+    }
     if (!pendingFirestoreRetryState) return;
     const btn = document.getElementById("btnRetryFirestore");
     btn.disabled = true;
     try {
-      await commitFirestoreCatalogMetadata(pendingFirestoreRetryState);
+      await retryFirestoreOnlyCore({
+        pendingRetryState: pendingFirestoreRetryState,
+        authObj: auth,
+        projectId: activeConfig?.projectId || EXPECTED_PROJECT_ID,
+        databaseId: NAMED_DATABASE_ID,
+        logFn: log
+      });
       pendingFirestoreRetryState = null;
       btn.style.display = "none";
       log("🎉 نجحت إعادة محاولة تحديث Firestore دون إعادة رفع أي ملفات!");
@@ -3070,20 +4809,18 @@
       await loadPublishedStories();
     } catch (e) {
       showToast("فشل تحديث Firestore: " + e.message, "err");
+      log("❌ فشل إعادة محاولة Firestore: " + e.message);
     } finally {
-      btn.disabled = false;
+      btn.disabled = catalogReadOnlyFallback;
     }
   };
 
   window.publishStory = async () => {
     const btn = document.getElementById("btnPublish");
     try {
-      if (!auth?.currentUser) throw new Error("يرجى تسجيل الدخول بحساب Google أولاً.");
-      if (!adminVerified) {
-        const ok = await verifyAdminAccess(auth.currentUser);
-        if (!ok) throw new Error(`الحساب غير مصرح له بالنشر في القاعدة ${NAMED_DATABASE_ID}.`);
+      if (catalogReadOnlyFallback) {
+        throw new Error("الاستوديو في وضع Read-only — Published Stories Only. النشر معطّل حتى يُحلّ تصريح الاستعلام الكامل.");
       }
-
       const owner = document.getElementById("ghOwner").value.trim();
       const repo = document.getElementById("ghRepo").value.trim();
       const token = githubPatMemory || document.getElementById("ghToken").value.trim();
@@ -3094,10 +4831,6 @@
       const category = document.getElementById("storyCategory").value;
       const language = document.getElementById("storyLanguage").value;
       const isPublished = document.getElementById("storyIsPublished").checked;
-
-      if (!owner || !repo || !token) throw new Error("أدخل بيانات GitHub (بما فيها PAT في الذاكرة) قبل النشر.");
-      if (!SLUG_RE.test(storyId)) throw new Error("معرّف القصة (storyId) يجب أن يكون أحرفاً صغيرة وأرقاماً و _ فقط.");
-      if (needsTimingReview) throw new Error("تغيّر الصوت الرئيسي: اضغط '✓ تم مراجعة التوقيت' بعد التحقق من الفواصل.");
 
       const coverFile = document.getElementById("coverFile").files[0];
       if (!coverFile && !remoteAssetMeta.has("cover")) {
@@ -3122,92 +4855,55 @@
       }
 
       btn.disabled = true;
-      setProgress(10);
+      setProgress(5);
 
-      // Step 1: Check existing Firestore document (determines version & legacy migration)
-      let existingDoc = null;
-      try {
-        const rawDoc = await firestoreRestRequest({
-          operation: "GET_STORY_PREFLIGHT",
-          path: `/stories/${encodeURIComponent(storyId)}`,
-          method: "GET"
-        });
-        existingDoc = decodeFirestoreDoc(rawDoc);
-      } catch (e) {
-        if (e.httpStatus !== 404) throw e;
-      }
-
-      const existingIsLegacy = existingDoc && isLegacySnakeCaseStory(existingDoc.fields);
-      const prevVersion = existingDoc && !existingIsLegacy && Number.isInteger(existingDoc.fields.version)
-        ? existingDoc.fields.version
-        : null;
-      const targetVersion = prevVersion ? prevVersion + 1 : 1;
-
-      setProgress(25);
-
-      // Step 2: Build Schema v2 manifest + SHA-256 hashes + preflight validate
-      const { manifest, filesToStage } = await buildBundleDraftAndAssets({
-        forPreviewOnly: false,
-        targetVersion
-      });
-      const validationErrors = validateManifestV2(manifest);
-      if (validationErrors.length > 0) {
-        throw new Error(`فشل التحقق من Schema v2:\n- ${validationErrors.join("\n- ")}`);
-      }
-      log(`✓ اجتاز manifest.json التحقق من Schema v2 (v${String(targetVersion).padStart(3, "0")})`);
-      setProgress(45);
+      const pageTimingReport = boxes.map((box, idx) => ({
+        pageNumber: idx + 1,
+        timingStatus: box.dataset.timingStatus || TIMING_STATUS.ESTIMATED
+      }));
 
       const sourceVersionDir = editState?.previousManifest
         ? `stories/${editState.slug}/versions/v${String(editState.previousManifest.version).padStart(3, "0")}`
         : null;
 
-      // Step 3: Single Atomic Git Data API commit (reusing unchanged blobs)
-      const gitResult = await commitVersionBundleAtomically({
-        owner, repo, token, storyId, targetVersion, prevVersion, sourceVersionDir, manifest, filesToStage
-      });
-      log(
-        `✓ التزام ذري على GitHub (commit=${gitResult.commitSha.slice(0, 8)}): ` +
-        `تم رفع ${gitResult.uploadedCount} ملفات (${(gitResult.uploadedBytes / 1024).toFixed(1)} KB)، ` +
-        `وإعادة استخدام ${gitResult.reusedCount} blobs غير معدلة`
-      );
-      setProgress(78);
-
-      // Step 4: Firestore Named DB Catalog Update ONLY after CDN commit succeeds
-      const firestoreArgs = {
+      const result = await publishStoryCore({
+        owner,
+        repo,
+        token,
         storyId,
-        existingDoc,
         title,
         category,
         language,
-        coverUrl: gitResult.coverUrl,
-        manifestUrl: gitResult.manifestUrl,
-        version: targetVersion,
-        pageCount: manifest.pages.length,
-        durationMs: manifest.totalDurationMs,
-        isPublished
-      };
+        isPublished,
+        sourceVersionDir,
+        pageTimingReport,
+        needsTimingReview,
+        isReadOnlyFallback: catalogReadOnlyFallback,
+        buildManifestAndAssetsFn: (ver) => buildBundleDraftAndAssets({ forPreviewOnly: false, targetVersion: ver }),
+        authObj: auth,
+        projectId: activeConfig?.projectId || EXPECTED_PROJECT_ID,
+        databaseId: NAMED_DATABASE_ID,
+        logFn: log,
+        onProgress: setProgress
+      });
 
-      try {
-        await commitFirestoreCatalogMetadata(firestoreArgs);
-        pendingFirestoreRetryState = null;
-        document.getElementById("btnRetryFirestore").style.display = "none";
-      } catch (fsErr) {
-        pendingFirestoreRetryState = firestoreArgs;
-        document.getElementById("btnRetryFirestore").style.display = "inline-flex";
-        throw new Error(`تم حفظ حزمة GitHub (${gitResult.commitSha.slice(0, 8)}) لكن فشل تحديث Firestore. يمكنك إعادة محاولة Firestore فقط دون إعادة رفع الملفات. التفاصيل: ${fsErr.message}`);
-      }
-
-      setProgress(100);
-      log(`🎉 تم النشر بالكامل في القاعدة ${NAMED_DATABASE_ID} (stories/${storyId} → v${String(targetVersion).padStart(3, "0")})`);
+      adminVerified = true;
+      pendingFirestoreRetryState = null;
+      document.getElementById("btnRetryFirestore").style.display = "none";
+      log(`🎉 تم النشر بالكامل في القاعدة ${NAMED_DATABASE_ID} (stories/${storyId} → v${String(result.targetVersion).padStart(3, "0")})`);
       showToast("🎉 تم نشر القصة وتحديث الكتالوج بنجاح!", "ok");
       await loadPublishedStories();
       setTimeout(() => setProgress(0), 2000);
     } catch (e) {
       setProgress(0);
+      if (e.pendingRetryState) {
+        pendingFirestoreRetryState = e.pendingRetryState;
+        document.getElementById("btnRetryFirestore").style.display = "inline-flex";
+      }
       log("❌ " + e.message);
       showToast(e.message, "err");
     } finally {
-      btn.disabled = false;
+      btn.disabled = catalogReadOnlyFallback;
     }
   };
 

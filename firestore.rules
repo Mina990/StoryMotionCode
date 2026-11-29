@@ -33,12 +33,14 @@ service cloud.firestore {
       return ts is timestamp && ts <= request.time;
     }
 
+    // Single-publisher allowlist.
+    // The immutable Firebase Auth UID + verified email claim are authoritative.
+    // /admins/{uid} may exist for Studio operational diagnostics, not as an auth gate.
     function isAdmin() {
       return isSignedIn() &&
+             request.auth.uid == 'PHA14vbeWyQHeUWPArrnNoDTBYq1' &&
              request.auth.token.email_verified == true &&
-             request.auth.token.email == 'dr.developer.90@gmail.com' &&
-             exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
-             get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.get('email', '') == 'dr.developer.90@gmail.com';
+             request.auth.token.email == 'dr.developer.90@gmail.com';
     }
 
     function storyPath(storyId) {
@@ -175,8 +177,8 @@ service cloud.firestore {
     }
 
     match /stories/{storyId} {
-      allow get: if isSignedIn() && isValidId(storyId) && (existing().isPublished == true || isAdmin());
-      allow list: if isSignedIn() && (resource.data.isPublished == true || isAdmin());
+      allow get: if isAdmin() || (isSignedIn() && isValidId(storyId) && existing().get('isPublished', false) == true);
+      allow list: if isAdmin() || (isSignedIn() && resource.data.get('isPublished', false) == true);
 
       allow create: if isAdmin() && isValidId(storyId) &&
                        isValidStory(incoming()) &&
@@ -197,7 +199,7 @@ service cloud.firestore {
                              'version', 'pageCount', 'durationMs', 'isPublished', 'updatedAt'
                            ])
                          ) || (
-                           existing().isPublished == true &&
+                           existing().get('isPublished', false) == true &&
                            incoming().diff(existing()).affectedKeys().hasOnly(['ratingSum', 'ratingCount', 'averageRating']) &&
                            isValidStoryRatingAggregateTransition(storyId)
                          )
@@ -223,7 +225,8 @@ service cloud.firestore {
         allow list: if isOwner(userId);
         allow create: if isOwner(userId) && isValidId(storyId) &&
                          isValidFavorite(incoming()) &&
-                         exists(storyPath(storyId));
+                         exists(storyPath(storyId)) &&
+                         get(storyPath(storyId)).data.get('isPublished', false) == true;
         allow update: if false;
         allow delete: if isOwner(userId) && isValidId(storyId);
       }
@@ -233,7 +236,8 @@ service cloud.firestore {
         allow list: if isOwner(userId);
         allow create: if isOwner(userId) && isValidId(storyId) &&
                          isValidProgress(incoming()) &&
-                         exists(storyPath(storyId));
+                         exists(storyPath(storyId)) &&
+                         get(storyPath(storyId)).data.get('isPublished', false) == true;
         allow update: if isOwner(userId) && isValidId(storyId) &&
                          isValidProgress(incoming()) &&
                          incoming().diff(existing()).affectedKeys().hasOnly([
@@ -248,13 +252,13 @@ service cloud.firestore {
         allow create: if isOwner(userId) && isValidId(storyId) &&
                          isValidUserRating(incoming()) &&
                          exists(storyPath(storyId)) &&
-                         get(storyPath(storyId)).data.isPublished == true &&
+                         get(storyPath(storyId)).data.get('isPublished', false) == true &&
                          getAfter(storyPath(storyId)).data.ratingCount == get(storyPath(storyId)).data.ratingCount + 1 &&
                          getAfter(storyPath(storyId)).data.ratingSum == get(storyPath(storyId)).data.ratingSum + incoming().rating;
         allow update: if isOwner(userId) && isValidId(storyId) &&
                          isValidUserRating(incoming()) &&
                          exists(storyPath(storyId)) &&
-                         get(storyPath(storyId)).data.isPublished == true &&
+                         get(storyPath(storyId)).data.get('isPublished', false) == true &&
                          getAfter(storyPath(storyId)).data.ratingCount == get(storyPath(storyId)).data.ratingCount &&
                          getAfter(storyPath(storyId)).data.ratingSum == get(storyPath(storyId)).data.ratingSum + incoming().rating - existing().rating;
         allow delete: if isOwner(userId) && isValidId(storyId) && (
