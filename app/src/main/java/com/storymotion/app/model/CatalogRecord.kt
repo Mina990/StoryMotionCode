@@ -1,0 +1,98 @@
+package com.storymotion.app.model
+
+import com.google.firebase.firestore.DocumentSnapshot
+
+sealed interface CatalogRecord {
+    val storyId: String
+
+    data class ValidStory(val summary: StorySummary) : CatalogRecord {
+        override val storyId: String get() = summary.id
+    }
+
+    data class InvalidRecord(
+        override val storyId: String,
+        val reason: String
+    ) : CatalogRecord
+}
+
+object CatalogValidation {
+    private val DOC_ID_REGEX = Regex("^[a-zA-Z0-9_\\-]+$")
+    private val SUPPORTED_LANGUAGES = setOf("en", "ar")
+    private const val MAX_HTTPS_URL_LENGTH = 500
+
+    fun classify(snapshot: DocumentSnapshot): CatalogRecord {
+        val docId = snapshot.id
+        if (docId.isBlank() || docId.length > 128 || !DOC_ID_REGEX.matches(docId)) {
+            return CatalogRecord.InvalidRecord(docId, "Invalid story document ID.")
+        }
+
+        val summary = try {
+            snapshot.toObject(
+                StorySummary::class.java,
+                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+            )?.copy(id = docId)
+        } catch (e: Exception) {
+            return CatalogRecord.InvalidRecord(
+                docId,
+                "Malformed Firestore catalog fields: ${e.message ?: "parse failure"}"
+            )
+        } ?: return CatalogRecord.InvalidRecord(docId, "Empty Firestore story document.")
+
+        return classify(summary, snapshot.getBoolean("isPublished"))
+    }
+
+    fun classify(
+        summary: StorySummary,
+        rawIsPublished: Boolean? = summary.isPublished,
+        allowLocalHttpForTests: Boolean = false
+    ): CatalogRecord {
+        val id = summary.id
+        if (id.isBlank() || id.length > 128 || !DOC_ID_REGEX.matches(id)) {
+            return CatalogRecord.InvalidRecord(id, "Invalid story ID.")
+        }
+        if (rawIsPublished != true || !summary.isPublished) {
+            return CatalogRecord.InvalidRecord(id, "Story is not published.")
+        }
+        if (summary.title.isBlank() || summary.title.length > 120) {
+            return CatalogRecord.InvalidRecord(id, "Invalid story title.")
+        }
+        if (summary.category.isBlank() || summary.category.length > 50) {
+            return CatalogRecord.InvalidRecord(id, "Invalid story category.")
+        }
+        if (summary.language !in SUPPORTED_LANGUAGES) {
+            return CatalogRecord.InvalidRecord(id, "Unsupported language '${summary.language}'.")
+        }
+        if (!isValidHttpsUrl(summary.coverUrl, allowLocalHttpForTests)) {
+            return CatalogRecord.InvalidRecord(id, "Invalid or non-HTTPS coverUrl.")
+        }
+        if (!isValidHttpsUrl(summary.manifestUrl, allowLocalHttpForTests)) {
+            return CatalogRecord.InvalidRecord(id, "Invalid or non-HTTPS manifestUrl.")
+        }
+        if (summary.version < 1L) {
+            return CatalogRecord.InvalidRecord(id, "Story version must be >= 1.")
+        }
+        if (summary.pageCount < 1L) {
+            return CatalogRecord.InvalidRecord(id, "Story pageCount must be >= 1.")
+        }
+        if (summary.durationMs < 1L) {
+            return CatalogRecord.InvalidRecord(id, "Story durationMs must be >= 1.")
+        }
+        if (summary.ratingCount < 0L || summary.ratingSum < 0L ||
+            !summary.averageRating.isFinite() || summary.averageRating < 0.0 || summary.averageRating > 10.0
+        ) {
+            return CatalogRecord.InvalidRecord(id, "Invalid rating aggregate metadata.")
+        }
+        return CatalogRecord.ValidStory(summary)
+    }
+
+    fun isValidHttpsUrl(url: String, allowLocalHttpForTests: Boolean = false): Boolean {
+        val trimmed = url.trim()
+        if (trimmed.length < 8 || trimmed.length > MAX_HTTPS_URL_LENGTH) return false
+        if (trimmed.contains("..") || trimmed.any { it.isWhitespace() }) return false
+        return if (allowLocalHttpForTests && (trimmed.startsWith("http://127.0.0.1") || trimmed.startsWith("http://localhost"))) {
+            true
+        } else {
+            trimmed.startsWith("https://")
+        }
+    }
+}

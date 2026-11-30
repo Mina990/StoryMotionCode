@@ -1,0 +1,278 @@
+package com.storymotion.app.ui.readergate
+
+import android.text.format.Formatter
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CloudOff
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.storymotion.app.R
+import com.storymotion.app.data.session.ReadyStorySession
+import com.storymotion.app.data.session.SessionPreparationState
+import com.storymotion.app.data.session.StorySessionManager
+import com.storymotion.app.model.IntegrityCoverage
+import com.storymotion.app.ui.theme.CardSurface
+import com.storymotion.app.ui.theme.MidnightBottom
+import com.storymotion.app.ui.theme.MidnightTop
+import com.storymotion.app.ui.theme.RoyalGold
+import com.storymotion.app.ui.theme.SubtleBorder
+import com.storymotion.app.ui.theme.SuccessGreen
+import kotlinx.coroutines.launch
+
+@Composable
+fun ReaderEntryGateScreen(
+    sessionId: String,
+    sessionManager: StorySessionManager,
+    onCloseAndReturn: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val prepState by sessionManager.state.collectAsStateWithLifecycle()
+
+    LaunchedEffect(sessionId) {
+        sessionManager.verifyActiveSessionIntegrityOrFail(sessionId)
+    }
+
+    val closeSessionAndExit: () -> Unit = {
+        scope.launch {
+            sessionManager.closeSession(sessionId)
+            onCloseAndReturn()
+        }
+    }
+
+    BackHandler(onBack = closeSessionAndExit)
+
+    val readySession: ReadyStorySession? = when (val s = prepState) {
+        is SessionPreparationState.Ready -> s.session.takeIf { it.sessionId == sessionId }
+        is SessionPreparationState.PausedOffline -> s.session.takeIf { it.sessionId == sessionId }
+        else -> null
+    }
+    val isOfflinePaused = prepState is SessionPreparationState.PausedOffline &&
+        (prepState as SessionPreparationState.PausedOffline).session.sessionId == sessionId
+    val missingFiles = readySession?.verifyRequiredFilesPresent().orEmpty()
+
+    Scaffold(
+        modifier = modifier.fillMaxSize(),
+        containerColor = MidnightBottom,
+        contentWindowInsets = WindowInsets.safeDrawing
+    ) { innerPadding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Brush.verticalGradient(listOf(MidnightTop, MidnightBottom)))
+                .padding(innerPadding),
+            contentAlignment = Alignment.TopCenter
+        ) {
+            Column(
+                modifier = Modifier
+                    .widthIn(max = 720.dp)
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp, vertical = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                if (readySession == null || missingFiles.isNotEmpty()) {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.error.copy(alpha = 0.14f)),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error),
+                        shape = RoundedCornerShape(18.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("reader_gate_blocked_card")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(20.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Icons.Default.Lock, contentDescription = null, tint = MaterialTheme.colorScheme.error)
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = stringResource(R.string.reader_gate_blocked_title),
+                                    style = MaterialTheme.typography.titleLarge,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                            }
+                            Text(
+                                text = stringResource(R.string.reader_gate_blocked_body),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Button(
+                                onClick = closeSessionAndExit,
+                                colors = ButtonDefaults.buttonColors(containerColor = RoyalGold),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("reader_gate_blocked_exit_button")
+                            ) {
+                                Text(stringResource(R.string.close))
+                            }
+                        }
+                    }
+                } else {
+                    Surface(
+                        color = RoyalGold.copy(alpha = 0.16f),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text(
+                            text = stringResource(R.string.reader_gate_phase_badge),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = RoyalGold,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        )
+                    }
+
+                    Text(
+                        text = readySession.storySummary.title,
+                        style = MaterialTheme.typography.displaySmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+
+                    if (isOfflinePaused) {
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.error.copy(alpha = 0.14f)),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.error),
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("reader_gate_offline_overlay")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(16.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.Default.CloudOff, contentDescription = null, tint = MaterialTheme.colorScheme.error)
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Column {
+                                    Text(
+                                        text = stringResource(R.string.reader_gate_offline_overlay_title),
+                                        style = MaterialTheme.typography.titleMedium,
+                                        color = MaterialTheme.colorScheme.error
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.reader_gate_offline_overlay_body),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = CardSurface),
+                        border = BorderStroke(1.dp, SuccessGreen.copy(alpha = 0.55f)),
+                        shape = RoundedCornerShape(18.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("reader_gate_ready_card")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(18.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = Icons.Default.VerifiedUser,
+                                    contentDescription = null,
+                                    tint = SuccessGreen,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = stringResource(R.string.reader_gate_title),
+                                    style = MaterialTheme.typography.titleLarge,
+                                    color = SuccessGreen
+                                )
+                            }
+
+                            val coverageText = when (readySession.integrityCoverage) {
+                                IntegrityCoverage.FULL_PER_ASSET_SHA256 -> stringResource(R.string.reader_gate_integrity_full)
+                                IntegrityCoverage.PARTIAL_V2_LEGACY -> stringResource(R.string.reader_gate_integrity_v2)
+                                IntegrityCoverage.UNHASHED_V1_LEGACY -> stringResource(R.string.reader_gate_integrity_v1)
+                            }
+                            Text(
+                                text = coverageText,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "Session ID: ${readySession.sessionId}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = "Schema: v${readySession.manifest.schemaVersion} • Pages: ${readySession.pagePrimaryFiles.size} • SFX Assets: ${readySession.sfxFiles.size} • Total Verified: ${Formatter.formatShortFileSize(context, readySession.totalVerifiedBytes)}",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = "Cache Path: cacheDir/story_sessions/${readySession.sessionId}/",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = RoyalGold
+                            )
+                        }
+                    }
+
+                    OutlinedButton(
+                        onClick = closeSessionAndExit,
+                        border = BorderStroke(1.dp, RoyalGold),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(52.dp)
+                            .testTag("reader_gate_close_button")
+                    ) {
+                        Text(
+                            text = stringResource(R.string.reader_gate_close_story),
+                            color = RoyalGold
+                        )
+                    }
+                }
+            }
+        }
+    }
+}

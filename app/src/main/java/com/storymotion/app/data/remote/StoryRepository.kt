@@ -10,6 +10,8 @@ import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.snapshots
 import com.storymotion.app.R
 import com.storymotion.app.model.AppConfig
+import com.storymotion.app.model.CatalogRecord
+import com.storymotion.app.model.CatalogValidation
 import com.storymotion.app.model.StorySummary
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
@@ -34,7 +36,7 @@ class StoryRepository(
             ?: throw IllegalStateException("User must be signed in before accessing stories.")
     }
 
-    fun observePublishedStories(): Flow<List<StorySummary>> = flow {
+    fun observePublishedCatalog(): Flow<List<CatalogRecord>> = flow {
         val uid = requireUserId()
         val path = "stories"
         emitAll(
@@ -42,10 +44,7 @@ class StoryRepository(
                 .whereEqualTo("isPublished", true)
                 .snapshots()
                 .map { snapshot ->
-                    snapshot.toObjects(
-                        StorySummary::class.java,
-                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-                    )
+                    snapshot.documents.map { doc -> CatalogValidation.classify(doc) }
                 }
                 .catch { error ->
                     val firestoreError = generateSequence(error) { it.cause }
@@ -59,6 +58,30 @@ class StoryRepository(
                     throw error
                 }
         )
+    }
+
+    fun observePublishedStories(): Flow<List<StorySummary>> =
+        observePublishedCatalog().map { records ->
+            records.filterIsInstance<CatalogRecord.ValidStory>().map { it.summary }
+        }
+
+    suspend fun getPublishedStory(storyId: String): Result<CatalogRecord?> {
+        val path = "stories/$storyId"
+        return try {
+            requireUserId()
+            require(storyId.isNotBlank()) { "storyId must not be blank" }
+            val snapshot = db.collection("stories").document(storyId).get().await()
+            if (!snapshot.exists()) {
+                Result.success(null)
+            } else {
+                Result.success(CatalogValidation.classify(snapshot))
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, path)
+            Result.failure(e)
+        }
     }
 
     suspend fun getAppConfig(): Result<AppConfig?> {

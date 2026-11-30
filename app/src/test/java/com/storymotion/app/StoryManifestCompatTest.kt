@@ -1,0 +1,211 @@
+package com.storymotion.app
+
+import com.storymotion.app.model.AssetRole
+import com.storymotion.app.model.IntegrityCoverage
+import com.storymotion.app.model.ManifestClassification
+import com.storymotion.app.model.StoryManifestCompatParser
+import com.storymotion.app.model.StorySummary
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class StoryManifestCompatTest {
+
+    private val shaA = "a".repeat(64)
+    private val shaB = "b".repeat(64)
+    private val shaC = "c".repeat(64)
+    private val shaD = "d".repeat(64)
+
+    @Test
+    fun `parses legacy schema v1 story json honestly as UNHASHED_V1_LEGACY`() {
+        val legacyJson = """
+            {
+              "pages": [
+                {
+                  "page_number": 1,
+                  "start_ms": 0,
+                  "end_ms": 4000,
+                  "audio_clip": "audio/page_01.mp3",
+                  "primary_image": "images/page_01.jpg",
+                  "words": [
+                    { "text": "The", "start_ms": 0, "end_ms": 300 },
+                    { "text": "beacon", "start_ms": 300, "end_ms": 900, "sfx": "foghorn" }
+                  ]
+                },
+                {
+                  "page_number": 2,
+                  "start_ms": 4000,
+                  "end_ms": 8000,
+                  "audio_clip": "audio/page_02.mp3",
+                  "primary_image": "images/page_02.jpg",
+                  "secondary_image": "images/page_02_b.jpg",
+                  "swap_at_ms": 6000,
+                  "words": [
+                    { "text": "glowed.", "start_ms": 4000, "end_ms": 4900 }
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val summary = StorySummary(
+            id = "lighthouse_signal",
+            title = "The Signal at Blackrock",
+            language = "en",
+            version = 1L
+        )
+        val result = StoryManifestCompatParser.parseAndClassify(legacyJson, summary)
+        assertTrue(result is ManifestClassification.ValidLegacyV1)
+        val normalized = result.normalizedOrNull!!
+        assertEquals(1, normalized.schemaVersion)
+        assertEquals(IntegrityCoverage.UNHASHED_V1_LEGACY, normalized.integrityCoverage)
+        assertEquals(2, normalized.pages.size)
+        assertEquals(5, normalized.requiredAssets.count {
+            it.role in setOf(AssetRole.PAGE_PRIMARY_IMAGE, AssetRole.PAGE_SECONDARY_IMAGE, AssetRole.PAGE_AUDIO_CLIP)
+        })
+        assertFalse(normalized.timingProvenanceVerified)
+        assertEquals("foghorn", normalized.sfxEvents.single().sfxId)
+    }
+
+    @Test
+    fun `parses schema v2 manifest as PARTIAL_V2_LEGACY preserving cover narration sfx sha256 and gain`() {
+        val v2Json = """
+            {
+              "schemaVersion": 2,
+              "storyId": "lighthouse_signal",
+              "version": 2,
+              "title": "The Signal at Blackrock",
+              "language": "en",
+              "totalDurationMs": 5000,
+              "narration": { "file": "narration.mp3", "sha256": "$shaA", "sizeBytes": 12000 },
+              "cover": { "file": "cover.jpg", "sha256": "$shaB", "sizeBytes": 8000, "width": 700, "height": 1000 },
+              "pages": [
+                {
+                  "pageNumber": 1,
+                  "startTimeMs": 0,
+                  "endTimeMs": 5000,
+                  "primaryImage": "images/page_001.jpg",
+                  "words": [
+                    {
+                      "text": "Bell",
+                      "startMs": 100,
+                      "endMs": 600,
+                      "sfx": {
+                        "id": "bell",
+                        "file": "sfx/bell.wav",
+                        "sha256": "$shaC",
+                        "offsetMs": -50,
+                        "onsetTrimMs": 20,
+                        "gain": 1.75
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val result = StoryManifestCompatParser.parseAndClassify(v2Json)
+        assertTrue(result is ManifestClassification.ValidSchemaV2)
+        val normalized = result.normalizedOrNull!!
+        assertEquals(IntegrityCoverage.PARTIAL_V2_LEGACY, normalized.integrityCoverage)
+        assertEquals(shaA, normalized.narrationAsset?.expectedSha256)
+        assertEquals(12000L, normalized.narrationAsset?.expectedSizeBytes)
+        val pageAsset = normalized.requiredAssets.first { it.role == AssetRole.PAGE_PRIMARY_IMAGE }
+        assertEquals(null, pageAsset.expectedSha256)
+        assertEquals(1.75, normalized.sfxEvents.single().gain, 0.0001)
+        assertEquals(50L, normalized.sfxEvents.single().triggerMs)
+    }
+
+    @Test
+    fun `parses valid schema v3 as FULL_PER_ASSET_SHA256 and rejects missing asset descriptors`() {
+        val validV3 = """
+            {
+              "schemaVersion": 3,
+              "storyId": "moonlight_boat",
+              "version": 1,
+              "title": "Moonlight Boat",
+              "language": "en",
+              "totalDurationMs": 4000,
+              "narration": {
+                "file": "narration.mp3",
+                "sha256": "$shaA",
+                "sizeBytes": 5000,
+                "mimeType": "audio/mpeg"
+              },
+              "cover": {
+                "file": "cover.webp",
+                "sha256": "$shaB",
+                "sizeBytes": 3000,
+                "mimeType": "image/webp",
+                "width": 700,
+                "height": 1000
+              },
+              "pages": [
+                {
+                  "pageNumber": 1,
+                  "startTimeMs": 0,
+                  "endTimeMs": 4000,
+                  "primaryImage": {
+                    "file": "images/page_001.webp",
+                    "sha256": "$shaC",
+                    "sizeBytes": 4000,
+                    "mimeType": "image/webp"
+                  },
+                  "words": [
+                    { "text": "Sail", "startMs": 0, "endMs": 800 }
+                  ]
+                }
+              ],
+              "sfxEvents": [
+                {
+                  "eventId": "evt_wave",
+                  "id": "wave",
+                  "file": "sfx/wave.wav",
+                  "sha256": "$shaD",
+                  "sizeBytes": 2048,
+                  "mimeType": "audio/wav",
+                  "startMs": 500,
+                  "gain": 1.4,
+                  "pageNumber": 1
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val validResult = StoryManifestCompatParser.parseAndClassify(validV3)
+        assertTrue(validResult is ManifestClassification.ValidSchemaV3)
+        val norm = validResult.normalizedOrNull!!
+        assertEquals(IntegrityCoverage.FULL_PER_ASSET_SHA256, norm.integrityCoverage)
+        assertTrue(norm.requiredAssets.all { !it.expectedSha256.isNullOrBlank() && (it.expectedSizeBytes ?: 0L) > 0L })
+
+        val missingHashV3 = validV3.replace("\"sha256\": \"$shaC\",", "\"sha256\": \"short\",")
+        val invalidResult = StoryManifestCompatParser.parseAndClassify(missingHashV3)
+        assertTrue(invalidResult is ManifestClassification.InvalidAssetMetadata)
+    }
+
+    @Test
+    fun `rejects unsupported schema version and path traversal`() {
+        val unsupported = """{"schemaVersion": 99, "pages": []}"""
+        val unsupportedRes = StoryManifestCompatParser.parseAndClassify(unsupported)
+        assertTrue(unsupportedRes is ManifestClassification.UnsupportedSchema)
+
+        val traversalV1 = """
+            {
+              "pages": [
+                {
+                  "page_number": 1,
+                  "start_ms": 0,
+                  "end_ms": 1000,
+                  "audio_clip": "../secret.mp3",
+                  "primary_image": "images/p1.jpg",
+                  "words": [{ "text": "Hi", "start_ms": 0, "end_ms": 1000 }]
+                }
+              ]
+            }
+        """.trimIndent()
+        val traversalRes = StoryManifestCompatParser.parseAndClassify(traversalV1)
+        assertTrue(traversalRes is ManifestClassification.InvalidAssetMetadata)
+    }
+}

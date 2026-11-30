@@ -1,9 +1,9 @@
 # StoryMotion — Technical Product Specification
 
 **Document:** `StoryMotion-Technical-Specification.md`  
-**Specification version:** 2.1.0  
-**Status:** Amended authoritative baseline (Online-only streaming, 2D-only animations, Fixed-UID publisher auth, Hybrid SFX & Timing Provenance)  
-**Prepared:** 28 November 2026 | **Amended:** 29 November 2026  
+**Specification version:** 2.3.0  
+**Status:** Amended authoritative baseline (Online-only temporary `cacheDir` session bundles, Schema v1/v2/v3 compatibility, 2D-only animations, Fixed-UID publisher auth)  
+**Prepared:** 28 November 2026 | **Amended:** 30 November 2026  
 **Product:** StoryMotion — Interactive Illustrated Audio Stories  
 **Android application ID:** `com.storymotion.app`  
 **Firebase Project / Named Database:** `storymotion-1d8cb` / `ai-studio-android-storymot-65b8753a-4916-4fea-ac52-592a6599b2c3`  
@@ -61,7 +61,7 @@ StoryMotion combines:
 6. Optional mid-page illustration 2D cross-fade transitions.
 7. Contextual sound effects synchronized to selected words.
 8. Reading progress, favorites, and community ratings synchronized through Firebase.
-9. Online-only authenticated access using immutable versioned CDN URLs and bounded session-scoped in-memory buffers only (no persistent local story storage or offline playback).
+9. Online-only authenticated access using immutable versioned CDN URLs and ephemeral temporary session storage under `cacheDir/story_sessions/{sessionId}/` (deleted on closure, cancellation, failure, sign-out, and startup recovery; never stored in `filesDir`, external storage, Room, or permanent Coil disk caches).
 
 The physical-book visual metaphor is a defining part of the product, realized strictly with smooth 2D Compose graphics so it never compromises reading clarity, audio synchronization, accessibility, or performance.
 
@@ -127,16 +127,15 @@ The main Library is an interactive book-cover discovery interface leading to a d
 - Primary/secondary image 2D cross-fade.
 - Optional session-buffered SFX playback.
 - Auto-turn and manual page navigation.
-- Online-only manifest validation and transient session-scoped in-memory streaming buffers.
+- Online-only manifest validation (Schema v1/v2 legacy compatibility plus Schema v3 per-asset SHA-256) and ephemeral `cacheDir/story_sessions/{sessionId}/` temporary session verification.
 - Cloud-synced favorites, per-story reading progress, completion status, and ratings.
-- Rating input from 1 to 10, displayed as a five-star visual plus the numeric score out of 10.
-- Account sign-out and in-app account deletion flow.
+- Settings screen with Google account info, confirmed sign-out, EN/AR bilingual + RTL/LTR switcher, Firestore-synced reader defaults, inactive session cache inspection/clearing, and in-app legal/about notices (account deletion deferred).
 - Local StoryMotion Studio authoring/publishing tool (`admin.html`) with fixed-UID publisher verification, `PERMISSION_DENIED`-only read-only fallback, and 3-tier catalog record classification.
-- Automated Schema v2, Firestore Rules, and Studio integration tests plus GitHub Actions bundle validation.
+- Automated Schema v2/v3, Firestore Rules, and Studio integration tests plus GitHub Actions bundle validation.
 
 ### Explicitly Excluded from the First Release
 
-- **Offline story playback and persistent local story storage:** no offline reading, no `filesDir/story_bundles/`, no Room story bundle database, no `SimpleCache`, no OkHttp/Coil disk story media caches, no background story downloads (`WorkManager`), and no `Clear Local Story Downloads` settings UI.
+- **Offline story playback and persistent local story storage:** no offline reading, no `filesDir/story_bundles/`, no Room story bundle database, no `SimpleCache`, no OkHttp/Coil disk story media caches, no background story downloads (`WorkManager`), and no permanent `Clear Local Story Downloads` library manager.
 - **3D transforms and mesh deformation:** no `rotationY`, no `cameraDistance`, no 3D perspective projections, no 90-degree 3D hinge swings, and no physical paper mesh deformation.
 - Daily reading quota or three-books-per-day limit.
 - Rewarded, banner, or interstitial advertising.
@@ -174,13 +173,13 @@ The project SHOULD use free tiers and locally executed tools wherever practical:
 | Target SDK | 36 at the date of this specification |
 | Authentication | Firebase Authentication + Android Credential Manager |
 | Catalog and user state | Cloud Firestore (Named Database `ai-studio-android-storymot-65b8753a-4916-4fea-ac52-592a6599b2c3` in project `storymotion-1d8cb`) |
-| Main narration | AndroidX Media3 ExoPlayer fed from bounded, SHA-256-verified session-memory byte buffers (`ByteArrayDataSource`) under Schema v2 (no disk `SimpleCache`; Schema v3 chunk hashes proposed for progressive streaming) |
-| Short sound effects | Bounded short-sound engine selected in Phase 6 (`SoundPool` cannot exceed gain `1.0`; Phase 5 loads generic SHA-256-verified SFX bytes into transient session memory only, preserving `gain 0.0..2.0`) |
-| Image loading | Coil with `diskCachePolicy(CachePolicy.DISABLED)` (memory cache only for covers and active story illustrations) |
-| HTTP client | OkHttp with no persistent disk cache (`cache(null)`) for story manifests and streaming media |
-| Local bundle storage / Room | **Prohibited / Not Used** (legacy Phase 3 Room bundle scaffold must be removed in Phase 5) |
-| Small app preferences | DataStore for non-story UI/account preferences only |
-| Large media files | **Never stored persistently on device**; bounded session-scoped in-memory buffers only |
+| Main narration | Ephemeral verified local session file in `cacheDir/story_sessions/{sessionId}/` prepared before Reader entry for disk-backed Media3 ExoPlayer readiness (no `filesDir`, no `SimpleCache`, no full-file narration RAM buffering) |
+| Short sound effects | Verified temporary session files in `cacheDir/story_sessions/{sessionId}/` prepared in Phase 5; bounded short-sound engine selected in Phase 6 (`gain 0.0..2.0`, `offsetMs`, `onsetTrimMs` preserved unmodified) |
+| Image loading | Coil with `diskCachePolicy(CachePolicy.DISABLED)` and `OkHttpClient.cache(null)` for network covers; local verified `cacheDir` files during active Reader session |
+| HTTP client | OkHttp with no persistent HTTP cache (`cache(null)`) for story manifests and temporary session downloads |
+| Local bundle storage / Room | **Prohibited / Removed** (legacy Phase 3 `filesDir/story_bundles/` + Room bundle database removed in Phase 5) |
+| Small app preferences | DataStore (`storymotion_client_prefs`) for non-story UI preferences (`AppLanguage` EN/AR/System and local preference mirror) |
+| Session media files | Ephemeral `cacheDir/story_sessions/{sessionId}/` only; staged via `.part`, verified (`sizeBytes`, `SHA-256` when present, magic bytes), atomically promoted, and wiped on close/cancel/failure/sign-out/startup |
 | Background downloads | **Prohibited / Excluded** (`WorkManager` bundle downloads must not be implemented) |
 
 Library versions MUST be selected and pinned together during project bootstrap. Do not invent or independently upgrade Kotlin, Compose, AGP, Gradle, Media3, or Firebase versions in separate implementation prompts. Use the official compatibility guidance when establishing the version catalog.
@@ -206,7 +205,7 @@ UI composables MUST NOT contain direct Firebase database logic, GitHub publishin
 - **Word/page timing:** online Schema v2 story manifest JSON.
 - **Current narration position:** Media3 ExoPlayer playback position while streaming/playing.
 - **User's last saved position:** Firestore `users/{uid}/progress/{storyId}` document.
-- **Active story session validity:** live online Schema v2 manifest validation plus active streaming/in-memory session state (never persisted to disk).
+- **Active story session validity:** live online manifest validation (Schema v1/v2/v3 compatibility) plus ephemeral verified `cacheDir/story_sessions/{sessionId}/` state and active `ConnectivityManager` state (never permanent offline storage).
 - **Rating aggregate:** fields on `stories/{storyId}`, updated only through a validated atomic transaction.
 
 No duplicate source of truth should be created without a documented synchronization rule.
@@ -902,44 +901,45 @@ The GitHub Contents API is acceptable for small single-file changes; Git Data AP
 
 ---
 
-# 10. Online Story Manifest and Streaming Access
+# 10. Online Story Manifest and Ephemeral Session Bundle Access (v2.3.0)
 
 ## 10.1 Online-Only Contract and Prohibition on Persistent Story Storage
 
-StoryMotion is an **strictly online-only** reading and listening experience:
+StoryMotion is an **online-only** reading and listening experience:
 
-- Active internet connectivity is **mandatory** for browsing live updates, validating a story before opening, streaming narration, and displaying illustrations.
-- **Offline playback is NOT supported.** Attempting to open or read a story without network connectivity MUST fail cleanly with a plain-language retry prompt on Story Details.
-- The Android client **MUST NOT** persist story manifests, story text, narration audio, cover images, page illustrations, or sound-effect files on the device filesystem (`filesDir/story_bundles/` or any other persistent directory), in Room databases, in Media3 `SimpleCache` disk caches, or in OkHttp/Coil persistent disk caches.
-- Legacy Phase 3 local bundle scaffolding (`StoryBundleEntity`, `StoryBundleDao`, `LocalBundleRepository`, `StoryMotionDatabase` bundle tables) MUST be removed during Phase 5 rather than expanded.
+- Active internet connectivity is **mandatory** for browsing live catalog updates, starting `Start Reading`, preparing a story session, and maintaining an active Reader session (monitored via `ConnectivityManager`; mid-session offline transitions surface `PausedOffline` and pause Reader progression until connectivity returns).
+- **Offline playback and permanent downloads are NOT supported.** Attempting to start a story offline fails cleanly on Story Details.
+- The Android client **MUST NOT** persist story manifests, story text, narration audio, cover images, page illustrations, or sound-effect files in `filesDir`, external storage, Room databases, Media3 `SimpleCache`, or OkHttp/Coil persistent disk caches.
+- Legacy Phase 3 local bundle scaffolding (`StoryBundleEntity`, `StoryBundleDao`, `LocalBundleRepository`, `StoryMotionDatabase`, `filesDir/story_bundles/`) is removed in Phase 5, and startup recovery deletes any residual legacy folders or Room DBs.
 
-## 10.2 Bounded Session-Scoped In-Memory Buffers
+## 10.2 Ephemeral `cacheDir` Story Sessions and Schema v1/v2/v3 Compatibility
 
-Only transient, bounded, session-scoped in-memory objects MAY be held while a single story session is active:
+*(v2.3.0 supersedes the earlier v2.2.0 RAM-only `ByteArrayDataSource` model to support large illustrated bundles safely without OOM while keeping all files strictly temporary and non-persistent.)*
 
-- Parsed Schema v2 `StoryManifest` in memory for the open story.
-- Active page primary and secondary illustrations decoded into Coil / Compose memory cache only (`diskCachePolicy(CachePolicy.DISABLED)`), bounded by standard app memory limits.
-- Generic SHA-256-verified encoded SFX byte buffers in bounded session RAM, preserving full `gain` (`0.0..2.0`), `offsetMs`, and `onsetTrimMs` metadata unmodified for the Phase 6 engine.
-- Complete SHA-256-verified narration bytes held in bounded session RAM (enforcing an explicit maximum byte cap, e.g., `32 MiB` default) and supplied to Media3 ExoPlayer via an in-memory `ByteArrayDataSource` without temp files or `SimpleCache`.
+- All prepared assets for an active reading session are stored exclusively under `cacheDir/story_sessions/{sessionId}/`.
+- **Atomic Staging & Verification:** Every asset downloads over HTTPS (with explicit `perAssetLimit` and `perStoryLimit` byte ceilings plus `StatFs` storage headroom check) into a `.part` temporary file, verifies exact byte length (`sizeBytes` / `Content-Length`), verifies magic bytes (`JPEG`/`PNG`/`WebP`/`MP3`/`WAV`/`OGG`/`M4A`), computes SHA-256 on the fly whenever expected digest metadata exists, and promotes atomically via `Files.move(..., ATOMIC_MOVE, REPLACE_EXISTING)`.
+- **Honest Schema Compatibility Matrix:**
+  - **Schema v1 (`story.json` `snake_case`, per-page `audio_clip`):** Supported for legacy compatibility as `IntegrityCoverage.UNHASHED_V1_LEGACY` (no whole-bundle SHA-256 in legacy manifests; byte/HTTP/magic-byte verification enforced).
+  - **Schema v2 (live CDN `v001`/`v002`):** Supported as `IntegrityCoverage.PARTIAL_V2_LEGACY` — `cover` and `narration` enforce `sha256` + `sizeBytes`, `sfx` enforces `sha256`, and page images without hashes enforce HTTPS + HTTP length + magic-byte checks (never falsely claiming full per-asset SHA-256 when unhashed).
+  - **Schema v3 (`schema/story-manifest-v3.schema.json`):** Enforces `IntegrityCoverage.FULL_PER_ASSET_SHA256` requiring `sha256`, `sizeBytes`, and `mimeType` on every `cover`, `narration`, page illustration (`primaryImage`, optional `secondaryImage`), and `sfx` asset.
 
-All session-scoped memory buffers MUST be stopped and released cleanly when the user exits Reader, closes the book back to Story Details / Library, signs out, or deletes their account.
-
-## 10.3 Online Validation and Streaming Readiness Procedure
+## 10.3 Online Validation and Reader Entry Gate Procedure
 
 When the user taps **`Start Reading`** on Story Details:
 
-1. Verify active network connectivity and read the story's current published `manifestUrl` and `version`.
-2. Fetch `manifest.json` over HTTPS via OkHttp (`cache(null)`, `no-store`) and validate Schema v2 structure, safe relative paths, sequential page/word timings, unified SFX `eventId` uniqueness, `timingProvenance` SHA-256 fingerprints, and duration consistency.
-3. Resolve immutable HTTPS asset URLs relative to the version directory (`narration`, page `primaryImage` / `secondaryImage`, and optional `sfx`).
-4. Download complete narration bytes over HTTPS into bounded session RAM, enforce `actualSize <= maxNarrationMemoryBytes` and `actualSize == manifest.narration.sizeBytes`, and verify the complete `SHA-256` digest before initializing Media3 `ByteArrayDataSource` (fail closed on oversized or mismatched files; never fall back to unverified progressive streaming). *(Future Schema v3 proposal: add per-chunk SHA-256 / Merkle hashes so multi-hour stories can stream progressively while authenticating every chunk before playback.)*
-5. Fetch and SHA-256-verify unique SFX assets into bounded session RAM (audio-engine-neutral generic buffers preserving `gain 0.0..2.0`), and pre-warm page 1's illustration into Coil memory (`diskCachePolicy(CachePolicy.DISABLED)`).
-6. Enter Reader only after manifest validation, asset integrity verification, and initial page readiness succeed; otherwise remain on Story Details and display a recoverable error.
+1. Verify live network connectivity (`NetworkConnectivityChecker`) and validate published Firestore `CatalogRecord` (`isPublished == true`, valid HTTPS `manifestUrl`).
+2. Fetch the manifest over HTTPS via OkHttp (`cache(null)`), reject unsafe `..` path traversal, validate pages/words/timings/unified SFX events, and classify `IntegrityCoverage`.
+3. Check `StatFs` available space and enforce per-asset / per-story caps (`maxPerAssetBytes`, `maxPerStoryBytes`).
+4. Download all required bundle files in bounded concurrency (`Semaphore(3)`) into `.part` files inside `cacheDir/story_sessions/{sessionId}/`, emitting real byte progress (`bytesDownloaded / totalExpectedBytes`), verifying integrity & magic bytes, and promoting atomically.
+5. Transition to **`READY`** only after all required files verify and exist cleanly on disk (`verifyRequiredFilesPresent()`). Navigate into the Phase 5 **Reader Entry Gate**, which monitors active connectivity (`PausedOffline` if dropped) and blocks direct entry without a `READY` verified session.
 
-## 10.4 Cancellation, Recovery, and CDN Delivery Verification
+## 10.4 Cancellation, Cleanup, and Recovery Lifecycle
 
-- Canceling online preparation or pressing Android Back MUST cancel in-flight OkHttp/coroutine requests and release partial in-memory buffers immediately.
-- If connectivity drops mid-stream or a manifest/asset returns HTTP 4xx/5xx or decode error, display an explicit recoverable error with `Retry` / `Back to Details`; never fall back to stale disk files.
-- **Verified CDN HTTP Characteristics (`Mina990/storymotion-cdn`):** Direct inspection of `raw.githubusercontent.com` narration and cover URLs confirms `HTTP/2 200`, `Accept-Ranges: bytes`, `Access-Control-Allow-Origin: *`, and working byte-range seeking (`Range: bytes=0-1023` → `HTTP/2 206 Partial Content`, `content-range: bytes 0-1023/478363`). Existing ~2.9–3.1 MB prototype JPEGs in `Mina990/storymotion-cdn` MUST still be optimized into lightweight WebP/compressed images for mobile streaming efficiency.
+- Pressing Cancel or Android Back during download aborts all active downloads immediately and recursively wipes `cacheDir/story_sessions/{sessionId}/` and `.part` files.
+- Closing Reader / exiting Reader Entry Gate deletes that session directory (`closeSession`).
+- Signing out cancels any running preparation and deletes the entire `cacheDir/story_sessions/` root.
+- Cold process startup runs `cleanupStaleAndLegacyStorage()` once on `Dispatchers.IO` to sweep orphaned session directories (never touching an active session during recomposition, rotation, or navigation) and remove legacy `filesDir/story_bundles/` and `storymotion_bundles.db`.
+- **Verified CDN HTTP Characteristics (`Mina990/storymotion-cdn`):** Direct inspection confirms `HTTP/2 200`, `Accept-Ranges: bytes`, `Access-Control-Allow-Origin: *`, live `story.json` (v1), and `versions/v001` & `versions/v002` (Schema v2).
 
 ---
 
@@ -1150,20 +1150,18 @@ Colors may be tuned for contrast/accessibility, but the two-world identity shoul
 
 # 14. Settings, User State, and Account Deletion
 
-## 14.1 Settings Screen/Dialog
+## 14.1 Settings Screen/Dialog (v2.3.0)
 
 Show:
 
 - Google profile image, display name, and email.
-- Online-only reading notice (explicitly noting no story media or manifests are stored on device).
-- Share StoryMotion using Android Sharesheet.
-- Rate App on Play Store once the app is published.
-- Privacy Policy URL (configured only after a real page is deployed).
-- Contact Support using a configured support address.
-- Sign Out.
-- Delete Account Permanently.
+- Confirmed Sign Out (cancels active preparation, clears `cacheDir/story_sessions/`, clears local client prefs, signs out Firebase/Credential Manager).
+- Local bilingual language selector (**System Default / English / Arabic**) updating `values-ar` strings and RTL/LTR `LayoutDirection` locally without writing non-schema fields to Firestore.
+- Firestore-synced Reader & Audio defaults (`autoTurn`, `sfxEnabled`, `narrationVolume`, `textScale` written via `UserDataRepository.updatePreferences`).
+- Ephemeral session cache diagnostics showing **active session bytes** vs **inactive leftover bytes**, plus a **`Clear Inactive Session Cache`** action (which deletes only inactive directories and never interrupts an active Reader session).
+- In-app Privacy Policy, Terms of Use, and About dialogs alongside app version.
 
-Do NOT include `Clear Local Story Downloads` (there are no persistent story downloads to manage) and do not include quota status or advertising consent controls in the first release.
+Account deletion, Share StoryMotion, and Rate App remain deferred to Phase 8.
 
 ## 14.2 Account Deletion Requirements
 
@@ -1373,27 +1371,26 @@ Each phase must be reviewed and accepted before the next phase expands the scope
 
 **Deliverables:**
 
-- Online catalog loading and network/empty/retry/pagination states.
-- Interactive responsive cover grid rendering real `coverUrl` artwork (`0.70` ratio, Coil memory cache only, `diskCachePolicy(CachePolicy.DISABLED)`).
-- Top Rated and Recently Added sections (`Unrated` badge strictly when `ratingCount <= 0`).
-- Search, categories, favorites filter, sorting.
-- Dedicated **Story Details** screen with cover, metadata, read-only rating display (`Unrated` when `ratingCount <= 0`), interactive favorite toggle, progress status, and **`Start Reading`** / **`Resume Reading`** online-validation entry point (interactive 1–10 rating submission deferred to Phase 8).
-- Settings / sign-out entry point.
+- Online catalog loading with loading/empty/filtered-empty/network/permission-denied/retry/pagination states (`Load More`) and strict `CatalogValidation` quarantine for malformed records.
+- Interactive responsive portrait/landscape/tablet cover grid rendering real `coverUrl` artwork (`0.70` ratio, Coil memory cache only, `diskCachePolicy(CachePolicy.DISABLED)`).
+- Top Rated (strictly excluding `ratingCount <= 0`) and Recently Added sections (`Unrated` badge strictly when `ratingCount <= 0`, zero `"New"` badge).
+- Debounced search (200ms), dynamic category chips, favorites filter, and 5 deterministic sort modes (`NEWEST`, `OLDEST`, `HIGHEST_RATED`, `PAGE_COUNT`, `TITLE`).
+- Dedicated **Story Details** screen with cover, real Firestore metadata (cleanly omitting unavailable `author`/`synopsis`), read-only rating display, interactive favorite toggle, progress status, and **`Start Reading`** / **`Resume Reading`** / **`Start from Beginning`** Phase 5 preparation trigger.
+- Complete **Settings** screen with EN/AR + RTL/LTR switcher, Firestore-synced reader defaults, active/inactive `cacheDir` stats + Clear Inactive Cache button, confirmed sign-out, and in-app legal/about dialogs.
 
-**Exit criteria:** every valid published story card opens Story Details; library state survives rotation and recovers cleanly from network errors.
+**Exit criteria:** every valid published story card opens Story Details; library scroll/filter state survives navigation and rotation; bilingual EN/AR switching and Settings actions operate cleanly.
 
-## Phase 5 — Online Story Manifest and Streaming Access
+## Phase 5 — Online Story Manifest and Ephemeral Session Bundle Gate
 
 **Deliverables:**
 
-- Online HTTPS manifest fetcher and Schema v2 validator (`OkHttp` without persistent disk cache).
-- Online readiness check triggered from Story Details **`Start Reading`** (verifies network + manifest + asset integrity + image/audio session readiness).
-- Bounded session-memory narration loader verifying `sizeBytes` and full `SHA-256` before constructing a Media3 `ByteArrayDataSource` factory (no temp files, no `SimpleCache`, fail-closed on memory limit or digest mismatch).
-- Memory-only Coil page/cover image loading (`CachePolicy.DISABLED` on disk) and audio-engine-neutral SHA-256-verified SFX byte buffers in transient session RAM (preserving `gain 0.0..2.0`, `offsetMs`, `onsetTrimMs`).
-- Removal of legacy Phase 3 Room bundle database, `StoryBundleEntity`, `StoryBundleDao`, and `LocalBundleRepository`.
-- Stale-request generation cancellation, network-error recovery, and deterministic release of all session memory buffers on exit or sign-out.
+- Online HTTPS manifest fetcher (`OkHttpClient` with `cache(null)`) and `StoryManifestCompatParser` supporting Legacy v1, Schema v2 (`PARTIAL_V2_LEGACY`), and Schema v3 (`FULL_PER_ASSET_SHA256`, `schema/story-manifest-v3.schema.json`).
+- `StorySessionManager` managing temporary `cacheDir/story_sessions/{sessionId}/` preparation: duplicate-request deduplication, `StatFs` disk-space & size ceiling enforcement, bounded concurrent downloads (`Semaphore(3)`), `.part` staging, streaming SHA-256 + `sizeBytes` + `MediaFormatSniffer` magic-byte validation, and atomic file promotion.
+- Active-session `NetworkConnectivityChecker` monitoring transitioning to `PausedOffline` if connectivity drops and auto-resuming when online and files remain intact.
+- **Reader Entry Gate** screen blocking entry unless a verified `READY` session is present on disk and cleaning up on closure/back.
+- Complete removal of legacy Phase 3 Room bundle database, `StoryBundleEntity`, `StoryBundleDao`, and `LocalBundleRepository`, plus cold-start sweep of leftover stale sessions and `filesDir/story_bundles/`.
 
-**Exit criteria:** a valid published story validates online, passes narration/SFX SHA-256 verification into bounded session RAM, and clears obsolete Room bundle persistence paths with zero story files written persistently to disk.
+**Exit criteria:** valid published bundles download into temporary `cacheDir/story_sessions/{sessionId}/`, verify integrity before Reader entry gate, reject offline/corrupted/mismatched/oversized payloads cleanly, and leave zero persistent story bundles in `filesDir` or Room.
 
 ## Phase 6 — Audio and Reader Engine
 
@@ -1557,4 +1554,6 @@ Official documentation to consult during implementation:
 | 2.1.0 | 2026-11-29 | Stage 1A/1B stabilization amendment: renamed zero-rating badge from `New` to `Unrated`; restricted `/admins/{uid}` `get` rule to `isAdmin()` only; documented additive Schema v2 hybrid SFX fields (`word.sfx.offsetMs`/`onsetTrimMs`/`gain`, `sfxEvents[]`) and `timingProvenance` (`narrationSha256` + `algorithmVersion` fingerprint binding); documented preloaded `AudioBuffer`/`SoundPool` look-ahead SFX scheduling (`<= 50 ms` sync target); documented Studio security hardening (strict `projectId`, `sub`/`user_id` JWT check, session scrub, fail-closed catalog error lock, `maxPages` truncation banner, disabled inline incomplete deletion). |
 | 2.1.1 | 2026-11-29 | Stage 1A/1B final review hardening: standardized `[sfx:id@offsetMs*gain]` tag round-trip preservation; enforced unified `eventId` namespace uniqueness across `word.sfx` (`w_p*_w*_*`) and `sfxEvents[]`; enforced allowlisted `algorithmVersion` (`sm-provenance-v1`), verified `method` allowlist, `pageNumber`-bound SHA-256 `sourceFingerprint` recomputation across Studio, Schema CLI, and Android `StoryManifestValidator`; mandated SHA-256 verification before `decodeAudioData()`/`SoundPool` loading; explicitly separated mocked unit scheduler tests from live browser audio telemetry and clarified Android Phase 5/6 SFX playback scope. |
 | 2.2.0 | 2026-11-29 | Stage 1A/1B spec closeout & Phase 4/5 architectural alignment: fixed remaining `computePageTimingFingerprint` summary in Section 9.5 to include `pageNumber`; locked Phase 5 narration integrity policy to bounded session-memory download + full `sizeBytes`/`SHA-256` verification before Media3 `ByteArrayDataSource` playback (with Schema v3 chunked-hash proposal); locked Phase 5 SFX buffering to audio-engine-neutral SHA-256-verified encoded bytes preserving `gain 0.0..2.0` for Phase 6 mixer selection; clarified Phase 4 read-only ratings (submission deferred to Phase 8). |
+| 2.3.0 | 2026-11-30 | Approved Phase 4 & Phase 5 architectural amendment (`plan_361abb9a.md`): replaced full-file RAM narration buffering with ephemeral `cacheDir/story_sessions/{sessionId}/` temporary session bundles (`.part` staging, `StatFs` + ceiling checks, byte-count/SHA-256/magic-byte verification, atomic promotion, active-session `ConnectivityManager` pause/resume, Reader Entry Gate, and cleanup on close/cancel/fail/sign-out/startup); added Schema v1/v2/v3 compatibility + `schema/story-manifest-v3.schema.json` + honest `IntegrityCoverage` reporting; removed Room & `filesDir/story_bundles/` legacy classes; aligned Settings scope (EN/AR + RTL/LTR, Firestore reader defaults, inactive cache inspection/clear, confirmed sign-out, deferred Delete Account). |
+
 

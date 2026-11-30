@@ -1,0 +1,213 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://raw.githubusercontent.com/Mina990/storymotion-cdn/main/schema/story-manifest-v3.schema.json",
+  "title": "StoryMotion Story Manifest Schema v3",
+  "description": "Backward-compatible StoryMotion manifest requiring complete per-asset SHA-256, sizeBytes, and MIME integrity metadata across cover, narration, page illustrations, and sound effects.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "storyId",
+    "version",
+    "title",
+    "language",
+    "totalDurationMs",
+    "narration",
+    "cover",
+    "pages"
+  ],
+  "definitions": {
+    "imageAssetDescriptor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["file", "sha256", "sizeBytes", "mimeType"],
+      "properties": {
+        "file": {
+          "type": "string",
+          "pattern": "^images/[a-zA-Z0-9_\\-]+\\.(webp|png|jpg|jpeg)$",
+          "maxLength": 128
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "sizeBytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "mimeType": {
+          "type": "string",
+          "enum": ["image/webp", "image/jpeg", "image/png"]
+        },
+        "role": {
+          "type": "string",
+          "enum": ["page_primary_image", "page_secondary_image"]
+        }
+      }
+    }
+  },
+  "properties": {
+    "schemaVersion": {
+      "type": "integer",
+      "const": 3
+    },
+    "storyId": {
+      "type": "string",
+      "pattern": "^[a-z0-9]+(?:_[a-z0-9]+)*$",
+      "minLength": 2,
+      "maxLength": 64
+    },
+    "version": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 120
+    },
+    "language": {
+      "type": "string",
+      "enum": ["en", "ar"]
+    },
+    "totalDurationMs": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "narration": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["file", "sha256", "sizeBytes", "mimeType"],
+      "properties": {
+        "file": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_\\-/]+\\.(mp3|m4a|ogg|aac)$",
+          "maxLength": 128
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "sizeBytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "mimeType": {
+          "type": "string",
+          "enum": ["audio/mpeg", "audio/mp4", "audio/ogg", "audio/aac"]
+        },
+        "role": {
+          "type": "string",
+          "const": "narration"
+        }
+      }
+    },
+    "cover": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["file", "sha256", "sizeBytes", "mimeType", "width", "height"],
+      "properties": {
+        "file": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_\\-/]+\\.(webp|png|jpg|jpeg)$",
+          "maxLength": 128
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "sizeBytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "mimeType": {
+          "type": "string",
+          "enum": ["image/webp", "image/jpeg", "image/png"]
+        },
+        "role": {
+          "type": "string",
+          "const": "cover"
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 100
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 100
+        }
+      }
+    },
+    "pages": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["pageNumber", "startTimeMs", "endTimeMs", "primaryImage", "words"],
+        "properties": {
+          "pageNumber": { "type": "integer", "minimum": 1 },
+          "startTimeMs": { "type": "integer", "minimum": 0 },
+          "endTimeMs": { "type": "integer", "minimum": 1 },
+          "primaryImage": { "$ref": "#/definitions/imageAssetDescriptor" },
+          "secondaryImage": { "$ref": "#/definitions/imageAssetDescriptor" },
+          "swapAtMs": { "type": "integer", "minimum": 0 },
+          "words": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["text", "startMs", "endMs"],
+              "properties": {
+                "text": { "type": "string", "minLength": 1, "maxLength": 120 },
+                "startMs": { "type": "integer", "minimum": 0 },
+                "endMs": { "type": "integer", "minimum": 1 },
+                "sfx": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["id", "file", "sha256", "sizeBytes", "mimeType"],
+                  "properties": {
+                    "id": { "type": "string", "pattern": "^[a-z0-9_\\-]+$", "minLength": 1, "maxLength": 64 },
+                    "file": { "type": "string", "pattern": "^sfx/[a-zA-Z0-9_\\-]+\\.(mp3|ogg|wav|m4a)$", "maxLength": 128 },
+                    "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+                    "sizeBytes": { "type": "integer", "minimum": 1 },
+                    "mimeType": { "type": "string", "enum": ["audio/mpeg", "audio/ogg", "audio/wav", "audio/x-wav", "audio/mp4"] },
+                    "role": { "type": "string", "const": "sfx" },
+                    "offsetMs": { "type": "integer", "minimum": -60000, "maximum": 60000 },
+                    "onsetTrimMs": { "type": "integer", "minimum": 0, "maximum": 30000 },
+                    "gain": { "type": "number", "minimum": 0.0, "maximum": 2.0 }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "sfxEvents": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["eventId", "id", "file", "sha256", "sizeBytes", "mimeType", "startMs"],
+        "properties": {
+          "eventId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$", "minLength": 1, "maxLength": 96 },
+          "id": { "type": "string", "pattern": "^[a-z0-9_\\-]+$", "minLength": 1, "maxLength": 64 },
+          "file": { "type": "string", "pattern": "^sfx/[a-zA-Z0-9_\\-]+\\.(mp3|ogg|wav|m4a)$", "maxLength": 128 },
+          "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+          "sizeBytes": { "type": "integer", "minimum": 1 },
+          "mimeType": { "type": "string", "enum": ["audio/mpeg", "audio/ogg", "audio/wav", "audio/x-wav", "audio/mp4"] },
+          "role": { "type": "string", "const": "sfx" },
+          "startMs": { "type": "integer", "minimum": 0 },
+          "onsetTrimMs": { "type": "integer", "minimum": 0, "maximum": 30000 },
+          "gain": { "type": "number", "minimum": 0.0, "maximum": 2.0 },
+          "pageNumber": { "type": "integer", "minimum": 1 }
+        }
+      }
+    },
+    "timingProvenance": {
+      "$ref": "https://raw.githubusercontent.com/Mina990/storymotion-cdn/main/schema/story-manifest-v2.schema.json#/properties/timingProvenance"
+    }
+  }
+}

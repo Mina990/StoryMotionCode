@@ -1,0 +1,231 @@
+package com.storymotion.app.ui.details
+
+import android.util.Log
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.google.firebase.firestore.FirebaseFirestoreException
+import com.storymotion.app.data.remote.NetworkConnectivityChecker
+import com.storymotion.app.data.remote.StoryRepository
+import com.storymotion.app.data.remote.UserDataRepository
+import com.storymotion.app.data.session.SessionPreparationState
+import com.storymotion.app.data.session.StorySessionManager
+import com.storymotion.app.model.CatalogRecord
+import com.storymotion.app.model.FavoriteRecord
+import com.storymotion.app.model.ReadingProgress
+import com.storymotion.app.model.StorySummary
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+sealed interface StoryDetailsLoadState {
+    data object Loading : StoryDetailsLoadState
+    data class Available(
+        val summary: StorySummary,
+        val isFavorite: Boolean,
+        val progress: ReadingProgress?
+    ) : StoryDetailsLoadState
+    data class Unavailable(val reason: String) : StoryDetailsLoadState
+    data class Error(val message: String) : StoryDetailsLoadState
+}
+
+data class StoryDetailsUiState(
+    val loadState: StoryDetailsLoadState = StoryDetailsLoadState.Loading,
+    val isOnline: Boolean = true,
+    val isFavoriteUpdating: Boolean = false,
+    val favoriteErrorMessage: String? = null,
+    val preparationState: SessionPreparationState = SessionPreparationState.Idle
+)
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class StoryDetailsViewModel(
+    private val storyId: String,
+    private val currentUserId: String,
+    private val storyRepositoryProvider: () -> StoryRepository,
+    private val userDataRepositoryProvider: () -> UserDataRepository,
+    private val storySessionManager: StorySessionManager,
+    connectivityChecker: NetworkConnectivityChecker
+) : ViewModel() {
+
+    private val retryTrigger = MutableStateFlow(0)
+    private val favoriteMutationPending = MutableStateFlow(false)
+    private val favoriteError = MutableStateFlow<String?>(null)
+
+    private sealed interface StoryLookup {
+        data object Loading : StoryLookup
+        data class Found(val record: CatalogRecord?) : StoryLookup
+        data class Failed(val message: String) : StoryLookup
+    }
+
+    private val storyFlow = retryTrigger.flatMapLatest {
+        flow {
+            emit(StoryLookup.Loading)
+            emitAll(
+                storyRepositoryProvider().observePublishedCatalog()
+                    .map<List<CatalogRecord>, StoryLookup> { records ->
+                        StoryLookup.Found(records.firstOrNull { it.storyId == storyId })
+                    }
+            )
+        }
+            .flowOn(Dispatchers.IO)
+            .catch { error ->
+                val firestoreError = generateSequence(error) { it.cause }
+                    .filterIsInstance<FirebaseFirestoreException>()
+                    .firstOrNull()
+                if (firestoreError == null && error is CancellationException) throw error
+                val root = firestoreError ?: error
+                Log.w(TAG, "Failed loading story $storyId", root)
+                emit(StoryLookup.Failed(root.message ?: "Unable to load story details."))
+            }
+    }
+
+    private val favoritesFlow = flow {
+        emitAll(
+            userDataRepositoryProvider().observeFavorites(currentUserId)
+                .map { list -> list.any { it.storyId == storyId } }
+        )
+    }
+        .flowOn(Dispatchers.IO)
+        .catch { error ->
+            if (error is CancellationException) throw error
+            emit(false)
+        }
+
+    private val progressFlow = flow {
+        emitAll(
+            userDataRepositoryProvider().observeProgress(currentUserId)
+                .map { list -> list.firstOrNull { it.storyId == storyId } }
+        )
+    }
+        .flowOn(Dispatchers.IO)
+        .catch { error ->
+            if (error is CancellationException) throw error
+            emit(null)
+        }
+
+    private data class UserStoryMeta(
+        val isFavorite: Boolean,
+        val progress: ReadingProgress?,
+        val isFavUpdating: Boolean,
+        val favError: String?
+    )
+
+    private val userStoryMetaFlow = combine(
+        favoritesFlow,
+        progressFlow,
+        favoriteMutationPending,
+        favoriteError
+    ) { isFav, prog, updating, favErr ->
+        UserStoryMeta(isFav, prog, updating, favErr)
+    }
+
+    val uiState: StateFlow<StoryDetailsUiState> = combine(
+        storyFlow,
+        userStoryMetaFlow,
+        connectivityChecker.observeConnectivity(),
+        storySessionManager.state
+    ) { lookup, meta, isOnline, prepState ->
+        val loadState = when (lookup) {
+            StoryLookup.Loading -> StoryDetailsLoadState.Loading
+            is StoryLookup.Failed -> StoryDetailsLoadState.Error(lookup.message)
+            is StoryLookup.Found -> when (val rec = lookup.record) {
+                null -> StoryDetailsLoadState.Unavailable("Story is not published or could not be found.")
+                is CatalogRecord.InvalidRecord -> StoryDetailsLoadState.Unavailable(rec.reason)
+                is CatalogRecord.ValidStory -> StoryDetailsLoadState.Available(
+                    summary = rec.summary,
+                    isFavorite = meta.isFavorite,
+                    progress = meta.progress
+                )
+            }
+        }
+        val relevantPrepState = when (prepState) {
+            is SessionPreparationState.Validating -> if (prepState.storyId == storyId) prepState else SessionPreparationState.Idle
+            is SessionPreparationState.Downloading -> if (prepState.storyId == storyId) prepState else SessionPreparationState.Idle
+            is SessionPreparationState.Verifying -> if (prepState.storyId == storyId) prepState else SessionPreparationState.Idle
+            is SessionPreparationState.Ready -> if (prepState.session.storySummary.id == storyId) prepState else SessionPreparationState.Idle
+            is SessionPreparationState.PausedOffline -> if (prepState.session.storySummary.id == storyId) prepState else SessionPreparationState.Idle
+            is SessionPreparationState.Cancelled -> if (prepState.storyId == storyId) prepState else SessionPreparationState.Idle
+            is SessionPreparationState.Error -> if (prepState.storyId == storyId) prepState else SessionPreparationState.Idle
+            SessionPreparationState.Idle -> SessionPreparationState.Idle
+        }
+        StoryDetailsUiState(
+            loadState = loadState,
+            isOnline = isOnline,
+            isFavoriteUpdating = meta.isFavUpdating,
+            favoriteErrorMessage = meta.favError,
+            preparationState = relevantPrepState
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5_000L),
+        initialValue = StoryDetailsUiState()
+    )
+
+    fun retryLoad() {
+        retryTrigger.update { it + 1 }
+    }
+
+    fun toggleFavorite() {
+        val current = (uiState.value.loadState as? StoryDetailsLoadState.Available) ?: return
+        if (favoriteMutationPending.value) return
+        val makeFav = !current.isFavorite
+        favoriteMutationPending.value = true
+        favoriteError.value = null
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                userDataRepositoryProvider().toggleFavorite(storyId, makeFav)
+            }
+            favoriteMutationPending.value = false
+            if (result.isFailure) {
+                favoriteError.value = result.exceptionOrNull()?.localizedMessage
+                    ?: "Could not update favorite."
+            }
+        }
+    }
+
+    fun dismissFavoriteError() {
+        favoriteError.value = null
+    }
+
+    fun startReading() {
+        val current = (uiState.value.loadState as? StoryDetailsLoadState.Available) ?: return
+        storySessionManager.startOrAttachPreparation(current.summary, currentUserId)
+    }
+
+    fun retryPreparation() {
+        storySessionManager.retryLastPreparation()
+    }
+
+    fun cancelPreparation() {
+        storySessionManager.cancelPreparation()
+    }
+
+    fun cancelOngoingPreparationOnExit() {
+        val prep = uiState.value.preparationState
+        if (prep is SessionPreparationState.Validating ||
+            prep is SessionPreparationState.Downloading ||
+            prep is SessionPreparationState.Verifying
+        ) {
+            storySessionManager.cancelPreparation()
+        } else if (prep is SessionPreparationState.Cancelled || prep is SessionPreparationState.Error) {
+            storySessionManager.dismissPreparationStatus()
+        }
+    }
+
+    companion object {
+        private const val TAG = "StoryDetailsViewModel"
+    }
+}
