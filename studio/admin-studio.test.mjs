@@ -13,7 +13,7 @@ import http from "node:http";
 import crypto from "node:crypto";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { validateManifestV2 as canonicalValidateManifestV2 } from "../schema/validate-story-bundle.mjs";
+import { validateManifestV2 as canonicalValidateManifestV2, validateManifestV3 as canonicalValidateManifestV3, validateManifest as canonicalValidateManifest } from "../schema/validate-story-bundle.mjs";
 
 const ADMIN_HTML_PATH = path.resolve("./admin.html");
 const adminHtml = fs.readFileSync(ADMIN_HTML_PATH, "utf8");
@@ -75,6 +75,10 @@ async function loadStudioCoreFromAdminHtml() {
       applyImportedWordTimings,
       validatePublicationTimingGate,
       validateManifestV2,
+      validateManifestV3,
+      validateManifest,
+      inferAssetMimeType,
+      assetFilePath,
       resolveSfxAssetsForBuild,
       firestoreRestRequest,
       verifyAdminAccessCore,
@@ -1884,5 +1888,156 @@ test("16. Remote SFX & narration SHA-256 verification fails closed before decode
     /SHA-256/
   );
 });
+
+test("17. Studio Schema v3 validation, asset descriptors (role/sizeBytes/mimeType), SFX resolution, and GitHub commit parity", async () => {
+  const core = await loadStudioCoreFromAdminHtml();
+  const gh = await createMockGitHubServer();
+  try {
+    const coverBytes = Buffer.from("WEBP_COVER_V3");
+    const narrationBytes = Buffer.from("MP3_NARRATION_V3");
+    const img1Bytes = Buffer.from("WEBP_PAGE1_V3");
+    const img2Bytes = Buffer.from("WEBP_PAGE2_V3");
+    const windBytes = Buffer.from("RIFF_WIND_V3");
+
+    const customSfxFiles = new Map([
+      ["wind", {
+        ext: "wav",
+        bytes: new Uint8Array(windBytes),
+        sha256: sha256Hex(windBytes),
+        onsetTrimMs: 25
+      }]
+    ]);
+
+    const { sfxDescriptors, sfxFilesToStage } = await core.resolveSfxAssetsForBuild({
+      uniqueSfxIds: new Set(["wind"]),
+      customSfxFiles,
+      remoteSfxMeta: new Map(),
+      schemaVersion: 3
+    });
+
+    const windDesc = sfxDescriptors.get("wind");
+    assert.equal(windDesc.sizeBytes, windBytes.byteLength);
+    assert.equal(windDesc.mimeType, "audio/wav");
+    assert.equal(windDesc.role, "sfx");
+    assert.equal(sfxFilesToStage.length, 1);
+
+    const narSha = sha256Hex(narrationBytes);
+    const wordsP1 = [
+      {
+        text: "Storm",
+        startMs: 100,
+        endMs: 900,
+        sfx: { ...windDesc, gain: 1.1 }
+      }
+    ];
+    const fp1 = await core.computePageTimingFingerprint({
+      algorithmVersion: core.TIMING_ALGORITHM_VERSION,
+      narrationSha256: narSha,
+      pageNumber: 1,
+      pageStartMs: 0,
+      pageEndMs: 2500,
+      words: wordsP1
+    });
+
+    const manifestV3 = {
+      schemaVersion: 3,
+      storyId: "storm_watch",
+      version: 1,
+      title: "Storm Watch",
+      language: "en",
+      totalDurationMs: 2500,
+      narration: {
+        file: "narration.mp3",
+        sha256: narSha,
+        sizeBytes: narrationBytes.byteLength,
+        mimeType: "audio/mpeg",
+        role: "narration"
+      },
+      cover: {
+        file: "cover.webp",
+        sha256: sha256Hex(coverBytes),
+        sizeBytes: coverBytes.byteLength,
+        mimeType: "image/webp",
+        role: "cover",
+        width: 720,
+        height: 1080
+      },
+      pages: [
+        {
+          pageNumber: 1,
+          startTimeMs: 0,
+          endTimeMs: 2500,
+          primaryImage: {
+            file: "images/page_001_a.webp",
+            sha256: sha256Hex(img1Bytes),
+            sizeBytes: img1Bytes.byteLength,
+            mimeType: "image/webp",
+            role: "page_primary_image"
+          },
+          secondaryImage: {
+            file: "images/page_001_b.webp",
+            sha256: sha256Hex(img2Bytes),
+            sizeBytes: img2Bytes.byteLength,
+            mimeType: "image/webp",
+            role: "page_secondary_image"
+          },
+          swapAtMs: 1200,
+          words: wordsP1
+        }
+      ],
+      timingProvenance: {
+        schemaVersion: 1,
+        algorithmVersion: core.TIMING_ALGORITHM_VERSION,
+        narrationSha256: narSha,
+        pages: [
+          {
+            pageNumber: 1,
+            status: "APPROVED",
+            method: core.PROVENANCE_METHODS.MANUAL_EDITOR,
+            algorithmVersion: core.TIMING_ALGORITHM_VERSION,
+            sourceFingerprint: fp1,
+            approvedAt: "2026-11-30T10:00:00Z"
+          }
+        ]
+      }
+    };
+
+    assert.deepEqual(core.validateManifest(manifestV3), []);
+    assert.deepEqual(canonicalValidateManifestV3(manifestV3), []);
+    assert.deepEqual(canonicalValidateManifest(manifestV3), []);
+
+    // Verify missing role or mismatched MIME rejects in Studio validator too
+    const badRoleManifest = JSON.parse(JSON.stringify(manifestV3));
+    badRoleManifest.pages[0].primaryImage.role = "cover";
+    assert.ok(core.validateManifest(badRoleManifest).some((e) => e.includes("role must be 'page_primary_image'")));
+
+    // Commit v3 bundle atomically through Git Data API
+    const filesToStage = [
+      { bundleRelPath: "cover.webp", bytes: new Uint8Array(coverBytes), sha256: sha256Hex(coverBytes) },
+      { bundleRelPath: "narration.mp3", bytes: new Uint8Array(narrationBytes), sha256: narSha },
+      { bundleRelPath: "images/page_001_a.webp", bytes: new Uint8Array(img1Bytes), sha256: sha256Hex(img1Bytes) },
+      { bundleRelPath: "images/page_001_b.webp", bytes: new Uint8Array(img2Bytes), sha256: sha256Hex(img2Bytes) },
+      ...sfxFilesToStage
+    ];
+    const commitRes = await core.commitVersionBundleAtomically({
+      owner: "Mina990",
+      repo: "storymotion-cdn",
+      token: "ghp_test",
+      storyId: "storm_watch",
+      targetVersion: 1,
+      manifest: manifestV3,
+      filesToStage,
+      ghApiOrigin: gh.origin,
+      rawBaseOrigin: gh.origin
+    });
+    assert.ok(commitRes.manifestUrl.endsWith("/stories/storm_watch/versions/v001/manifest.json"));
+    const treeSet = new Set(["cover.webp", "narration.mp3", "images/page_001_a.webp", "images/page_001_b.webp", "sfx/wind.wav"]);
+    assert.equal(core.hasAllManifestAssetsInTree(manifestV3, treeSet), true);
+    assert.equal(core.areManifestsEquivalentIgnoringVersion({ ...manifestV3, version: 1 }, { ...manifestV3, version: 2 }), true);
+  } finally {
+    await gh.close();
+  }
+});
+
 
 

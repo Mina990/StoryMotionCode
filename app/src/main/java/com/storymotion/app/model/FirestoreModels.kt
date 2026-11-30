@@ -28,6 +28,7 @@ data class AppConfig(
 data class StorySummary(
     @DocumentId val id: String = "",
     val title: String = "",
+    val author: String? = null,
     val category: String = "",
     val language: String = "en",
     val coverUrl: String = "",

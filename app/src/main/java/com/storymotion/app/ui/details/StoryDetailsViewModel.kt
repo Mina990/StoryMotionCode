@@ -5,17 +5,17 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.storymotion.app.data.remote.NetworkConnectivityChecker
-import com.storymotion.app.data.remote.StoryRepository
-import com.storymotion.app.data.remote.UserDataRepository
+import com.storymotion.app.data.remote.StoryCatalogSource
+import com.storymotion.app.data.remote.UserDataSource
 import com.storymotion.app.data.session.SessionPreparationState
 import com.storymotion.app.data.session.StorySessionManager
 import com.storymotion.app.model.CatalogRecord
-import com.storymotion.app.model.FavoriteRecord
 import com.storymotion.app.model.ReadingProgress
 import com.storymotion.app.model.StorySummary
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -26,6 +26,7 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -54,15 +55,21 @@ data class StoryDetailsUiState(
 class StoryDetailsViewModel(
     private val storyId: String,
     private val currentUserId: String,
-    private val storyRepositoryProvider: () -> StoryRepository,
-    private val userDataRepositoryProvider: () -> UserDataRepository,
+    private val storyRepositoryProvider: () -> StoryCatalogSource,
+    private val userDataRepositoryProvider: () -> UserDataSource,
     private val storySessionManager: StorySessionManager,
-    connectivityChecker: NetworkConnectivityChecker
+    private val connectivityChecker: NetworkConnectivityChecker
 ) : ViewModel() {
 
     private val retryTrigger = MutableStateFlow(0)
     private val favoriteMutationPending = MutableStateFlow(false)
     private val favoriteError = MutableStateFlow<String?>(null)
+
+    private val _enterReaderGateEvents = Channel<String>(Channel.BUFFERED)
+    val enterReaderGateEvents = _enterReaderGateEvents.receiveAsFlow()
+
+    @Volatile
+    private var awaitingGateEntryForThisLaunch: Boolean = false
 
     private sealed interface StoryLookup {
         data object Loading : StoryLookup
@@ -70,13 +77,38 @@ class StoryDetailsViewModel(
         data class Failed(val message: String) : StoryLookup
     }
 
+    init {
+        viewModelScope.launch {
+            storySessionManager.state.collect { prep ->
+                if (!awaitingGateEntryForThisLaunch) return@collect
+                when (prep) {
+                    is SessionPreparationState.Ready -> {
+                        if (prep.session.storySummary.id == storyId &&
+                            prep.session.ownerUid == currentUserId
+                        ) {
+                            awaitingGateEntryForThisLaunch = false
+                            _enterReaderGateEvents.trySend(prep.session.sessionId)
+                        }
+                    }
+                    is SessionPreparationState.Cancelled,
+                    is SessionPreparationState.Error,
+                    is SessionPreparationState.ConnectivityLost,
+                    is SessionPreparationState.Closed -> {
+                        awaitingGateEntryForThisLaunch = false
+                    }
+                    else -> Unit
+                }
+            }
+        }
+    }
+
     private val storyFlow = retryTrigger.flatMapLatest {
         flow {
             emit(StoryLookup.Loading)
             emitAll(
-                storyRepositoryProvider().observePublishedCatalog()
-                    .map<List<CatalogRecord>, StoryLookup> { records ->
-                        StoryLookup.Found(records.firstOrNull { it.storyId == storyId })
+                storyRepositoryProvider().observePublishedStory(storyId)
+                    .map<CatalogRecord?, StoryLookup> { record ->
+                        StoryLookup.Found(record)
                     }
             )
         }
@@ -152,12 +184,16 @@ class StoryDetailsViewModel(
             }
         }
         val relevantPrepState = when (prepState) {
+            is SessionPreparationState.Created -> if (prepState.storyId == storyId) prepState else SessionPreparationState.Idle
             is SessionPreparationState.Validating -> if (prepState.storyId == storyId) prepState else SessionPreparationState.Idle
             is SessionPreparationState.Downloading -> if (prepState.storyId == storyId) prepState else SessionPreparationState.Idle
             is SessionPreparationState.Verifying -> if (prepState.storyId == storyId) prepState else SessionPreparationState.Idle
             is SessionPreparationState.Ready -> if (prepState.session.storySummary.id == storyId) prepState else SessionPreparationState.Idle
-            is SessionPreparationState.PausedOffline -> if (prepState.session.storySummary.id == storyId) prepState else SessionPreparationState.Idle
+            is SessionPreparationState.Active -> if (prepState.session.storySummary.id == storyId) prepState else SessionPreparationState.Idle
+            is SessionPreparationState.Closing -> if (prepState.storyId == storyId) prepState else SessionPreparationState.Idle
+            is SessionPreparationState.Closed -> SessionPreparationState.Idle
             is SessionPreparationState.Cancelled -> if (prepState.storyId == storyId) prepState else SessionPreparationState.Idle
+            is SessionPreparationState.ConnectivityLost -> if (prepState.storyId == storyId) prepState else SessionPreparationState.Idle
             is SessionPreparationState.Error -> if (prepState.storyId == storyId) prepState else SessionPreparationState.Idle
             SessionPreparationState.Idle -> SessionPreparationState.Idle
         }
@@ -202,25 +238,45 @@ class StoryDetailsViewModel(
 
     fun startReading() {
         val current = (uiState.value.loadState as? StoryDetailsLoadState.Available) ?: return
+        val currentPrep = storySessionManager.state.value
+        if (currentPrep is SessionPreparationState.Ready &&
+            currentPrep.session.ownerUid == currentUserId &&
+            currentPrep.session.storySummary.id == current.summary.id &&
+            currentPrep.session.storySummary.version == current.summary.version &&
+            connectivityChecker.isOnlineNow() &&
+            currentPrep.session.verifyRequiredFilesPresent().isEmpty()
+        ) {
+            awaitingGateEntryForThisLaunch = false
+            _enterReaderGateEvents.trySend(currentPrep.session.sessionId)
+            return
+        }
+        awaitingGateEntryForThisLaunch = true
         storySessionManager.startOrAttachPreparation(current.summary, currentUserId)
     }
 
     fun retryPreparation() {
+        awaitingGateEntryForThisLaunch = true
         storySessionManager.retryLastPreparation()
     }
 
     fun cancelPreparation() {
+        awaitingGateEntryForThisLaunch = false
         storySessionManager.cancelPreparation()
     }
 
     fun cancelOngoingPreparationOnExit() {
+        awaitingGateEntryForThisLaunch = false
         val prep = uiState.value.preparationState
-        if (prep is SessionPreparationState.Validating ||
+        if (prep is SessionPreparationState.Created ||
+            prep is SessionPreparationState.Validating ||
             prep is SessionPreparationState.Downloading ||
             prep is SessionPreparationState.Verifying
         ) {
             storySessionManager.cancelPreparation()
-        } else if (prep is SessionPreparationState.Cancelled || prep is SessionPreparationState.Error) {
+        } else if (prep is SessionPreparationState.Cancelled ||
+            prep is SessionPreparationState.ConnectivityLost ||
+            prep is SessionPreparationState.Error
+        ) {
             storySessionManager.dismissPreparationStatus()
         }
     }

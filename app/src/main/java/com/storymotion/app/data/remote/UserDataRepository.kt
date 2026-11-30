@@ -26,10 +26,17 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
 
-class UserDataRepository(
+interface UserDataSource {
+    fun observeUserProfile(userId: String): Flow<UserProfile?>
+    fun observeFavorites(userId: String): Flow<List<FavoriteRecord>>
+    fun observeProgress(userId: String): Flow<List<ReadingProgress>>
+    suspend fun toggleFavorite(storyId: String, makeFavorite: Boolean): Result<Unit>
+}
+
+open class UserDataRepository(
     private val db: FirebaseFirestore,
     private val auth: FirebaseAuth = Firebase.auth
-) {
+) : UserDataSource {
     constructor(context: Context) : this(
         FirebaseFirestore.getInstance(
             context.applicationContext.getString(R.string.firestore_database_id)
@@ -100,7 +107,7 @@ class UserDataRepository(
         }
     }
 
-    fun observeUserProfile(userId: String): Flow<UserProfile?> = flow {
+    override fun observeUserProfile(userId: String): Flow<UserProfile?> = flow {
         val path = "users/$userId"
         emitAll(
             db.collection("users").document(userId)
@@ -118,7 +125,7 @@ class UserDataRepository(
         )
     }
 
-    fun observeFavorites(userId: String): Flow<List<FavoriteRecord>> = flow {
+    override fun observeFavorites(userId: String): Flow<List<FavoriteRecord>> = flow {
         val path = "users/$userId/favorites"
         emitAll(
             db.collection("users").document(userId).collection("favorites")
@@ -136,7 +143,7 @@ class UserDataRepository(
         )
     }
 
-    fun observeProgress(userId: String): Flow<List<ReadingProgress>> = flow {
+    override fun observeProgress(userId: String): Flow<List<ReadingProgress>> = flow {
         val path = "users/$userId/progress"
         emitAll(
             db.collection("users").document(userId).collection("progress")
@@ -172,7 +179,7 @@ class UserDataRepository(
         )
     }
 
-    suspend fun toggleFavorite(storyId: String, makeFavorite: Boolean): Result<Unit> {
+    override suspend fun toggleFavorite(storyId: String, makeFavorite: Boolean): Result<Unit> {
         val uid = auth.currentUser?.uid ?: "unauthenticated"
         val docPath = "users/$uid/favorites/$storyId"
         return try {
@@ -332,28 +339,6 @@ class UserDataRepository(
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.DELETE, docPath)
-            Result.failure(e)
-        }
-    }
-
-    suspend fun updatePreferences(preferences: UserPreferences): Result<Unit> {
-        val uid = auth.currentUser?.uid ?: "unauthenticated"
-        val docPath = "users/$uid"
-        return try {
-            val activeUid = requireUserId()
-            db.collection("users").document(activeUid)
-                .update(
-                    mapOf(
-                        "preferences" to preferences.toMap(),
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                )
-                .await()
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, docPath)
             Result.failure(e)
         }
     }

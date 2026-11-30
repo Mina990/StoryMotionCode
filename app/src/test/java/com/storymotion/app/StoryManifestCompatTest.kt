@@ -132,13 +132,15 @@ class StoryManifestCompatTest {
                 "file": "narration.mp3",
                 "sha256": "$shaA",
                 "sizeBytes": 5000,
-                "mimeType": "audio/mpeg"
+                "mimeType": "audio/mpeg",
+                "role": "narration"
               },
               "cover": {
                 "file": "cover.webp",
                 "sha256": "$shaB",
                 "sizeBytes": 3000,
                 "mimeType": "image/webp",
+                "role": "cover",
                 "width": 700,
                 "height": 1000
               },
@@ -151,7 +153,8 @@ class StoryManifestCompatTest {
                     "file": "images/page_001.webp",
                     "sha256": "$shaC",
                     "sizeBytes": 4000,
-                    "mimeType": "image/webp"
+                    "mimeType": "image/webp",
+                    "role": "page_primary_image"
                   },
                   "words": [
                     { "text": "Sail", "startMs": 0, "endMs": 800 }
@@ -166,6 +169,7 @@ class StoryManifestCompatTest {
                   "sha256": "$shaD",
                   "sizeBytes": 2048,
                   "mimeType": "audio/wav",
+                  "role": "sfx",
                   "startMs": 500,
                   "gain": 1.4,
                   "pageNumber": 1
@@ -178,11 +182,26 @@ class StoryManifestCompatTest {
         assertTrue(validResult is ManifestClassification.ValidSchemaV3)
         val norm = validResult.normalizedOrNull!!
         assertEquals(IntegrityCoverage.FULL_PER_ASSET_SHA256, norm.integrityCoverage)
+        assertTrue(norm.hasCompleteExpectedSize)
+        assertEquals(14048L, norm.knownExpectedBytes)
         assertTrue(norm.requiredAssets.all { !it.expectedSha256.isNullOrBlank() && (it.expectedSizeBytes ?: 0L) > 0L })
 
         val missingHashV3 = validV3.replace("\"sha256\": \"$shaC\",", "\"sha256\": \"short\",")
         val invalidResult = StoryManifestCompatParser.parseAndClassify(missingHashV3)
         assertTrue(invalidResult is ManifestClassification.InvalidAssetMetadata)
+
+        val wrongRoleV3 = validV3.replace("\"role\": \"page_primary_image\"", "\"role\": \"cover\"")
+        val wrongRoleRes = StoryManifestCompatParser.parseAndClassify(wrongRoleV3)
+        assertTrue(wrongRoleRes is ManifestClassification.InvalidAssetMetadata)
+
+        val missingRoleV3 = validV3.replace("\"role\": \"narration\"", "")
+            .replace("\"mimeType\": \"audio/mpeg\",", "\"mimeType\": \"audio/mpeg\"")
+        val missingRoleRes = StoryManifestCompatParser.parseAndClassify(missingRoleV3)
+        assertTrue(missingRoleRes is ManifestClassification.InvalidAssetMetadata)
+
+        val mimeMismatchV3 = validV3.replace("\"mimeType\": \"image/webp\"", "\"mimeType\": \"image/jpeg\"")
+        val mimeMismatchRes = StoryManifestCompatParser.parseAndClassify(mimeMismatchV3)
+        assertTrue(mimeMismatchRes is ManifestClassification.InvalidAssetMetadata)
     }
 
     @Test

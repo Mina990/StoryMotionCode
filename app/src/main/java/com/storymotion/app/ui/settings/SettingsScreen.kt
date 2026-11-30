@@ -41,10 +41,6 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -78,7 +74,6 @@ import com.storymotion.app.ui.theme.MidnightTop
 import com.storymotion.app.ui.theme.RoyalGold
 import com.storymotion.app.ui.theme.SubtleBorder
 import com.storymotion.app.ui.theme.SuccessGreen
-import kotlin.math.roundToInt
 
 private enum class InfoDialogType {
     NONE,
@@ -149,12 +144,11 @@ fun SettingsScreen(
 
                 if (uiState.feedback != PrefSyncFeedback.NONE) {
                     val feedbackText = when (uiState.feedback) {
-                        PrefSyncFeedback.SAVED -> stringResource(R.string.settings_prefs_saved)
-                        PrefSyncFeedback.ERROR -> stringResource(R.string.settings_prefs_error)
                         PrefSyncFeedback.CACHE_CLEARED -> stringResource(R.string.settings_clear_inactive_done)
+                        PrefSyncFeedback.CACHE_CLEAR_ERROR -> stringResource(R.string.settings_clear_inactive_failed)
                         PrefSyncFeedback.NONE -> ""
                     }
-                    val isError = uiState.feedback == PrefSyncFeedback.ERROR
+                    val isError = uiState.feedback == PrefSyncFeedback.CACHE_CLEAR_ERROR
                     Card(
                         colors = CardDefaults.cardColors(
                             containerColor = if (isError) MaterialTheme.colorScheme.error.copy(alpha = 0.14f)
@@ -162,7 +156,9 @@ fun SettingsScreen(
                         ),
                         border = BorderStroke(1.dp, if (isError) MaterialTheme.colorScheme.error else SuccessGreen),
                         shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("settings_feedback_banner")
                     ) {
                         Row(
                             modifier = Modifier.padding(12.dp),
@@ -276,98 +272,7 @@ fun SettingsScreen(
                     )
                 }
 
-                // 3. Reader & Audio Defaults (Synced to Firestore)
-                SettingsSectionCard(title = stringResource(R.string.settings_section_reader_defaults)) {
-                    Text(
-                        text = stringResource(R.string.settings_reader_defaults_caption),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Spacer(modifier = Modifier.height(10.dp))
-
-                    val prefs = uiState.preferences
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = stringResource(R.string.settings_pref_auto_turn),
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        Switch(
-                            checked = prefs.autoTurn,
-                            onCheckedChange = { checked ->
-                                viewModel.updateReaderPreferences(prefs.copy(autoTurn = checked))
-                            },
-                            colors = SwitchDefaults.colors(checkedThumbColor = RoyalGold),
-                            modifier = Modifier.testTag("pref_auto_turn_switch")
-                        )
-                    }
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = stringResource(R.string.settings_pref_sfx_enabled),
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        Switch(
-                            checked = prefs.sfxEnabled,
-                            onCheckedChange = { checked ->
-                                viewModel.updateReaderPreferences(prefs.copy(sfxEnabled = checked))
-                            },
-                            colors = SwitchDefaults.colors(checkedThumbColor = RoyalGold),
-                            modifier = Modifier.testTag("pref_sfx_enabled_switch")
-                        )
-                    }
-
-                    var sliderVol by remember(prefs.narrationVolume) {
-                        mutableStateOf(prefs.narrationVolume.toFloat())
-                    }
-                    Text(
-                        text = stringResource(R.string.settings_pref_narration_volume, (sliderVol * 100f).roundToInt()),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                    Slider(
-                        value = sliderVol,
-                        onValueChange = { sliderVol = it },
-                        onValueChangeFinished = {
-                            viewModel.updateReaderPreferences(prefs.copy(narrationVolume = sliderVol.toDouble()))
-                        },
-                        valueRange = 0f..1f,
-                        colors = SliderDefaults.colors(thumbColor = RoyalGold, activeTrackColor = RoyalGold)
-                    )
-
-                    var sliderScale by remember(prefs.textScale) {
-                        mutableStateOf(prefs.textScale.toFloat())
-                    }
-                    Text(
-                        text = stringResource(R.string.settings_pref_text_scale, sliderScale),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                    Slider(
-                        value = sliderScale,
-                        onValueChange = { sliderScale = it },
-                        onValueChangeFinished = {
-                            viewModel.updateReaderPreferences(prefs.copy(textScale = sliderScale.toDouble()))
-                        },
-                        valueRange = 0.8f..2.0f,
-                        colors = SliderDefaults.colors(thumbColor = RoyalGold, activeTrackColor = RoyalGold)
-                    )
-                }
-
-                // 4. Temporary Session Storage
+                // 3. Temporary Session Storage
                 SettingsSectionCard(title = stringResource(R.string.settings_section_session_storage)) {
                     Text(
                         text = stringResource(R.string.settings_storage_notice),
@@ -415,7 +320,7 @@ fun SettingsScreen(
                     }
                 }
 
-                // 5. Application Info
+                // 4. Application Info
                 SettingsSectionCard(title = stringResource(R.string.settings_section_about)) {
                     Text(
                         text = "${stringResource(R.string.app_name)} — ${stringResource(R.string.settings_app_version, BuildConfig.VERSION_NAME)}",

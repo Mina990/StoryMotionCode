@@ -277,8 +277,16 @@ fun StoryMotionApp() {
                                 val sessionId = Uri.decode(backStackEntry.arguments?.getString("sessionId").orEmpty())
                                 ReaderEntryGateScreen(
                                     sessionId = sessionId,
+                                    currentUserId = user.uid,
                                     sessionManager = sessionManager,
-                                    onCloseAndReturn = { navController.popBackStack() }
+                                    connectivityChecker = connectivityObserver,
+                                    onCloseAndReturn = {
+                                        navController.popBackStack(StoryMotionRoutes.LIBRARY, inclusive = false)
+                                    },
+                                    onConnectivityLostToLibrary = {
+                                        libraryViewModel.notifyOfflineSessionInterrupted()
+                                        navController.popBackStack(StoryMotionRoutes.LIBRARY, inclusive = false)
+                                    }
                                 )
                             }
 

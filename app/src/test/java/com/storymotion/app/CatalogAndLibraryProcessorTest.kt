@@ -1,22 +1,48 @@
 package com.storymotion.app
 
 import com.google.firebase.Timestamp
+import com.storymotion.app.data.remote.CatalogPage
+import com.storymotion.app.data.remote.NetworkConnectivityChecker
+import com.storymotion.app.data.remote.StoryCatalogSource
+import com.storymotion.app.data.remote.UserDataSource
 import com.storymotion.app.model.CatalogRecord
 import com.storymotion.app.model.CatalogValidation
+import com.storymotion.app.model.FavoriteRecord
+import com.storymotion.app.model.ReadingProgress
 import com.storymotion.app.model.StorySummary
+import com.storymotion.app.model.UserProfile
 import com.storymotion.app.ui.library.LibraryCatalogProcessor
 import com.storymotion.app.ui.library.LibraryStoryItem
+import com.storymotion.app.ui.library.LibraryViewModel
 import com.storymotion.app.ui.library.SortOption
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.system.measureTimeMillis
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class CatalogAndLibraryProcessorTest {
 
     private fun validStory(
         id: String,
         title: String = "Story $id",
+        author: String? = null,
         category: String = "Adventure",
         language: String = "en",
         pageCount: Long = 8L,
@@ -28,6 +54,7 @@ class CatalogAndLibraryProcessorTest {
     ): StorySummary = StorySummary(
         id = id,
         title = title,
+        author = author,
         category = category,
         language = language,
         coverUrl = "https://raw.githubusercontent.com/Mina990/storymotion-cdn/main/stories/$id/cover.jpg",
@@ -43,8 +70,22 @@ class CatalogAndLibraryProcessorTest {
         updatedAt = updatedSec?.let { Timestamp(it, 0) }
     )
 
+    private class FakeConnectivity(initial: Boolean = true) : NetworkConnectivityChecker {
+        val flow = MutableStateFlow(initial)
+        override fun isOnlineNow(): Boolean = flow.value
+        override fun observeConnectivity(): Flow<Boolean> = flow
+    }
+
+    private class FakeUserDataSource : UserDataSource {
+        override fun observeUserProfile(userId: String): Flow<UserProfile?> = flowOf(null)
+        override fun observeFavorites(userId: String): Flow<List<FavoriteRecord>> = flowOf(emptyList())
+        override fun observeProgress(userId: String): Flow<List<ReadingProgress>> = flowOf(emptyList())
+        override suspend fun toggleFavorite(storyId: String, makeFavorite: Boolean): Result<Unit> =
+            Result.success(Unit)
+    }
+
     @Test
-    fun `catalog validation quarantines invalid unpublished or non-https records`() {
+    fun `catalog validation quarantines invalid unpublished or non-approved-cdn records`() {
         val valid = CatalogValidation.classify(validStory("lighthouse_signal"))
         assertTrue(valid is CatalogRecord.ValidStory)
 
@@ -69,6 +110,61 @@ class CatalogAndLibraryProcessorTest {
 
         val badDocId = CatalogValidation.classify(validStory("bad doc id!"))
         assertTrue(badDocId is CatalogRecord.InvalidRecord)
+    }
+
+    @Test
+    fun `strict CDN allowlist permits only exact StoryMotion raw githubusercontent repo`() {
+        assertTrue(
+            CatalogValidation.isApprovedCdnUrl(
+                "https://raw.githubusercontent.com/Mina990/storymotion-cdn/main/stories/lighthouse_signal/v002/manifest.json"
+            )
+        )
+        assertFalse(
+            CatalogValidation.isApprovedCdnUrl(
+                "https://github.com/Mina990/storymotion-cdn/raw/main/stories/lighthouse_signal/v002/manifest.json"
+            )
+        )
+        assertFalse(
+            CatalogValidation.isApprovedCdnUrl(
+                "https://raw.githubusercontent.com/OtherUser/storymotion-cdn/main/manifest.json"
+            )
+        )
+        assertFalse(
+            CatalogValidation.isApprovedCdnUrl(
+                "https://raw.githubusercontent.com/Mina990/other-repo/main/manifest.json"
+            )
+        )
+        assertFalse(
+            CatalogValidation.isApprovedCdnUrl(
+                "https://user:pass@raw.githubusercontent.com/Mina990/storymotion-cdn/main/manifest.json"
+            )
+        )
+        assertFalse(
+            CatalogValidation.isApprovedCdnUrl(
+                "https://raw.githubusercontent.com/Mina990/storymotion-cdn/main/../evil/manifest.json"
+            )
+        )
+        assertFalse(
+            CatalogValidation.isApprovedCdnUrl(
+                "https://raw.githubusercontent.com/Mina990/storymotion-cdn/main//manifest.json"
+            )
+        )
+        assertFalse(
+            CatalogValidation.isApprovedCdnUrl(
+                "http://raw.githubusercontent.com/Mina990/storymotion-cdn/main/manifest.json"
+            )
+        )
+        assertFalse(
+            CatalogValidation.isApprovedCdnUrl(
+                "https://raw.githubusercontent.com:8443/Mina990/storymotion-cdn/main/manifest.json"
+            )
+        )
+        assertFalse(
+            CatalogValidation.isApprovedCdnUrl("http://127.0.0.1:8080/manifest.json", allowLocalHttpForTests = false)
+        )
+        assertTrue(
+            CatalogValidation.isApprovedCdnUrl("http://127.0.0.1:8080/manifest.json", allowLocalHttpForTests = true)
+        )
     }
 
     @Test
@@ -127,19 +223,19 @@ class CatalogAndLibraryProcessorTest {
     }
 
     @Test
-    fun `filterAndSort handles search category favorites and all 5 sort options`() {
+    fun `filterAndSort handles search including nullable author category favorites and all 5 sort options`() {
         val a = LibraryStoryItem(
-            validStory("a", title = "Alpha Wind", category = "Nature", pageCount = 6L, ratingCount = 2L, averageRating = 7.0, createdSec = 100L),
+            validStory("a", title = "Alpha Wind", author = "Nadia Karim", category = "Nature", pageCount = 6L, ratingCount = 2L, averageRating = 7.0, createdSec = 100L),
             isFavorite = true,
             progress = null
         )
         val b = LibraryStoryItem(
-            validStory("b", title = "Beacon Harbor", category = "Mystery", pageCount = 14L, ratingCount = 5L, averageRating = 9.2, createdSec = 300L),
+            validStory("b", title = "Beacon Harbor", author = null, category = "Mystery", pageCount = 14L, ratingCount = 5L, averageRating = 9.2, createdSec = 300L),
             isFavorite = false,
             progress = null
         )
         val c = LibraryStoryItem(
-            validStory("c", title = "Coral Cove", category = "Nature", pageCount = 10L, ratingCount = 0L, averageRating = 0.0, createdSec = 200L),
+            validStory("c", title = "Coral Cove", author = "Tariq Zayd", category = "Nature", pageCount = 10L, ratingCount = 0L, averageRating = 0.0, createdSec = 200L),
             isFavorite = true,
             progress = null
         )
@@ -173,6 +269,12 @@ class CatalogAndLibraryProcessorTest {
         assertEquals(
             listOf("b"),
             LibraryCatalogProcessor.filterAndSort(all, "harbor", null, favoritesOnly = false, SortOption.TITLE)
+                .map { it.summary.id }
+        )
+        // Author present matches and nullable author does not crash
+        assertEquals(
+            listOf("a"),
+            LibraryCatalogProcessor.filterAndSort(all, "karim", null, favoritesOnly = false, SortOption.TITLE)
                 .map { it.summary.id }
         )
     }
@@ -215,5 +317,113 @@ class CatalogAndLibraryProcessorTest {
         assertTrue("Expected fast processing on 1000 items, took ${elapsedMs}ms", elapsedMs < 1500L)
         assertTrue(filtered.isNotEmpty())
         assertTrue(filtered.all { it.isFavorite && it.summary.category == "Adventure" && it.summary.title.contains("Moonlight") })
+    }
+
+    @Test
+    fun `libraryViewModel cursor pagination deduplicates guards concurrent loadMore and handles retry`() = runTest {
+        val testDispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(testDispatcher)
+        try {
+            val s1 = CatalogRecord.ValidStory(validStory("s1", title = "Story One", createdSec = 100L))
+            val s2 = CatalogRecord.ValidStory(validStory("s2", title = "Story Two", createdSec = 200L))
+            val s3 = CatalogRecord.ValidStory(validStory("s3", title = "Story Three", createdSec = 300L))
+
+            val page2Gate = CompletableDeferred<Unit>()
+            var failPage2Once = true
+            var page2Requests = 0
+
+            val fakeCatalog = object : StoryCatalogSource {
+                override suspend fun fetchPublishedCatalogPage(
+                    pageSize: Int,
+                    startAfterCursor: Any?
+                ): Result<CatalogPage> {
+                    return when (startAfterCursor) {
+                        null -> Result.success(
+                            CatalogPage(
+                                records = listOf(s1, s2),
+                                cursor = "cursor_page_1",
+                                hasMoreServerPages = true
+                            )
+                        )
+                        "cursor_page_1" -> {
+                            page2Requests++
+                            page2Gate.await()
+                            if (failPage2Once) {
+                                failPage2Once = false
+                                Result.failure(RuntimeException("Transient page 2 error"))
+                            } else {
+                                Result.success(
+                                    CatalogPage(
+                                        // Include s2 again to prove deduplication across page boundaries
+                                        records = listOf(s2, s3),
+                                        cursor = "cursor_page_2",
+                                        hasMoreServerPages = false
+                                    )
+                                )
+                            }
+                        }
+                        else -> Result.success(CatalogPage(emptyList(), null, false))
+                    }
+                }
+
+                override fun observePublishedStory(storyId: String): Flow<CatalogRecord?> = flowOf(null)
+            }
+
+            val vm = LibraryViewModel(
+                currentUserId = "uid_1",
+                storyRepositoryProvider = { fakeCatalog },
+                userDataRepositoryProvider = { FakeUserDataSource() },
+                connectivityChecker = FakeConnectivity(true),
+                pageSize = 2,
+                ioDispatcher = testDispatcher
+            )
+
+            val collectJob = backgroundScope.launch { vm.uiState.collect {} }
+            advanceUntilIdle()
+
+            assertFalse(vm.uiState.value.isLoading)
+            assertEquals(2, vm.uiState.value.totalCatalogCount)
+            assertTrue(vm.uiState.value.hasMoreServerPages)
+
+            // Trigger concurrent loadMore calls while page 2 is suspended
+            vm.loadMore()
+            advanceTimeBy(10L)
+            vm.loadMore()
+            vm.loadMore()
+            assertTrue(vm.uiState.value.isLoadingMore)
+
+            page2Gate.complete(Unit)
+            advanceUntilIdle()
+
+            // Only 1 network fetch happened despite 3 concurrent calls
+            assertEquals(1, page2Requests)
+            assertFalse(vm.uiState.value.isLoadingMore)
+            assertNotNull(vm.uiState.value.loadMoreError)
+            assertEquals(2, vm.uiState.value.totalCatalogCount)
+
+            // Retry page 2 and verify s2 deduplication + s3 addition + end of catalog
+            vm.retryLoadMore()
+            advanceUntilIdle()
+            assertEquals(2, page2Requests)
+            assertNull(vm.uiState.value.loadMoreError)
+            assertFalse(vm.uiState.value.hasMoreServerPages)
+            assertEquals(3, vm.uiState.value.totalCatalogCount)
+            assertEquals(
+                listOf("s3", "s2", "s1"),
+                vm.uiState.value.visibleCatalogStories.map { it.summary.id }
+            )
+
+            // Verify offline session notice toggle
+            vm.notifyOfflineSessionInterrupted()
+            advanceUntilIdle()
+            assertTrue(vm.uiState.value.offlineInterruptedNotice)
+            vm.dismissOfflineInterruptedNotice()
+            advanceUntilIdle()
+            assertFalse(vm.uiState.value.offlineInterruptedNotice)
+
+            collectJob.cancel()
+        } finally {
+            Dispatchers.resetMain()
+        }
     }
 }

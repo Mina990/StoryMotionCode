@@ -2,7 +2,12 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { validateManifestV2, computePageTimingFingerprint } from "./validate-story-bundle.mjs";
+import {
+  validateManifestV2,
+  validateManifestV3,
+  validateManifest,
+  computePageTimingFingerprint,
+} from "./validate-story-bundle.mjs";
 
 const FIXTURES_DIR = path.resolve("schema/fixtures");
 
@@ -190,4 +195,41 @@ test("rejects word-anchored vs sfxEvents eventId collisions, unsupported algorit
   assert.ok(errors.some((e) => e.includes("is not supported")));
   assert.ok(errors.some((e) => e.includes("unsupported or mismatched algorithmVersion")));
   assert.ok(errors.some((e) => e.includes("sourceFingerprint mismatch")));
+});
+
+test("Schema v3 fixture passes validateManifestV3 and schema-dispatching validateManifest", () => {
+  const v3 = loadFixture("valid_en_story_v3.json");
+  assert.deepEqual(validateManifestV3(v3), []);
+  assert.deepEqual(validateManifest(v3), []);
+  assert.deepEqual(validateManifest(loadFixture("valid_en_story_v2.json")), []);
+});
+
+test("Schema v3 rejects missing role, missing sizeBytes, mismatched mimeType, and conflicting repeated asset hashes", () => {
+  const v3 = loadFixture("valid_en_story_v3.json");
+  delete v3.narration.role;
+  delete v3.pages[0].primaryImage.sizeBytes;
+  v3.pages[0].primaryImage.mimeType = "image/png"; // file is .webp
+  v3.pages[0].words[1].sfx.role = "narration";
+  v3.sfxEvents[0].file = v3.pages[0].words[1].sfx.file;
+  v3.sfxEvents[0].mimeType = "audio/wav";
+  v3.sfxEvents[0].sizeBytes = 999999; // conflicts with word sfx sizeBytes
+
+  const errors = validateManifestV3(v3);
+  assert.ok(errors.some((e) => e.includes("narration.role")));
+  assert.ok(errors.some((e) => e.includes("primaryImage.sizeBytes")));
+  assert.ok(errors.some((e) => e.includes("primaryImage.mimeType")));
+  assert.ok(errors.some((e) => e.includes("sfx.role")));
+  assert.ok(errors.some((e) => e.includes("conflicting sha256/sizeBytes")));
+});
+
+test("story-manifest-v3.schema.json is completely self-contained with zero remote $ref URLs and enforces role", () => {
+  const schemaText = fs.readFileSync(path.resolve("schema/story-manifest-v3.schema.json"), "utf8");
+  const parsed = JSON.parse(schemaText);
+  assert.equal(schemaText.includes("raw.githubusercontent.com") && schemaText.includes('"$ref": "https://'), false);
+  assert.ok(parsed.definitions?.timingProvenance, "timingProvenance definition must be inlined");
+  assert.equal(parsed.properties.timingProvenance.$ref, "#/definitions/timingProvenance");
+  assert.ok(parsed.properties.narration.required.includes("role"));
+  assert.ok(parsed.properties.cover.required.includes("role"));
+  assert.ok(parsed.definitions.imageAssetDescriptor.required.includes("role"));
+  assert.ok(parsed.properties.sfxEvents.items.required.includes("role"));
 });

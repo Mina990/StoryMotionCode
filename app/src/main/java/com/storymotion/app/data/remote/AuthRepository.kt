@@ -34,9 +34,13 @@ sealed interface GoogleSignInResult {
     data class Error(val message: String) : GoogleSignInResult
 }
 
+interface AuthSignOutPort {
+    suspend fun signOut(context: Context)
+}
+
 class AuthRepository(
     private val authProvider: () -> FirebaseAuth = { Firebase.auth }
-) {
+) : AuthSignOutPort {
     private val auth: FirebaseAuth by lazy(authProvider)
 
     fun authStateFlow(): Flow<FirebaseUser?> = callbackFlow {
@@ -126,7 +130,7 @@ class AuthRepository(
         }
     }
 
-    suspend fun signOut(context: Context) {
+    override suspend fun signOut(context: Context) {
         withContext(NonCancellable + Dispatchers.IO) {
             try {
                 CredentialManager.create(context.applicationContext)

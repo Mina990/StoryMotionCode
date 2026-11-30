@@ -4,9 +4,13 @@ import com.storymotion.app.data.remote.NetworkConnectivityChecker
 import com.storymotion.app.data.session.SessionPreparationError
 import com.storymotion.app.data.session.SessionPreparationState
 import com.storymotion.app.data.session.StorySessionManager
+import com.storymotion.app.model.CatalogValidation
 import com.storymotion.app.model.IntegrityCoverage
 import com.storymotion.app.model.StorySummary
 import com.sun.net.httpserver.HttpServer
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -15,6 +19,8 @@ import okhttp3.OkHttpClient
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -48,7 +54,9 @@ class StorySessionManagerTest {
         val status: Int = 200,
         val bytes: ByteArray,
         val advertisedContentLength: Long? = null,
-        val delayPerChunkMs: Long = 0L
+        val delayPerChunkMs: Long = 0L,
+        val headers: Map<String, String> = emptyMap(),
+        val repeatCount: Int = 1
     )
 
     private fun sha256Hex(bytes: ByteArray): String =
@@ -119,17 +127,24 @@ class StorySessionManagerTest {
                 exchange.responseBody.use { it.write(msg) }
                 return@createContext
             }
-            val lengthHeader = payload.advertisedContentLength ?: payload.bytes.size.toLong()
-            exchange.sendResponseHeaders(payload.status, lengthHeader)
+            payload.headers.forEach { (k, v) ->
+                exchange.responseHeaders.add(k, v)
+            }
+            val totalLen = payload.advertisedContentLength ?: (payload.bytes.size.toLong() * payload.repeatCount)
+            exchange.sendResponseHeaders(payload.status, totalLen)
             exchange.responseBody.use { out ->
-                if (payload.delayPerChunkMs > 0L) {
-                    val half = payload.bytes.size / 2
-                    out.write(payload.bytes, 0, half)
-                    out.flush()
-                    Thread.sleep(payload.delayPerChunkMs)
-                    out.write(payload.bytes, half, payload.bytes.size - half)
-                } else {
-                    out.write(payload.bytes)
+                repeat(payload.repeatCount) {
+                    if (payload.delayPerChunkMs > 0L) {
+                        val half = (payload.bytes.size / 2).coerceAtLeast(1)
+                        out.write(payload.bytes, 0, half)
+                        out.flush()
+                        Thread.sleep(payload.delayPerChunkMs)
+                        if (payload.bytes.size > half) {
+                            out.write(payload.bytes, half, payload.bytes.size - half)
+                        }
+                    } else if (payload.bytes.isNotEmpty()) {
+                        out.write(payload.bytes)
+                    }
                 }
             }
         }
@@ -147,6 +162,7 @@ class StorySessionManagerTest {
         availableBytesProvider: (File) -> Long = { 512L * 1024L * 1024L },
         maxPerAssetBytes: Long = 10L * 1024L * 1024L,
         maxPerStoryBytes: Long = 32L * 1024L * 1024L,
+        allowLocalHttpForTests: Boolean = true,
         legacyDbDeleter: () -> Unit = {}
     ): StorySessionManager = StorySessionManager(
         sessionsRootDir = sessionsDir,
@@ -157,7 +173,7 @@ class StorySessionManagerTest {
         availableBytesProvider = availableBytesProvider,
         maxPerAssetBytes = maxPerAssetBytes,
         maxPerStoryBytes = maxPerStoryBytes,
-        allowLocalHttpForTests = true
+        allowLocalHttpForTests = allowLocalHttpForTests
     )
 
     private suspend fun awaitTerminalOrReady(
@@ -173,6 +189,8 @@ class StorySessionManagerTest {
                 is SessionPreparationState.Error ->
                     if (expectedStoryId == null || st.storyId == expectedStoryId) return st
                 is SessionPreparationState.Cancelled ->
+                    if (expectedStoryId == null || st.storyId == expectedStoryId) return st
+                is SessionPreparationState.ConnectivityLost ->
                     if (expectedStoryId == null || st.storyId == expectedStoryId) return st
                 else -> Unit
             }
@@ -203,13 +221,15 @@ class StorySessionManagerTest {
                 "file": "narration.mp3",
                 "sha256": "${sha256Hex(narration)}",
                 "sizeBytes": ${narration.size},
-                "mimeType": "audio/mpeg"
+                "mimeType": "audio/mpeg",
+                "role": "narration"
               },
               "cover": {
                 "file": "cover.webp",
                 "sha256": "${sha256Hex(cover)}",
                 "sizeBytes": ${cover.size},
                 "mimeType": "image/webp",
+                "role": "cover",
                 "width": 700,
                 "height": 1000
               },
@@ -222,7 +242,8 @@ class StorySessionManagerTest {
                     "file": "images/page_001.jpg",
                     "sha256": "${sha256Hex(page1)}",
                     "sizeBytes": ${page1.size},
-                    "mimeType": "image/jpeg"
+                    "mimeType": "image/jpeg",
+                    "role": "page_primary_image"
                   },
                   "words": [
                     {
@@ -234,7 +255,8 @@ class StorySessionManagerTest {
                         "file": "sfx/chime.wav",
                         "sha256": "${sha256Hex(sfx)}",
                         "sizeBytes": ${sfx.size},
-                        "mimeType": "audio/wav"
+                        "mimeType": "audio/wav",
+                        "role": "sfx"
                       }
                     }
                   ]
@@ -276,8 +298,97 @@ class StorySessionManagerTest {
         assertEquals(IntegrityCoverage.FULL_PER_ASSET_SHA256, session.integrityCoverage)
         assertTrue(session.verifyRequiredFilesPresent().isEmpty())
         assertTrue(session.sessionDir.exists())
+        assertEquals(4, session.verifiedAssets.size)
+        assertTrue(session.verifiedAssets.values.all { it.sha256Verified && it.formatVerified })
         val leftoverParts = session.sessionDir.walkTopDown().filter { it.name.endsWith(".part") }.toList()
         assertTrue("No .part files may remain after promotion", leftoverParts.isEmpty())
+    }
+
+    @Test
+    fun `partial v2 manifest like lighthouse_signal reports incomplete sizes honestly and computes actual verified bytes`() = runBlocking {
+        val prefix = "/v2partial"
+        val cover = fakeJpeg(200)
+        val narration = fakeMp3(300)
+        val page1 = fakeJpeg(1000)
+        val page2 = fakeJpeg(1200)
+        val sfx = fakeWav(400)
+
+        val v2Manifest = """
+            {
+              "schemaVersion": 2,
+              "storyId": "lighthouse_signal",
+              "version": 2,
+              "title": "The Signal at Blackrock",
+              "language": "en",
+              "totalDurationMs": 8000,
+              "narration": { "file": "narration.mp3", "sha256": "${sha256Hex(narration)}", "sizeBytes": ${narration.size} },
+              "cover": { "file": "cover.jpg", "sha256": "${sha256Hex(cover)}", "sizeBytes": ${cover.size}, "width": 700, "height": 1000 },
+              "pages": [
+                {
+                  "pageNumber": 1,
+                  "startTimeMs": 0,
+                  "endTimeMs": 4000,
+                  "primaryImage": "images/page_001.jpg",
+                  "words": [{ "text": "Look", "startMs": 0, "endMs": 500 }]
+                },
+                {
+                  "pageNumber": 2,
+                  "startTimeMs": 4000,
+                  "endTimeMs": 8000,
+                  "primaryImage": "images/page_002.jpg",
+                  "words": [
+                    {
+                      "text": "Fog",
+                      "startMs": 4000,
+                      "endMs": 4800,
+                      "sfx": { "id": "horn", "file": "sfx/horn.wav", "sha256": "${sha256Hex(sfx)}" }
+                    }
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+
+        routes["$prefix/manifest.json"] = RoutePayload(bytes = v2Manifest.toByteArray())
+        routes["$prefix/cover.jpg"] = RoutePayload(bytes = cover)
+        routes["$prefix/narration.mp3"] = RoutePayload(bytes = narration)
+        routes["$prefix/images/page_001.jpg"] = RoutePayload(bytes = page1)
+        routes["$prefix/images/page_002.jpg"] = RoutePayload(bytes = page2)
+        routes["$prefix/sfx/horn.wav"] = RoutePayload(bytes = sfx)
+
+        val story = StorySummary(
+            id = "lighthouse_signal",
+            title = "The Signal at Blackrock",
+            category = "Mystery",
+            language = "en",
+            coverUrl = "$baseUrl$prefix/cover.jpg",
+            manifestUrl = "$baseUrl$prefix/manifest.json",
+            version = 2L,
+            pageCount = 2L,
+            durationMs = 8000L,
+            isPublished = true
+        )
+
+        val observedDownloadingStates = mutableListOf<SessionPreparationState.Downloading>()
+        val manager = createManager()
+        manager.startOrAttachPreparation(story, "uid_1")
+        val deadline = System.currentTimeMillis() + 6000L
+        while (System.currentTimeMillis() < deadline) {
+            val st = manager.state.value
+            if (st is SessionPreparationState.Downloading) observedDownloadingStates += st
+            if (st is SessionPreparationState.Ready) break
+            delay(5L)
+        }
+
+        val ready = manager.state.value as SessionPreparationState.Ready
+        assertEquals(IntegrityCoverage.PARTIAL_V2_LEGACY, ready.session.integrityCoverage)
+        assertFalse(ready.session.manifest.hasCompleteExpectedSize)
+        assertEquals(2, ready.session.manifest.sizedAssetCount)
+        assertEquals(5, ready.session.manifest.totalAssetCount)
+        assertEquals(500L, ready.session.manifest.knownExpectedBytes)
+        val expectedActualBytes = (cover.size + narration.size + page1.size + page2.size + sfx.size).toLong()
+        assertEquals(expectedActualBytes, ready.session.totalVerifiedBytes)
+        assertTrue(observedDownloadingStates.all { !it.hasCompleteExpectedSize && it.totalExpectedBytes == null })
     }
 
     @Test
@@ -290,6 +401,86 @@ class StorySessionManagerTest {
         assertTrue(finalState is SessionPreparationState.Error)
         assertEquals(SessionPreparationError.Offline, (finalState as SessionPreparationState.Error).error)
         assertEquals(0, requestCounts["/offline/manifest.json"]?.get() ?: 0)
+    }
+
+    @Test
+    fun `blocks 302 redirects to github com and untrusted hosts`() = runBlocking {
+        val story = registerValidV3Bundle("/redir", storyId = "moon_redir")
+        routes["/redir/manifest.json"] = RoutePayload(
+            status = 302,
+            bytes = ByteArray(0),
+            headers = mapOf("Location" to "https://github.com/Mina990/storymotion-cdn/blob/main/manifest.json")
+        )
+        val manager = createManager()
+        manager.startOrAttachPreparation(story, "uid_1")
+        val st = awaitTerminalOrReady(manager, "moon_redir")
+        assertTrue("Expected InvalidManifestUrl error but got $st", (st as? SessionPreparationState.Error)?.error is SessionPreparationError.InvalidManifestUrl)
+
+        val assetRedir = registerValidV3Bundle("/asset_redir", storyId = "moon_asset_redir")
+        routes["/asset_redir/images/page_001.jpg"] = RoutePayload(
+            status = 302,
+            bytes = ByteArray(0),
+            headers = mapOf("Location" to "https://evil.example.com/payload.jpg")
+        )
+        manager.startOrAttachPreparation(assetRedir, "uid_1")
+        val st2 = awaitTerminalOrReady(manager, "moon_asset_redir")
+        assertTrue((st2 as? SessionPreparationState.Error)?.error is SessionPreparationError.InvalidManifestUrl)
+        assertEquals(0, sessionsDir.listFiles()?.size ?: 0)
+    }
+
+    @Test
+    fun `rejects non-allowlisted manifest URLs in production allowlist mode`() = runBlocking {
+        assertTrue(
+            CatalogValidation.isApprovedCdnUrl(
+                "https://raw.githubusercontent.com/Mina990/storymotion-cdn/main/stories/lighthouse_signal/v002/manifest.json",
+                allowLocalHttpForTests = false
+            )
+        )
+        assertFalse(
+            CatalogValidation.isApprovedCdnUrl(
+                "https://github.com/Mina990/storymotion-cdn/raw/main/stories/lighthouse_signal/v002/manifest.json",
+                allowLocalHttpForTests = false
+            )
+        )
+        assertFalse(
+            CatalogValidation.isApprovedCdnUrl(
+                "https://raw.githubusercontent.com/attacker/storymotion-cdn/main/manifest.json",
+                allowLocalHttpForTests = false
+            )
+        )
+
+        val prodManager = createManager(allowLocalHttpForTests = false)
+        val untrustedStory = StorySummary(
+            id = "bad_host",
+            title = "Bad Host",
+            category = "Mystery",
+            language = "en",
+            coverUrl = "https://example.com/cover.jpg",
+            manifestUrl = "https://example.com/manifest.json",
+            version = 1L,
+            pageCount = 1L,
+            durationMs = 1000L,
+            isPublished = true
+        )
+        prodManager.startOrAttachPreparation(untrustedStory, "uid_1")
+        val st = awaitTerminalOrReady(prodManager, "bad_host")
+        assertTrue((st as? SessionPreparationState.Error)?.error is SessionPreparationError.StoryNotPublishedOrInvalid)
+    }
+
+    @Test
+    fun `streaming manifest reader rejects over-5MB manifest before allocating full body`() = runBlocking {
+        val story = registerValidV3Bundle("/bigmanifest", storyId = "moon_big_manifest")
+        val chunk = ByteArray(1024 * 1024) { ' '.code.toByte() }
+        routes["/bigmanifest/manifest.json"] = RoutePayload(
+            bytes = chunk,
+            advertisedContentLength = 6L * 1024L * 1024L,
+            repeatCount = 6
+        )
+        val manager = createManager()
+        manager.startOrAttachPreparation(story, "uid_1")
+        val st = awaitTerminalOrReady(manager, "moon_big_manifest")
+        assertTrue((st as? SessionPreparationState.Error)?.error is SessionPreparationError.FileSizeLimitExceeded)
+        assertEquals(0, sessionsDir.listFiles()?.size ?: 0)
     }
 
     @Test
@@ -326,7 +517,7 @@ class StorySessionManagerTest {
     }
 
     @Test
-    fun `storage limit and per-asset ceiling enforce hard caps`() = runBlocking {
+    fun `storage limit per-asset cap and per-story cap enforce hard bounds`() = runBlocking {
         val story = registerValidV3Bundle("/limits", storyId = "moon_limits")
         val lowSpaceManager = createManager(availableBytesProvider = { 1024L })
         lowSpaceManager.startOrAttachPreparation(story, "uid_1")
@@ -337,13 +528,18 @@ class StorySessionManagerTest {
         tinyCapManager.startOrAttachPreparation(story, "uid_1")
         val tinyCapState = awaitTerminalOrReady(tinyCapManager, "moon_limits")
         assertTrue((tinyCapState as? SessionPreparationState.Error)?.error is SessionPreparationError.FileSizeLimitExceeded)
+
+        val tinyStoryManager = createManager(maxPerStoryBytes = 600L)
+        tinyStoryManager.startOrAttachPreparation(story, "uid_1")
+        val tinyStoryState = awaitTerminalOrReady(tinyStoryManager, "moon_limits")
+        assertTrue((tinyStoryState as? SessionPreparationState.Error)?.error is SessionPreparationError.FileSizeLimitExceeded)
     }
 
     @Test
-    fun `duplicate concurrent request attaches cleanly and cancellation cleans temp files`() = runBlocking {
+    fun `duplicate concurrent request attaches cleanly and slow download cancellation cleans part files immediately`() = runBlocking {
         val story = registerValidV3Bundle("/slow", storyId = "moon_slow")
         val origNar = routes["/slow/narration.mp3"]!!
-        routes["/slow/narration.mp3"] = origNar.copy(delayPerChunkMs = 250L)
+        routes["/slow/narration.mp3"] = origNar.copy(delayPerChunkMs = 200L)
 
         val manager = createManager()
         manager.startOrAttachPreparation(story, "uid_1")
@@ -355,20 +551,57 @@ class StorySessionManagerTest {
         assertEquals(1, requestCounts["/slow/manifest.json"]?.get())
 
         val slowStory = registerValidV3Bundle("/cancel", storyId = "moon_cancel")
-        routes["/cancel/narration.mp3"] = routes["/cancel/narration.mp3"]!!.copy(delayPerChunkMs = 600L)
+        routes["/cancel/narration.mp3"] = routes["/cancel/narration.mp3"]!!.copy(delayPerChunkMs = 1500L)
         manager.startOrAttachPreparation(slowStory, "uid_1")
         delay(80L)
+        val t0 = System.currentTimeMillis()
         manager.cancelPreparation()
-        val cancelled = awaitTerminalOrReady(manager, "moon_cancel")
+        val cancelled = awaitTerminalOrReady(manager, "moon_cancel", timeoutMs = 1500L)
+        val cancelElapsed = System.currentTimeMillis() - t0
         assertTrue("Expected Cancelled but got $cancelled", cancelled is SessionPreparationState.Cancelled)
-        delay(120L)
-        val remainingActiveId = (ready as SessionPreparationState.Ready).session.sessionId
-        val leftover = sessionsDir.listFiles()?.filter { it.name != remainingActiveId }.orEmpty()
-        assertTrue(leftover.isEmpty())
+        assertTrue("Cancellation should abort blocked HTTP stream quickly (<1000ms), took ${cancelElapsed}ms", cancelElapsed < 1000L)
+        delay(80L)
+        assertTrue(sessionsDir.listFiles()?.isEmpty() ?: true)
     }
 
     @Test
-    fun `connectivity drop pauses active session and close and signOut and startup cleanup behave safely`() = runBlocking {
+    fun `READY audit rejects leftover part files and activateSession and closeSession enforce ownership and idempotency`() = runBlocking {
+        val story = registerValidV3Bundle("/ownership", storyId = "moon_owner")
+        val manager = createManager()
+        manager.startOrAttachPreparation(story, "uid_owner")
+        val ready = awaitTerminalOrReady(manager, "moon_owner") as SessionPreparationState.Ready
+        val sid = ready.session.sessionId
+
+        // Wrong UID cannot activate or retrieve or close session
+        assertNull(manager.activeSessionOrNull(sid, currentUid = "uid_other"))
+        assertNull(manager.activateSession(sid, currentUid = "uid_other"))
+
+        // Leftover .part file fails integrity audit
+        val fakePart = File(ready.session.sessionDir, "cover.webp.part").apply { writeText("partial") }
+        assertTrue(ready.session.findLeftoverPartFiles().isNotEmpty())
+        assertTrue(ready.session.verifyRequiredFilesPresent().any { it.startsWith("leftover_part:") })
+        fakePart.delete()
+
+        // Owner activates cleanly -> Active state
+        val activated = manager.activateSession(sid, "uid_owner")
+        assertNotNull(activated)
+        assertTrue(manager.state.value is SessionPreparationState.Active)
+
+        // Concurrent / repeated closes are completely idempotent and leave Closed state without errors
+        coroutineScope {
+            listOf(
+                async { manager.closeSession(sid, "uid_owner") },
+                async { manager.closeSession(sid, "uid_owner") },
+                async { manager.closeSession("unknown_id", "uid_owner") }
+            ).awaitAll()
+        }
+        assertTrue(manager.state.value is SessionPreparationState.Closed)
+        assertFalse(ready.session.sessionDir.exists())
+        assertEquals(0L, manager.cacheStats.value.totalBytes)
+    }
+
+    @Test
+    fun `connectivity drop cleans active session without auto-restarting and signOut and startup cleanup behave safely`() = runBlocking {
         val fakeConn = FakeConnectivity(true)
         var legacyDbDeleted = false
         File(legacyBundlesDir, "stale_story").apply {
@@ -389,32 +622,42 @@ class StorySessionManagerTest {
         val ready = awaitTerminalOrReady(manager) as SessionPreparationState.Ready
 
         // Cold startup sweep must wipe stale session + legacy bundles WITHOUT touching active session
-        manager.cleanupStaleAndLegacyStorage()
+        val sweepResult = manager.cleanupStaleAndLegacyStorage()
+        assertTrue(sweepResult.allCleaned)
         assertTrue(legacyDbDeleted)
         assertFalse(legacyBundlesDir.exists())
         assertFalse(staleSessionDir.exists())
         assertTrue(ready.session.sessionDir.exists())
 
-        // Offline drop transitions Ready -> PausedOffline
+        // Offline drop cleans Ready session and transitions to ConnectivityLost (no PausedOffline!)
         fakeConn.flow.value = false
-        delay(80L)
-        assertTrue(manager.state.value is SessionPreparationState.PausedOffline)
-
-        // Back online restores Ready cleanly while files remain
-        fakeConn.flow.value = true
-        delay(80L)
-        assertTrue(manager.state.value is SessionPreparationState.Ready)
-
-        // Closing deletes active session directory
-        manager.closeSession(ready.session.sessionId)
+        delay(100L)
+        assertTrue(manager.state.value is SessionPreparationState.ConnectivityLost)
         assertFalse(ready.session.sessionDir.exists())
-        assertEquals(0L, manager.cacheStats.value.totalBytes)
 
-        // Sign out wipes everything
-        manager.startOrAttachPreparation(story, "uid_1")
-        awaitTerminalOrReady(manager)
+        // Reconnecting MUST NOT automatically restart download or restore Ready
+        fakeConn.flow.value = true
+        delay(100L)
+        assertTrue(manager.state.value is SessionPreparationState.ConnectivityLost)
+
+        // Mid-download connectivity loss cancels cleanly and wipes partial files
+        val midDropStory = registerValidV3Bundle("/middrop", storyId = "moon_middrop")
+        routes["/middrop/narration.mp3"] = routes["/middrop/narration.mp3"]!!.copy(delayPerChunkMs = 1500L)
+        manager.startOrAttachPreparation(midDropStory, "uid_1")
+        delay(80L)
+        fakeConn.flow.value = false
+        val lostState = awaitTerminalOrReady(manager, "moon_middrop", timeoutMs = 1500L)
+        assertTrue("Expected ConnectivityLost but got $lostState", lostState is SessionPreparationState.ConnectivityLost)
+        delay(80L)
+        assertTrue(sessionsDir.listFiles()?.isEmpty() ?: true)
+
+        // Sign out during active download cancels HTTP transfer immediately and wipes all temp dirs
+        fakeConn.flow.value = true
+        manager.startOrAttachPreparation(midDropStory, "uid_1")
+        delay(80L)
         manager.onSignOutCleanup()
         assertEquals(SessionPreparationState.Idle, manager.state.value)
         assertEquals(0L, manager.cacheStats.value.totalBytes)
+        assertFalse(sessionsDir.exists())
     }
 }

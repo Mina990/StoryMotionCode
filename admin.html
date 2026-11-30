@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>StoryMotion Studio — Schema v2 Authoring &amp; Publishing</title>
+  <title>StoryMotion Studio — Schema v2 / v3 Authoring &amp; Publishing</title>
   <style>
     :root {
       --bg: #090c10;
@@ -302,7 +302,7 @@
 <div class="topbar">
   <div class="brand">
     <h1>StoryMotion Studio</h1>
-    <span>Schema v2 • المونتاج الصوتي والتزامن البصري</span>
+    <span>Schema v2 / v3 • المونتاج الصوتي والتزامن البصري</span>
   </div>
   <div class="row">
     <span id="dbBadge" class="badge gold">DB: ...65b8753a</span>
@@ -390,11 +390,15 @@
         </select>
       </div>
       <div>
-        <label>اللغة والحالة</label>
+        <label>اللغة وإصدار المخطط</label>
         <div class="row">
           <select id="storyLanguage" style="flex:1;" onchange="onLanguageChanged()">
             <option value="en">English (en)</option>
             <option value="ar">العربية (ar)</option>
+          </select>
+          <select id="manifestSchemaVersion" style="flex:1;" onchange="onMetadataEdited()" title="إصدار Schema لملف manifest.json">
+            <option value="3">Schema v3 (تجزئة وحجم لكل ملف — موصى به)</option>
+            <option value="2">Schema v2 (توافق مع الحزم السابقة)</option>
           </select>
         </div>
       </div>
@@ -485,7 +489,7 @@
         <button type="button" class="secondary tiny" onclick="addPage()">+ إضافة صفحة</button>
         <button type="button" class="secondary tiny" onclick="document.getElementById('globalWordTimingFile').click()">📥 استيراد توقيت الكلمات (JSON)</button>
         <input type="file" id="globalWordTimingFile" accept=".json,application/json" style="display:none;" onchange="importGlobalWordTimingFile(this.files[0]); this.value='';" />
-        <button type="button" class="secondary tiny" onclick="previewJson()">فحص ومعاينة manifest.json (Schema v2)</button>
+        <button type="button" class="secondary tiny" onclick="previewJson()">فحص ومعاينة manifest.json (Schema v2/v3)</button>
       </div>
     </h2>
     <div id="storyTimingGateBanner" class="notice-box warn">
@@ -601,6 +605,33 @@
   const NARRATION_EXT_RE = /\.(mp3|m4a|ogg|aac)$/i;
   const SFX_EXT_RE = /\.(mp3|ogg|wav|m4a)$/i;
   const IMAGE_EXT_RE = /\.(webp|png|jpg|jpeg)$/i;
+  const IMAGE_MIME_BY_EXT = Object.freeze({
+    webp: ["image/webp"],
+    png: ["image/png"],
+    jpg: ["image/jpeg"],
+    jpeg: ["image/jpeg"]
+  });
+  const AUDIO_MIME_BY_EXT = Object.freeze({
+    mp3: ["audio/mpeg"],
+    m4a: ["audio/mp4"],
+    aac: ["audio/aac"],
+    ogg: ["audio/ogg"],
+    wav: ["audio/wav", "audio/x-wav"]
+  });
+
+  function inferAssetMimeType(filePath) {
+    const ext = String(filePath || "").split(".").pop()?.toLowerCase() || "";
+    if (IMAGE_MIME_BY_EXT[ext]) return IMAGE_MIME_BY_EXT[ext][0];
+    if (AUDIO_MIME_BY_EXT[ext]) return AUDIO_MIME_BY_EXT[ext][0];
+    return "";
+  }
+
+  function assetFilePath(fieldOrDesc) {
+    if (!fieldOrDesc) return "";
+    if (typeof fieldOrDesc === "string") return fieldOrDesc;
+    if (typeof fieldOrDesc === "object" && typeof fieldOrDesc.file === "string") return fieldOrDesc.file;
+    return "";
+  }
 
   function sanitizeLogText(msg) {
     return String(msg || "")
@@ -1450,13 +1481,300 @@
     return errors;
   }
 
+  function validateV3AssetDescriptor(desc, { label, expectedRole, prefix, extRegex, mimeMap, errors }) {
+    if (!desc || typeof desc !== "object" || Array.isArray(desc)) {
+      errors.push(`${label} object is required.`);
+      return false;
+    }
+    let ok = true;
+    if (
+      typeof desc.file !== "string" ||
+      desc.file.length > 128 ||
+      !RELATIVE_SAFE_RE.test(desc.file) ||
+      !extRegex.test(desc.file) ||
+      (prefix && !desc.file.startsWith(prefix))
+    ) {
+      errors.push(`${label}.file must be a safe relative path${prefix ? ` under ${prefix}` : ""}.`);
+      ok = false;
+    }
+    if (!SHA256_RE.test(desc.sha256 || "")) {
+      errors.push(`${label}.sha256 must be 64 lowercase hex chars.`);
+      ok = false;
+    }
+    if (!Number.isInteger(desc.sizeBytes) || desc.sizeBytes <= 0) {
+      errors.push(`${label}.sizeBytes must be a positive integer.`);
+      ok = false;
+    }
+    const ext = typeof desc.file === "string" ? desc.file.split(".").pop()?.toLowerCase() || "" : "";
+    const allowedMimes = mimeMap[ext] || [];
+    if (typeof desc.mimeType !== "string" || allowedMimes.length === 0 || !allowedMimes.includes(desc.mimeType.toLowerCase())) {
+      errors.push(`${label}.mimeType '${desc.mimeType || ""}' is invalid or disagrees with file extension.`);
+      ok = false;
+    }
+    if (desc.role !== expectedRole) {
+      errors.push(`${label}.role must be '${expectedRole}' (got '${desc.role || ""}').`);
+      ok = false;
+    }
+    return ok;
+  }
+
+  function validateManifestV3(manifest, durationToleranceMs = 1500) {
+    const errors = [];
+    if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
+      return ["Manifest must be a JSON object."];
+    }
+    if (manifest.schemaVersion !== 3) errors.push(`schemaVersion must be 3 (got ${manifest.schemaVersion}).`);
+    if (typeof manifest.storyId !== "string" || !SLUG_RE.test(manifest.storyId) || manifest.storyId.length < 2 || manifest.storyId.length > 64) {
+      errors.push("storyId must be a lowercase snake_case slug (2-64 chars).");
+    }
+    if (!Number.isInteger(manifest.version) || manifest.version < 1) errors.push("version must be an integer >= 1.");
+    if (typeof manifest.title !== "string" || manifest.title.trim().length === 0 || manifest.title.length > 120) {
+      errors.push("title must be a non-empty string up to 120 chars.");
+    }
+    if (!["en", "ar"].includes(manifest.language)) errors.push(`language must be 'en' or 'ar' (got ${manifest.language}).`);
+    if (!Number.isInteger(manifest.totalDurationMs) || manifest.totalDurationMs <= 0) {
+      errors.push("totalDurationMs must be a positive integer.");
+    }
+
+    const n = manifest.narration;
+    validateV3AssetDescriptor(n, {
+      label: "narration",
+      expectedRole: "narration",
+      prefix: "",
+      extRegex: NARRATION_EXT_RE,
+      mimeMap: AUDIO_MIME_BY_EXT,
+      errors
+    });
+
+    const c = manifest.cover;
+    if (
+      validateV3AssetDescriptor(c, {
+        label: "cover",
+        expectedRole: "cover",
+        prefix: "",
+        extRegex: IMAGE_EXT_RE,
+        mimeMap: IMAGE_MIME_BY_EXT,
+        errors
+      })
+    ) {
+      if (!Number.isInteger(c.width) || c.width < 100 || !Number.isInteger(c.height) || c.height < 100) {
+        errors.push("cover width and height must be integers >= 100.");
+      }
+    }
+
+    const seenAssets = new Map();
+    const trackAssetMeta = (desc, label) => {
+      if (!desc || typeof desc.file !== "string" || !SHA256_RE.test(desc.sha256 || "") || !Number.isInteger(desc.sizeBytes)) return;
+      const prev = seenAssets.get(desc.file);
+      if (prev && (prev.sha256 !== desc.sha256 || prev.sizeBytes !== desc.sizeBytes)) {
+        errors.push(`${label}: conflicting sha256/sizeBytes for repeated asset '${desc.file}'.`);
+      } else if (!prev) {
+        seenAssets.set(desc.file, { sha256: desc.sha256, sizeBytes: desc.sizeBytes });
+      }
+    };
+    trackAssetMeta(n, "narration");
+    trackAssetMeta(c, "cover");
+
+    const wordEventIds = new Set();
+    if (!Array.isArray(manifest.pages) || manifest.pages.length === 0) {
+      errors.push("pages must be a non-empty array.");
+    } else {
+      let prevPageEnd = 0;
+      manifest.pages.forEach((page, idx) => {
+        const expectedNum = idx + 1;
+        if (page.pageNumber !== expectedNum) errors.push(`Page ${idx} must have pageNumber ${expectedNum}.`);
+        if (!Number.isInteger(page.startTimeMs) || page.startTimeMs < 0) errors.push(`Page ${expectedNum}: invalid startTimeMs.`);
+        if (!Number.isInteger(page.endTimeMs) || page.endTimeMs <= page.startTimeMs) errors.push(`Page ${expectedNum}: endTimeMs must be > startTimeMs.`);
+        if (idx > 0 && page.startTimeMs < prevPageEnd) errors.push(`Page ${expectedNum}: overlaps previous page.`);
+        prevPageEnd = page.endTimeMs;
+
+        if (
+          validateV3AssetDescriptor(page.primaryImage, {
+            label: `Page ${expectedNum} primaryImage`,
+            expectedRole: "page_primary_image",
+            prefix: "images/",
+            extRegex: IMAGE_EXT_RE,
+            mimeMap: IMAGE_MIME_BY_EXT,
+            errors
+          })
+        ) {
+          trackAssetMeta(page.primaryImage, `Page ${expectedNum} primaryImage`);
+        }
+
+        if (page.secondaryImage !== undefined) {
+          if (
+            validateV3AssetDescriptor(page.secondaryImage, {
+              label: `Page ${expectedNum} secondaryImage`,
+              expectedRole: "page_secondary_image",
+              prefix: "images/",
+              extRegex: IMAGE_EXT_RE,
+              mimeMap: IMAGE_MIME_BY_EXT,
+              errors
+            })
+          ) {
+            trackAssetMeta(page.secondaryImage, `Page ${expectedNum} secondaryImage`);
+          }
+        }
+        if (page.swapAtMs !== undefined) {
+          if (!page.secondaryImage) errors.push(`Page ${expectedNum}: swapAtMs requires secondaryImage.`);
+          if (!Number.isInteger(page.swapAtMs) || page.swapAtMs < page.startTimeMs || page.swapAtMs > page.endTimeMs) {
+            errors.push(`Page ${expectedNum}: swapAtMs out of page bounds.`);
+          }
+        }
+        if (!Array.isArray(page.words) || page.words.length === 0) {
+          errors.push(`Page ${expectedNum}: words must be non-empty.`);
+        } else {
+          let prevWordEnd = page.startTimeMs;
+          page.words.forEach((w, wIdx) => {
+            if (typeof w.text !== "string" || !w.text.trim()) errors.push(`Page ${expectedNum} word ${wIdx}: empty text.`);
+            if (!Number.isInteger(w.startMs) || w.startMs < page.startTimeMs || !Number.isInteger(w.endMs) || w.endMs <= w.startMs || w.endMs > page.endTimeMs) {
+              errors.push(`Page ${expectedNum} word ${wIdx}: invalid word timing.`);
+            }
+            if (w.startMs < prevWordEnd) errors.push(`Page ${expectedNum} word ${wIdx}: overlaps previous word.`);
+            prevWordEnd = w.endMs;
+            if (w.sfx !== undefined) {
+              const validId = SFX_ID_RE.test(w.sfx?.id || "");
+              if (!validId) errors.push(`Page ${expectedNum} word ${wIdx}: invalid sfx id.`);
+              const okSfxAsset = validateV3AssetDescriptor(w.sfx, {
+                label: `Page ${expectedNum} word ${wIdx} sfx`,
+                expectedRole: "sfx",
+                prefix: "sfx/",
+                extRegex: SFX_EXT_RE,
+                mimeMap: AUDIO_MIME_BY_EXT,
+                errors
+              });
+              if (validId && okSfxAsset) {
+                wordEventIds.add(wordSfxEventId(expectedNum, wIdx, w.sfx.id));
+              }
+              trackAssetMeta(w.sfx, `Page ${expectedNum} word ${wIdx} sfx`);
+              if (w.sfx?.offsetMs !== undefined) {
+                if (!Number.isInteger(w.sfx.offsetMs) || w.sfx.offsetMs < -60000 || w.sfx.offsetMs > 60000) {
+                  errors.push(`Page ${expectedNum} word ${wIdx}: sfx.offsetMs invalid.`);
+                } else if (Number.isInteger(w.startMs) && Number.isInteger(manifest.totalDurationMs)) {
+                  const triggerMs = w.startMs + w.sfx.offsetMs;
+                  if (triggerMs < 0 || triggerMs > manifest.totalDurationMs) {
+                    errors.push(`Page ${expectedNum} word ${wIdx}: sfx triggerMs (${triggerMs}) outside [0, ${manifest.totalDurationMs}].`);
+                  }
+                }
+              }
+              if (w.sfx?.onsetTrimMs !== undefined && (!Number.isInteger(w.sfx.onsetTrimMs) || w.sfx.onsetTrimMs < 0 || w.sfx.onsetTrimMs > 30000)) {
+                errors.push(`Page ${expectedNum} word ${wIdx}: sfx.onsetTrimMs invalid.`);
+              }
+              if (w.sfx?.gain !== undefined && (typeof w.sfx.gain !== "number" || !Number.isFinite(w.sfx.gain) || w.sfx.gain < 0 || w.sfx.gain > 2)) {
+                errors.push(`Page ${expectedNum} word ${wIdx}: sfx.gain invalid.`);
+              }
+            }
+          });
+        }
+      });
+
+      const lastPageEnd = manifest.pages[manifest.pages.length - 1]?.endTimeMs;
+      if (Number.isInteger(manifest.totalDurationMs) && Number.isInteger(lastPageEnd) && Math.abs(manifest.totalDurationMs - lastPageEnd) > durationToleranceMs) {
+        errors.push(`totalDurationMs (${manifest.totalDurationMs}) diverges from last page endTimeMs (${lastPageEnd}).`);
+      }
+    }
+
+    if (manifest.sfxEvents !== undefined) {
+      if (!Array.isArray(manifest.sfxEvents)) {
+        errors.push("sfxEvents must be an array when provided.");
+      } else {
+        const seenEventIds = new Set(wordEventIds);
+        manifest.sfxEvents.forEach((evt, eIdx) => {
+          if (!evt || typeof evt !== "object") {
+            errors.push(`sfxEvents[${eIdx}] must be an object.`);
+            return;
+          }
+          if (!evt.eventId || typeof evt.eventId !== "string" || !/^[a-zA-Z0-9_\-]+$/.test(evt.eventId) || evt.eventId.length > 96) {
+            errors.push(`sfxEvents[${eIdx}]: invalid eventId.`);
+          } else if (wordEventIds.has(evt.eventId)) {
+            errors.push(`sfxEvents[${eIdx}]: eventId '${evt.eventId}' collides with generated word-anchored SFX eventId.`);
+          } else if (seenEventIds.has(evt.eventId)) {
+            errors.push(`sfxEvents[${eIdx}]: duplicate eventId '${evt.eventId}'.`);
+          } else {
+            seenEventIds.add(evt.eventId);
+          }
+          if (!SFX_ID_RE.test(evt.id || "")) errors.push(`sfxEvents[${eIdx}]: invalid sfx id.`);
+          validateV3AssetDescriptor(evt, {
+            label: `sfxEvents[${eIdx}]`,
+            expectedRole: "sfx",
+            prefix: "sfx/",
+            extRegex: SFX_EXT_RE,
+            mimeMap: AUDIO_MIME_BY_EXT,
+            errors
+          });
+          trackAssetMeta(evt, `sfxEvents[${eIdx}]`);
+          if (!Number.isInteger(evt.startMs) || evt.startMs < 0 || (Number.isInteger(manifest.totalDurationMs) && evt.startMs > manifest.totalDurationMs)) {
+            errors.push(`sfxEvents[${eIdx}]: startMs outside story duration.`);
+          }
+          if (evt.onsetTrimMs !== undefined && (!Number.isInteger(evt.onsetTrimMs) || evt.onsetTrimMs < 0 || evt.onsetTrimMs > 30000)) {
+            errors.push(`sfxEvents[${eIdx}]: invalid onsetTrimMs.`);
+          }
+          if (evt.gain !== undefined && (typeof evt.gain !== "number" || !Number.isFinite(evt.gain) || evt.gain < 0 || evt.gain > 2)) {
+            errors.push(`sfxEvents[${eIdx}]: invalid gain.`);
+          }
+          if (evt.pageNumber !== undefined && (!Number.isInteger(evt.pageNumber) || evt.pageNumber < 1 || (Array.isArray(manifest.pages) && evt.pageNumber > manifest.pages.length))) {
+            errors.push(`sfxEvents[${eIdx}]: invalid pageNumber.`);
+          }
+        });
+      }
+    }
+
+    if (manifest.timingProvenance !== undefined) {
+      const tp = manifest.timingProvenance;
+      if (!tp || typeof tp !== "object") {
+        errors.push("timingProvenance must be an object when provided.");
+      } else {
+        if (tp.schemaVersion !== 1) errors.push("timingProvenance.schemaVersion must be 1.");
+        if (!SUPPORTED_TIMING_ALGORITHM_VERSIONS.includes(tp.algorithmVersion)) {
+          errors.push(`timingProvenance.algorithmVersion '${tp.algorithmVersion || ""}' is not supported.`);
+        }
+        if (!SHA256_RE.test(tp.narrationSha256 || "")) errors.push("timingProvenance.narrationSha256 invalid.");
+        else if (n?.sha256 && tp.narrationSha256 !== n.sha256) errors.push("timingProvenance.narrationSha256 does not match narration.sha256.");
+        if (!Array.isArray(tp.pages) || (Array.isArray(manifest.pages) && tp.pages.length !== manifest.pages.length)) {
+          errors.push("timingProvenance.pages must match manifest.pages length.");
+        } else {
+          tp.pages.forEach((pp, idx) => {
+            if (pp?.pageNumber !== idx + 1) errors.push(`timingProvenance.pages[${idx}]: invalid pageNumber.`);
+            if (!["IMPORTED", "APPROVED"].includes(pp?.status)) errors.push(`timingProvenance.pages[${idx}]: status must be IMPORTED or APPROVED.`);
+            if (!VERIFIED_PROVENANCE_METHODS.includes(pp?.method)) {
+              errors.push(`timingProvenance.pages[${idx}]: untrusted method '${pp?.method || ""}'.`);
+            }
+            if (!SUPPORTED_TIMING_ALGORITHM_VERSIONS.includes(pp?.algorithmVersion) || pp?.algorithmVersion !== tp.algorithmVersion) {
+              errors.push(`timingProvenance.pages[${idx}]: unsupported or mismatched algorithmVersion '${pp?.algorithmVersion || ""}'.`);
+            }
+            if (!SHA256_RE.test(pp?.sourceFingerprint || "")) errors.push(`timingProvenance.pages[${idx}]: sourceFingerprint invalid.`);
+            if (!pp?.approvedAt || typeof pp.approvedAt !== "string") errors.push(`timingProvenance.pages[${idx}]: approvedAt invalid.`);
+          });
+        }
+      }
+    }
+
+    return errors;
+  }
+
+  function validateManifest(manifest, durationToleranceMs = 1500) {
+    if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
+      return ["Manifest must be a JSON object."];
+    }
+    if (manifest.schemaVersion === 3) {
+      return validateManifestV3(manifest, durationToleranceMs);
+    }
+    if (manifest.schemaVersion === 2) {
+      return validateManifestV2(manifest, durationToleranceMs);
+    }
+    return [`Unsupported schemaVersion (got ${manifest.schemaVersion}). Supported Studio schemas: 2, 3.`];
+  }
+
   async function resolveSfxAssetsForBuild({
     uniqueSfxIds,
     customSfxFiles,
     remoteSfxMeta,
     switchedToSynthIds = new Set(),
     previousManifest = null,
-    renderSynthFn
+    renderSynthFn,
+    schemaVersion = 2,
+    forPreviewOnly = false,
+    fetchImpl = fetch
   }) {
     const sfxDescriptors = new Map();
     const sfxFilesToStage = [];
@@ -1474,10 +1792,14 @@
 
       if (custom) {
         const rel = `sfx/${sfxId}.${custom.ext}`;
+        const v3Fields = schemaVersion === 3
+          ? { sizeBytes: custom.bytes.byteLength, mimeType: inferAssetMimeType(rel), role: "sfx" }
+          : {};
         sfxDescriptors.set(sfxId, {
           id: sfxId,
           file: rel,
           sha256: custom.sha256,
+          ...v3Fields,
           ...(Number.isInteger(custom.onsetTrimMs) && custom.onsetTrimMs > 0 ? { onsetTrimMs: custom.onsetTrimMs } : {})
         });
         sfxFilesToStage.push({
@@ -1487,15 +1809,48 @@
           previousRelPath: prevSfx && prevSfx.sha256 === custom.sha256 ? prevSfx.file : undefined
         });
       } else if (preservedRemote && !switchedToSynthIds.has(sfxId)) {
+        let resolvedSize = Number.isInteger(preservedRemote.sizeBytes) && preservedRemote.sizeBytes > 0
+          ? preservedRemote.sizeBytes
+          : (Number.isInteger(prevSfx?.sizeBytes) && prevSfx.sizeBytes > 0 ? prevSfx.sizeBytes : null);
+        let stagedBytes = preservedRemote.bytes || null;
+        if (schemaVersion === 3 && !resolvedSize) {
+          if (forPreviewOnly) {
+            resolvedSize = 1;
+          } else if (preservedRemote.remoteUrl) {
+            const safeRemote = safeUrlOrEmpty(preservedRemote.remoteUrl);
+            if (safeRemote || preservedRemote.remoteUrl.startsWith("http://127.0.0.1")) {
+              const resp = await fetchImpl(preservedRemote.remoteUrl);
+              if (resp.ok) {
+                const fetchedBytes = new Uint8Array(await resp.arrayBuffer());
+                const fetchedSha = await sha256HexBytes(fetchedBytes);
+                if (fetchedSha === preservedRemote.sha256) {
+                  resolvedSize = fetchedBytes.byteLength;
+                  stagedBytes = fetchedBytes;
+                  preservedRemote.sizeBytes = resolvedSize;
+                  preservedRemote.bytes = fetchedBytes;
+                }
+              }
+            }
+          }
+        }
+        const v3Fields = schemaVersion === 3
+          ? {
+              sizeBytes: resolvedSize || 0,
+              mimeType: preservedRemote.mimeType || inferAssetMimeType(preservedRemote.file),
+              role: "sfx"
+            }
+          : {};
         sfxDescriptors.set(sfxId, {
           id: sfxId,
           file: preservedRemote.file,
           sha256: preservedRemote.sha256,
+          ...v3Fields,
           ...(Number.isInteger(preservedRemote.onsetTrimMs) && preservedRemote.onsetTrimMs > 0 ? { onsetTrimMs: preservedRemote.onsetTrimMs } : {})
         });
         sfxFilesToStage.push({
           bundleRelPath: preservedRemote.file,
           previousRelPath: preservedRemote.file,
+          ...(stagedBytes ? { bytes: stagedBytes, sha256: preservedRemote.sha256 } : {}),
           expectedSha256: preservedRemote.sha256,
           remoteUrl: preservedRemote.remoteUrl,
           requiresRemotePreservation: true
@@ -1506,10 +1861,14 @@
         }
         const rendered = await renderSynthFn(sfxId);
         const rel = `sfx/${sfxId}.wav`;
+        const v3Fields = schemaVersion === 3
+          ? { sizeBytes: rendered.bytes.byteLength, mimeType: inferAssetMimeType(rel), role: "sfx" }
+          : {};
         sfxDescriptors.set(sfxId, {
           id: sfxId,
           file: rel,
           sha256: rendered.sha256,
+          ...v3Fields,
           ...(Number.isInteger(rendered.onsetTrimMs) && rendered.onsetTrimMs > 0 ? { onsetTrimMs: rendered.onsetTrimMs } : {})
         });
         sfxFilesToStage.push({
@@ -1926,6 +2285,7 @@
 
   function areManifestsEquivalentIgnoringVersion(a, b) {
     if (!a || !b) return false;
+    if ((a.schemaVersion || 2) !== (b.schemaVersion || 2)) return false;
     if (a.storyId !== b.storyId || a.title !== b.title || a.language !== b.language || a.totalDurationMs !== b.totalDurationMs) {
       return false;
     }
@@ -1940,7 +2300,15 @@
       const pa = a.pages[i];
       const pb = b.pages[i];
       if (pa.pageNumber !== pb.pageNumber || pa.startTimeMs !== pb.startTimeMs || pa.endTimeMs !== pb.endTimeMs) return false;
-      if (pa.primaryImage !== pb.primaryImage || pa.secondaryImage !== pb.secondaryImage || pa.swapAtMs !== pb.swapAtMs) return false;
+      if (
+        assetFilePath(pa.primaryImage) !== assetFilePath(pb.primaryImage) ||
+        assetFilePath(pa.secondaryImage) !== assetFilePath(pb.secondaryImage) ||
+        (pa.primaryImage?.sha256 || null) !== (pb.primaryImage?.sha256 || null) ||
+        (pa.secondaryImage?.sha256 || null) !== (pb.secondaryImage?.sha256 || null) ||
+        pa.swapAtMs !== pb.swapAtMs
+      ) {
+        return false;
+      }
       if (!Array.isArray(pa.words) || !Array.isArray(pb.words) || pa.words.length !== pb.words.length) return false;
       for (let w = 0; w < pa.words.length; w++) {
         const wa = pa.words[w];
@@ -1950,6 +2318,7 @@
           (wa.sfx?.id || null) !== (wb.sfx?.id || null) ||
           (wa.sfx?.file || null) !== (wb.sfx?.file || null) ||
           (wa.sfx?.sha256 || null) !== (wb.sfx?.sha256 || null) ||
+          (wa.sfx?.sizeBytes ?? null) !== (wb.sfx?.sizeBytes ?? null) ||
           (wa.sfx?.offsetMs ?? 0) !== (wb.sfx?.offsetMs ?? 0) ||
           (wa.sfx?.onsetTrimMs ?? 0) !== (wb.sfx?.onsetTrimMs ?? 0) ||
           (wa.sfx?.gain ?? 1) !== (wb.sfx?.gain ?? 1)
@@ -1967,6 +2336,7 @@
         ea[i].id !== eb[i].id ||
         ea[i].file !== eb[i].file ||
         ea[i].sha256 !== eb[i].sha256 ||
+        (ea[i].sizeBytes ?? null) !== (eb[i].sizeBytes ?? null) ||
         ea[i].startMs !== eb[i].startMs ||
         (ea[i].onsetTrimMs ?? 0) !== (eb[i].onsetTrimMs ?? 0) ||
         (ea[i].gain ?? 1) !== (eb[i].gain ?? 1)
@@ -1979,11 +2349,11 @@
 
   function hasAllManifestAssetsInTree(manifest, relPathSet) {
     if (!manifest || !relPathSet) return false;
-    if (!relPathSet.has(manifest.narration?.file)) return false;
-    if (!relPathSet.has(manifest.cover?.file)) return false;
+    if (!relPathSet.has(assetFilePath(manifest.narration))) return false;
+    if (!relPathSet.has(assetFilePath(manifest.cover))) return false;
     for (const p of manifest.pages || []) {
-      if (!relPathSet.has(p.primaryImage)) return false;
-      if (p.secondaryImage && !relPathSet.has(p.secondaryImage)) return false;
+      if (!relPathSet.has(assetFilePath(p.primaryImage))) return false;
+      if (p.secondaryImage && !relPathSet.has(assetFilePath(p.secondaryImage))) return false;
       for (const w of p.words || []) {
         if (w.sfx && !relPathSet.has(w.sfx.file)) return false;
       }
@@ -2257,7 +2627,7 @@
     const newCommit = await ghApi({
       owner, repo, token, endpoint: "git/commits", method: "POST",
       body: {
-        message: `Publish ${storyId} v${String(targetVersion).padStart(3, "0")} (Schema v2)`,
+        message: `Publish ${storyId} v${String(targetVersion).padStart(3, "0")} (Schema v${manifest.schemaVersion || 2})`,
         tree: newTree.sha,
         parents: [baseCommitSha]
       },
@@ -2604,13 +2974,13 @@
       ? probeDraft
       : await buildManifestAndAssetsFn(targetVersion);
 
-    const validationErrors = validateManifestV2(manifest);
+    const validationErrors = validateManifest(manifest);
     const provenanceErrors = await verifyManifestTimingProvenance(manifest);
     const allManifestErrors = [...validationErrors, ...provenanceErrors];
     if (allManifestErrors.length > 0) {
-      throw new Error(`فشل التحقق من Schema v2:\n- ${allManifestErrors.join("\n- ")}`);
+      throw new Error(`فشل التحقق من Schema v${manifest.schemaVersion}:\n- ${allManifestErrors.join("\n- ")}`);
     }
-    logFn(`✓ اجتاز manifest.json التحقق من Schema v2 (v${String(targetVersion).padStart(3, "0")})`);
+    logFn(`✓ اجتاز manifest.json التحقق من Schema v${manifest.schemaVersion} (v${String(targetVersion).padStart(3, "0")})`);
     onProgress(45);
 
     // Step 3: Resume verified orphaned GitHub bundle OR create single atomic commit
@@ -3520,6 +3890,8 @@
         if (!res.ok) throw new Error(`تعذر قراءة manifest.json (${res.status})`);
         const manifest = await res.json();
         editState.previousManifest = manifest;
+        const schemaSel = document.getElementById("manifestSchemaVersion");
+        if (schemaSel) schemaSel.value = manifest.schemaVersion === 3 ? "3" : "2";
 
         const baseDir = manifestUrl.substring(0, manifestUrl.lastIndexOf("/"));
         const narrationUrl = `${baseDir}/${manifest.narration.file}`;
@@ -3540,11 +3912,14 @@
                   id: w.sfx.id,
                   file: w.sfx.file,
                   sha256: w.sfx.sha256,
+                  sizeBytes: Number.isInteger(w.sfx.sizeBytes) ? w.sfx.sizeBytes : null,
+                  mimeType: w.sfx.mimeType || inferAssetMimeType(w.sfx.file),
                   onsetTrimMs: trimMs,
                   remoteUrl: `${baseDir}/${w.sfx.file}`
                 });
-              } else if (existing.onsetTrimMs === 0 && trimMs > 0) {
-                existing.onsetTrimMs = trimMs;
+              } else {
+                if (existing.onsetTrimMs === 0 && trimMs > 0) existing.onsetTrimMs = trimMs;
+                if (!existing.sizeBytes && Number.isInteger(w.sfx.sizeBytes)) existing.sizeBytes = w.sfx.sizeBytes;
               }
             }
           });
@@ -3558,11 +3933,14 @@
                 id: evt.id,
                 file: evt.file,
                 sha256: evt.sha256,
+                sizeBytes: Number.isInteger(evt.sizeBytes) ? evt.sizeBytes : null,
+                mimeType: evt.mimeType || inferAssetMimeType(evt.file),
                 onsetTrimMs: trimMs,
                 remoteUrl: `${baseDir}/${evt.file}`
               });
-            } else if (existing.onsetTrimMs === 0 && trimMs > 0) {
-              existing.onsetTrimMs = trimMs;
+            } else {
+              if (existing.onsetTrimMs === 0 && trimMs > 0) existing.onsetTrimMs = trimMs;
+              if (!existing.sizeBytes && Number.isInteger(evt.sizeBytes)) existing.sizeBytes = evt.sizeBytes;
             }
             independentSfxEvents.push({
               eventId: evt.eventId || `evt_${timelineSfxCounter++}`,
@@ -3606,11 +3984,21 @@
               : "";
             return `[sfx:${w.sfx.id}${off}${gainPart}]${w.text}`;
           }).join(" ");
-          const img1Url = `${baseDir}/${p.primaryImage}`;
-          const img2Url = p.secondaryImage ? `${baseDir}/${p.secondaryImage}` : "";
+          const primaryRel = assetFilePath(p.primaryImage);
+          const secondaryRel = assetFilePath(p.secondaryImage);
+          const img1Url = `${baseDir}/${primaryRel}`;
+          const img2Url = secondaryRel ? `${baseDir}/${secondaryRel}` : "";
           const pageBox = addPage(reconstructedText, p.startTimeMs, p.endTimeMs, img1Url, img2Url, p.swapAtMs ?? "");
-          pageBox.dataset.prevPrimaryImage = p.primaryImage;
-          if (p.secondaryImage) pageBox.dataset.prevSecondaryImage = p.secondaryImage;
+          pageBox.dataset.prevPrimaryImage = primaryRel;
+          pageBox._prevPrimaryImageMeta = typeof p.primaryImage === "object" && p.primaryImage
+            ? { ...p.primaryImage, remoteUrl: img1Url }
+            : { file: primaryRel, remoteUrl: img1Url };
+          if (secondaryRel) {
+            pageBox.dataset.prevSecondaryImage = secondaryRel;
+            pageBox._prevSecondaryImageMeta = typeof p.secondaryImage === "object" && p.secondaryImage
+              ? { ...p.secondaryImage, remoteUrl: img2Url }
+              : { file: secondaryRel, remoteUrl: img2Url };
+          }
 
           const pp = provPages.find((item) => item.pageNumber === p.pageNumber) || null;
           const evalRes = await evaluateLoadedPageProvenance({
@@ -3705,6 +4093,7 @@
       title: document.getElementById("storyTitle").value.trim(),
       category: document.getElementById("storyCategory").value,
       language: document.getElementById("storyLanguage").value,
+      schemaVersion: parseInt(document.getElementById("manifestSchemaVersion")?.value || "3", 10),
       isPublished: document.getElementById("storyIsPublished").checked,
       narrationSha256: currentNarrationSha256 || "",
       sfxEvents: independentSfxEvents.map((e) => ({ ...e })),
@@ -3733,6 +4122,10 @@
       document.getElementById("storyTitle").value = draft.title || "";
       document.getElementById("storyCategory").value = draft.category || "Mystery";
       document.getElementById("storyLanguage").value = draft.language || "en";
+      const schemaSel = document.getElementById("manifestSchemaVersion");
+      if (schemaSel && (draft.schemaVersion === 2 || draft.schemaVersion === 3)) {
+        schemaSel.value = String(draft.schemaVersion);
+      }
       document.getElementById("storyIsPublished").checked = draft.isPublished !== false;
       onLanguageChanged();
 
@@ -3814,6 +4207,8 @@
     document.getElementById("storySlug").value = "";
     document.getElementById("storyTitle").value = "";
     document.getElementById("storyLanguage").value = "en";
+    const schemaSelReset = document.getElementById("manifestSchemaVersion");
+    if (schemaSelReset) schemaSelReset.value = "3";
     document.getElementById("storyIsPublished").checked = true;
 
     if (coverObjectUrl) { URL.revokeObjectURL(coverObjectUrl); coverObjectUrl = ""; }
@@ -5488,6 +5883,8 @@
     document.getElementById("storySlug").value = "lighthouse_signal";
     document.getElementById("storyTitle").value = "The Signal at Blackrock";
     document.getElementById("storyLanguage").value = "en";
+    const schemaSelDemo = document.getElementById("manifestSchemaVersion");
+    if (schemaSelDemo) schemaSelDemo.value = "3";
     onLanguageChanged();
     addPage("The [sfx:wind]wind howled across the jagged cliffs of Blackrock Island as Julian climbed the spiral iron stairs.");
     addPage("Inside the lantern room, the massive brass lens was dark, yet a [sfx:footsteps]steady rhythm echoed from the locked cellar below.");
@@ -5498,12 +5895,108 @@
     updateStoryTimingGateBanner();
   };
 
+  async function resolveImageDescriptorForBuild({
+    fileInput,
+    prevRelPath,
+    prevMeta,
+    fallbackRelPath,
+    expectedRole,
+    schemaVersion,
+    forPreviewOnly,
+    filesToStage
+  }) {
+    if (fileInput) {
+      const ext = fileInput.name.split(".").pop().toLowerCase();
+      const rel = fallbackRelPath.replace(/\.[^.]+$/, `.${ext}`);
+      const bytes = new Uint8Array(await fileInput.arrayBuffer());
+      const sha = await sha256Hex(bytes);
+      filesToStage.push({ bundleRelPath: rel, bytes, sha256: sha });
+      if (schemaVersion === 3) {
+        return {
+          file: rel,
+          sha256: sha,
+          sizeBytes: bytes.byteLength,
+          mimeType: inferAssetMimeType(rel),
+          role: expectedRole
+        };
+      }
+      return rel;
+    }
+
+    if (prevRelPath) {
+      if (schemaVersion !== 3) {
+        filesToStage.push({ bundleRelPath: prevRelPath, previousRelPath: prevRelPath });
+        return prevRelPath;
+      }
+      if (prevMeta?.sha256 && Number.isInteger(prevMeta?.sizeBytes) && prevMeta.sizeBytes > 0) {
+        filesToStage.push({
+          bundleRelPath: prevRelPath,
+          previousRelPath: prevRelPath,
+          ...(prevMeta.bytes ? { bytes: prevMeta.bytes, sha256: prevMeta.sha256 } : {})
+        });
+        return {
+          file: prevRelPath,
+          sha256: prevMeta.sha256,
+          sizeBytes: prevMeta.sizeBytes,
+          mimeType: prevMeta.mimeType || inferAssetMimeType(prevRelPath),
+          role: expectedRole
+        };
+      }
+      if (forPreviewOnly) {
+        return {
+          file: prevRelPath,
+          sha256: prevMeta?.sha256 || "0".repeat(64),
+          sizeBytes: prevMeta?.sizeBytes || 1,
+          mimeType: inferAssetMimeType(prevRelPath),
+          role: expectedRole
+        };
+      }
+      const remoteUrl = prevMeta?.remoteUrl;
+      const safeRemote = safeUrlOrEmpty(remoteUrl);
+      if (safeRemote || (remoteUrl && remoteUrl.startsWith("http://127.0.0.1"))) {
+        const resp = await fetch(remoteUrl);
+        if (!resp.ok) {
+          throw new Error(`تعذر جلب ${prevRelPath} لحساب بصمة SHA-256 وحجم الملف في Schema v3 (${resp.status}).`);
+        }
+        const bytes = new Uint8Array(await resp.arrayBuffer());
+        const sha = await sha256Hex(bytes);
+        if (prevMeta) {
+          prevMeta.sha256 = sha;
+          prevMeta.sizeBytes = bytes.byteLength;
+          prevMeta.mimeType = inferAssetMimeType(prevRelPath);
+          prevMeta.bytes = bytes;
+        }
+        filesToStage.push({ bundleRelPath: prevRelPath, bytes, sha256: sha, previousRelPath: prevRelPath });
+        return {
+          file: prevRelPath,
+          sha256: sha,
+          sizeBytes: bytes.byteLength,
+          mimeType: inferAssetMimeType(prevRelPath),
+          role: expectedRole
+        };
+      }
+      throw new Error(`يلزم إعادة اختيار ${prevRelPath} محلياً لتوليد بصمة SHA-256 وحجم الملف المطلوبين في Schema v3.`);
+    }
+
+    if (schemaVersion === 3) {
+      return {
+        file: fallbackRelPath,
+        sha256: "0".repeat(64),
+        sizeBytes: 1,
+        mimeType: inferAssetMimeType(fallbackRelPath),
+        role: expectedRole
+      };
+    }
+    return fallbackRelPath;
+  }
 
   async function buildBundleDraftAndAssets({ forPreviewOnly = false, targetVersion = 1 } = {}) {
     refreshAllPageSlices();
     const storyId = document.getElementById("storySlug").value.trim();
     const title = document.getElementById("storyTitle").value.trim();
     const language = document.getElementById("storyLanguage").value;
+    const rawSchemaVer = parseInt(document.getElementById("manifestSchemaVersion")?.value || "3", 10);
+    const schemaVersion = rawSchemaVer === 2 ? 2 : 3;
     const boxes = [...document.querySelectorAll(".page-box")];
 
     await Promise.all(boxes.map((b) => b._provenancePromise).filter(Boolean));
@@ -5520,7 +6013,14 @@
       const ext = coverFile.name.split(".").pop().toLowerCase();
       const rel = `cover.${ext}`;
       const dims = await getImageDimensions(coverObjectUrl);
-      coverMeta = { file: rel, sha256: sha, sizeBytes: bytes.byteLength, width: dims.width, height: dims.height };
+      coverMeta = {
+        file: rel,
+        sha256: sha,
+        sizeBytes: bytes.byteLength,
+        width: dims.width,
+        height: dims.height,
+        ...(schemaVersion === 3 ? { mimeType: inferAssetMimeType(rel), role: "cover" } : {})
+      };
       const prevCov = remoteAssetMeta.get("cover");
       filesToStage.push({
         bundleRelPath: rel,
@@ -5530,11 +6030,25 @@
       });
     } else if (remoteAssetMeta.has("cover")) {
       const prev = remoteAssetMeta.get("cover");
-      coverMeta = { file: prev.file, sha256: prev.sha256, sizeBytes: prev.sizeBytes, width: prev.width, height: prev.height };
+      coverMeta = {
+        file: prev.file,
+        sha256: prev.sha256,
+        sizeBytes: prev.sizeBytes,
+        width: prev.width,
+        height: prev.height,
+        ...(schemaVersion === 3 ? { mimeType: prev.mimeType || inferAssetMimeType(prev.file), role: "cover" } : {})
+      };
       filesToStage.push({ bundleRelPath: prev.file, reuseSha256: prev.sha256, previousRelPath: prev.file });
     } else {
       const dummySha = forPreviewOnly ? "0".repeat(64) : "";
-      coverMeta = { file: "cover.webp", sha256: dummySha, sizeBytes: 1, width: 700, height: 1000 };
+      coverMeta = {
+        file: "cover.webp",
+        sha256: dummySha,
+        sizeBytes: 1,
+        width: 700,
+        height: 1000,
+        ...(schemaVersion === 3 ? { mimeType: "image/webp", role: "cover" } : {})
+      };
     }
 
     // Narration metadata
@@ -5546,7 +6060,12 @@
       currentNarrationSha256 = sha;
       const ext = audioFile.name.split(".").pop().toLowerCase();
       const rel = `narration.${ext}`;
-      narrationMeta = { file: rel, sha256: sha, sizeBytes: bytes.byteLength };
+      narrationMeta = {
+        file: rel,
+        sha256: sha,
+        sizeBytes: bytes.byteLength,
+        ...(schemaVersion === 3 ? { mimeType: inferAssetMimeType(rel), role: "narration" } : {})
+      };
       const prevNar = remoteAssetMeta.get("narration");
       filesToStage.push({
         bundleRelPath: rel,
@@ -5557,10 +6076,20 @@
     } else if (remoteAssetMeta.has("narration")) {
       const prev = remoteAssetMeta.get("narration");
       currentNarrationSha256 = prev.sha256;
-      narrationMeta = { file: prev.file, sha256: prev.sha256, sizeBytes: prev.sizeBytes };
+      narrationMeta = {
+        file: prev.file,
+        sha256: prev.sha256,
+        sizeBytes: prev.sizeBytes,
+        ...(schemaVersion === 3 ? { mimeType: prev.mimeType || inferAssetMimeType(prev.file), role: "narration" } : {})
+      };
       filesToStage.push({ bundleRelPath: prev.file, reuseSha256: prev.sha256, previousRelPath: prev.file });
     } else {
-      narrationMeta = { file: "narration.mp3", sha256: forPreviewOnly ? (currentNarrationSha256 || "0".repeat(64)) : "", sizeBytes: 1 };
+      narrationMeta = {
+        file: "narration.mp3",
+        sha256: forPreviewOnly ? (currentNarrationSha256 || "0".repeat(64)) : "",
+        sizeBytes: 1,
+        ...(schemaVersion === 3 ? { mimeType: "audio/mpeg", role: "narration" } : {})
+      };
     }
 
     // Collect & prepare unique SFX assets once per ID (both word-anchored & independent timeline sfxEvents)
@@ -5580,12 +6109,14 @@
       remoteSfxMeta,
       switchedToSynthIds,
       previousManifest: editState?.previousManifest || null,
-      renderSynthFn: renderSynthSfxToWavBlob
+      renderSynthFn: renderSynthSfxToWavBlob,
+      schemaVersion,
+      forPreviewOnly
     });
     for (const [k, v] of resolvedSfxDescriptors.entries()) sfxDescriptors.set(k, v);
     filesToStage.push(...sfxFilesToStage);
 
-    // Build Schema v2 pages
+    // Build Schema v2 or v3 pages
     const pages = [];
     for (let idx = 0; idx < boxes.length; idx++) {
       const box = boxes[idx];
@@ -5594,30 +6125,30 @@
       const pageStart = parseInt(box.querySelector(".p-start-ms").value, 10) || 0;
       const pageEnd = parseInt(box.querySelector(".p-end-ms").value, 10) || detectedDurationMs;
 
-      const img1File = box.querySelector(".p-img1").files[0];
-      let primaryImage;
-      if (img1File) {
-        const ext1 = img1File.name.split(".").pop().toLowerCase();
-        primaryImage = `images/page_${padded}_a.${ext1}`;
-        const bytes1 = new Uint8Array(await img1File.arrayBuffer());
-        filesToStage.push({ bundleRelPath: primaryImage, bytes: bytes1, sha256: await sha256Hex(bytes1) });
-      } else if (box.dataset.prevPrimaryImage) {
-        primaryImage = box.dataset.prevPrimaryImage;
-        filesToStage.push({ bundleRelPath: primaryImage, previousRelPath: primaryImage });
-      } else {
-        primaryImage = `images/page_${padded}_a.webp`;
-      }
+      const primaryImage = await resolveImageDescriptorForBuild({
+        fileInput: box.querySelector(".p-img1").files[0],
+        prevRelPath: box.dataset.prevPrimaryImage || "",
+        prevMeta: box._prevPrimaryImageMeta || null,
+        fallbackRelPath: `images/page_${padded}_a.webp`,
+        expectedRole: "page_primary_image",
+        schemaVersion,
+        forPreviewOnly,
+        filesToStage
+      });
 
       const img2File = box.querySelector(".p-img2").files[0];
       let secondaryImage;
-      if (img2File) {
-        const ext2 = img2File.name.split(".").pop().toLowerCase();
-        secondaryImage = `images/page_${padded}_b.${ext2}`;
-        const bytes2 = new Uint8Array(await img2File.arrayBuffer());
-        filesToStage.push({ bundleRelPath: secondaryImage, bytes: bytes2, sha256: await sha256Hex(bytes2) });
-      } else if (box.dataset.prevSecondaryImage) {
-        secondaryImage = box.dataset.prevSecondaryImage;
-        filesToStage.push({ bundleRelPath: secondaryImage, previousRelPath: secondaryImage });
+      if (img2File || box.dataset.prevSecondaryImage) {
+        secondaryImage = await resolveImageDescriptorForBuild({
+          fileInput: img2File,
+          prevRelPath: box.dataset.prevSecondaryImage || "",
+          prevMeta: box._prevSecondaryImageMeta || null,
+          fallbackRelPath: `images/page_${padded}_b.webp`,
+          expectedRole: "page_secondary_image",
+          schemaVersion,
+          forPreviewOnly,
+          filesToStage
+        });
       }
 
       const rawSwap = box.querySelector(".p-swap-ms").value.trim();
@@ -5656,7 +6187,7 @@
 
     const totalDurationMs = pages.length > 0 ? Math.max(detectedDurationMs, pages[pages.length - 1].endTimeMs) : detectedDurationMs;
     const manifest = {
-      schemaVersion: 2,
+      schemaVersion,
       storyId,
       version: targetVersion,
       title,
@@ -5673,11 +6204,17 @@
         const onsetTrimMs = Number.isInteger(evt.onsetTrimMs) && evt.onsetTrimMs > 0
           ? evt.onsetTrimMs
           : (desc?.onsetTrimMs || 0);
+        const fileRel = desc?.file || `sfx/${evt.id}.wav`;
         return {
           eventId: evt.eventId,
           id: evt.id,
-          file: desc?.file || `sfx/${evt.id}.wav`,
+          file: fileRel,
           sha256: desc?.sha256 || "0".repeat(64),
+          ...(schemaVersion === 3 ? {
+            sizeBytes: desc?.sizeBytes || 1,
+            mimeType: desc?.mimeType || inferAssetMimeType(fileRel),
+            role: "sfx"
+          } : {}),
           startMs: Math.max(0, Math.round(Number(evt.startMs) || 0)),
           ...(onsetTrimMs > 0 ? { onsetTrimMs } : {}),
           ...(typeof evt.gain === "number" && evt.gain !== 1 ? { gain: evt.gain } : {}),
@@ -5740,15 +6277,15 @@
     pre.style.display = "block";
     pre.textContent = JSON.stringify(manifest, null, 2);
 
-    const errs = [...validateManifestV2(manifest), ...(await verifyManifestTimingProvenance(manifest))];
+    const errs = [...validateManifest(manifest), ...(await verifyManifestTimingProvenance(manifest))];
     const gateErrs = validatePublicationTimingGate({ pageTimingReport, needsTimingReview });
     statusBox.style.display = "block";
     if (errs.length === 0 && gateErrs.length === 0) {
       statusBox.className = "notice-box ok";
-      statusBox.textContent = "✓ البنية وتوقيت الكلمات متوافقان مع Story JSON Schema v2 وجاهزان للنشر.";
+      statusBox.textContent = `✓ البنية وتوقيت الكلمات متوافقان مع Story JSON Schema v${manifest.schemaVersion} وجاهزان للنشر.`;
     } else if (errs.length === 0) {
       statusBox.className = "notice-box warn";
-      statusBox.textContent = "⚠️ Schema v2 سليم بنيوياً، لكن بوابة النشر تطلب: " + gateErrs.join(" | ");
+      statusBox.textContent = `⚠️ Schema v${manifest.schemaVersion} سليم بنيوياً، لكن بوابة النشر تطلب: ` + gateErrs.join(" | ");
     } else {
       statusBox.className = "notice-box warn";
       statusBox.textContent = "⚠️ ملاحظات التحقق الحالية: " + [...errs, ...gateErrs].join(" | ");

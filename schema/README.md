@@ -1,11 +1,12 @@
-# StoryMotion Schema v2 & Content Repository Contract
+# StoryMotion Schema v2 / v3 & Content Repository Contract
 
-## 1. Unified Schema v2
+## 1. Versioned Manifest Contracts (Schema v2 & Schema v3)
 
-- **Schema File:** `schema/story-manifest-v2.schema.json`
-- **Validator CLI:** `node schema/validate-story-bundle.mjs <path/to/manifest.json>`
+- **Schema v3 File (Recommended for new publishes):** `schema/story-manifest-v3.schema.json` (self-contained, requires `file`, `sha256`, `sizeBytes`, `mimeType`, and `role` on every required asset)
+- **Schema v2 File (Existing bundle compatibility):** `schema/story-manifest-v2.schema.json`
+- **Validator CLI:** `node schema/validate-story-bundle.mjs <path/to/manifest.json>` (dispatches automatically on `schemaVersion` 2 or 3)
 - **Automated Tests:**
-  - Schema v2 validator tests: `npm run test:schema`
+  - Schema v2/v3 validator tests: `npm run test:schema`
   - Firestore Rules emulator tests: `npm run test:rules` (requires Firestore Emulator on `127.0.0.1:8085`)
   - Combined Node suite: `npm run test:all`
 - **GitHub Actions Template:** `schema/github-validate-stories.yml` (place at `.github/workflows/validate-stories.yml` in `Mina990/storymotion-cdn`)

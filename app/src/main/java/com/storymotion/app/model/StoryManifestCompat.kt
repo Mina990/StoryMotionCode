@@ -77,7 +77,16 @@ data class NormalizedStoryManifest(
     val sfxEvents: List<NormalizedSfxEvent>,
     val timingProvenanceVerified: Boolean,
     val requiredAssets: List<VerifiedAssetRequirement>
-)
+) {
+    val totalAssetCount: Int get() = requiredAssets.size
+    val sizedAssetCount: Int get() = requiredAssets.count { (it.expectedSizeBytes ?: 0L) > 0L }
+    val knownExpectedBytes: Long?
+        get() = requiredAssets.mapNotNull { it.expectedSizeBytes?.takeIf { s -> s > 0L } }
+            .sum()
+            .takeIf { it > 0L }
+    val hasCompleteExpectedSize: Boolean
+        get() = totalAssetCount > 0 && sizedAssetCount == totalAssetCount && knownExpectedBytes != null
+}
 
 sealed interface ManifestClassification {
     data class ValidLegacyV1(val manifest: NormalizedStoryManifest) : ManifestClassification
@@ -233,8 +242,19 @@ object StoryManifestCompatParser {
     private val SUPPORTED_ALGORITHM_VERSIONS = setOf("sm-provenance-v1")
     private val VERIFIED_PROVENANCE_METHODS = setOf("imported_json", "manual_word_editor", "interactive_tapper")
 
-    private val IMAGE_MIME_TYPES = setOf("image/webp", "image/jpeg", "image/png")
-    private val AUDIO_MIME_TYPES = setOf("audio/mpeg", "audio/mp4", "audio/ogg", "audio/aac", "audio/wav", "audio/x-wav")
+    private val IMAGE_MIME_BY_EXT = mapOf(
+        "webp" to setOf("image/webp"),
+        "png" to setOf("image/png"),
+        "jpg" to setOf("image/jpeg"),
+        "jpeg" to setOf("image/jpeg")
+    )
+    private val AUDIO_MIME_BY_EXT = mapOf(
+        "mp3" to setOf("audio/mpeg"),
+        "m4a" to setOf("audio/mp4"),
+        "aac" to setOf("audio/aac"),
+        "ogg" to setOf("audio/ogg"),
+        "wav" to setOf("audio/wav", "audio/x-wav")
+    )
 
     fun parseAndClassify(
         json: String,
@@ -610,13 +630,15 @@ object StoryManifestCompatParser {
         if (parsed.language !in SUPPORTED_LANGUAGES) manifestErrors += "language must be 'en' or 'ar'"
         if (parsed.totalDurationMs <= 0L) manifestErrors += "totalDurationMs must be > 0"
 
-        // Validate full integrity descriptors on narration and cover
+        // Validate full integrity descriptors on narration and cover (including required role & extension-MIME agreement)
         validateAudioAsset(
             label = "narration",
             file = parsed.narration.file,
             sha256 = parsed.narration.sha256,
             sizeBytes = parsed.narration.sizeBytes,
             mimeType = parsed.narration.mimeType,
+            role = parsed.narration.role,
+            expectedRole = "narration",
             extRegex = AUDIO_EXT_REGEX,
             errors = assetErrors
         )
@@ -626,6 +648,8 @@ object StoryManifestCompatParser {
             sha256 = parsed.cover.sha256,
             sizeBytes = parsed.cover.sizeBytes,
             mimeType = parsed.cover.mimeType,
+            role = parsed.cover.role,
+            expectedRole = "cover",
             width = parsed.cover.width,
             height = parsed.cover.height,
             requireImagesSubdir = false,
@@ -676,6 +700,8 @@ object StoryManifestCompatParser {
                 sha256 = page.primaryImage.sha256,
                 sizeBytes = page.primaryImage.sizeBytes,
                 mimeType = page.primaryImage.mimeType,
+                role = page.primaryImage.role,
+                expectedRole = "page_primary_image",
                 width = 100,
                 height = 100,
                 requireImagesSubdir = true,
@@ -698,6 +724,8 @@ object StoryManifestCompatParser {
                     sha256 = sec.sha256,
                     sizeBytes = sec.sizeBytes,
                     mimeType = sec.mimeType,
+                    role = sec.role,
+                    expectedRole = "page_secondary_image",
                     width = 100,
                     height = 100,
                     requireImagesSubdir = true,
@@ -747,6 +775,8 @@ object StoryManifestCompatParser {
                             sha256 = sfx.sha256,
                             sizeBytes = sfx.sizeBytes,
                             mimeType = sfx.mimeType,
+                            role = sfx.role,
+                            expectedRole = "sfx",
                             extRegex = SFX_EXT_REGEX,
                             errors = assetErrors
                         )
@@ -824,6 +854,8 @@ object StoryManifestCompatParser {
                     sha256 = evt.sha256,
                     sizeBytes = evt.sizeBytes,
                     mimeType = evt.mimeType,
+                    role = evt.role,
+                    expectedRole = "sfx",
                     extRegex = SFX_EXT_REGEX,
                     errors = assetErrors
                 )
@@ -934,6 +966,8 @@ object StoryManifestCompatParser {
         sha256: String,
         sizeBytes: Long,
         mimeType: String,
+        role: String?,
+        expectedRole: String,
         width: Int,
         height: Int,
         requireImagesSubdir: Boolean,
@@ -951,8 +985,13 @@ object StoryManifestCompatParser {
         if (sizeBytes <= 0L) {
             errors += "$label sizeBytes must be > 0"
         }
-        if (mimeType.lowercase(Locale.US) !in IMAGE_MIME_TYPES) {
-            errors += "$label mimeType '$mimeType' is not a supported image MIME type"
+        val ext = file.substringAfterLast('.', "").lowercase(Locale.US)
+        val allowedMimes = IMAGE_MIME_BY_EXT[ext].orEmpty()
+        if (allowedMimes.isEmpty() || mimeType.lowercase(Locale.US) !in allowedMimes) {
+            errors += "$label mimeType '$mimeType' is invalid or disagrees with file extension '.$ext'"
+        }
+        if (role != expectedRole) {
+            errors += "$label role must be '$expectedRole' (got '${role ?: "missing"}')"
         }
         if (width < 100 || height < 100) {
             errors += "$label dimensions must be >= 100x100"
@@ -965,6 +1004,8 @@ object StoryManifestCompatParser {
         sha256: String,
         sizeBytes: Long,
         mimeType: String,
+        role: String?,
+        expectedRole: String,
         extRegex: Regex,
         errors: MutableList<String>
     ) {
@@ -977,8 +1018,13 @@ object StoryManifestCompatParser {
         if (sizeBytes <= 0L) {
             errors += "$label sizeBytes must be > 0"
         }
-        if (mimeType.lowercase(Locale.US) !in AUDIO_MIME_TYPES) {
-            errors += "$label mimeType '$mimeType' is not a supported audio MIME type"
+        val ext = file.substringAfterLast('.', "").lowercase(Locale.US)
+        val allowedMimes = AUDIO_MIME_BY_EXT[ext].orEmpty()
+        if (allowedMimes.isEmpty() || mimeType.lowercase(Locale.US) !in allowedMimes) {
+            errors += "$label mimeType '$mimeType' is invalid or disagrees with file extension '.$ext'"
+        }
+        if (role != expectedRole) {
+            errors += "$label role must be '$expectedRole' (got '${role ?: "missing"}')"
         }
     }
 

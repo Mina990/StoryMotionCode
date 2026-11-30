@@ -5,14 +5,14 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.storymotion.app.data.remote.NetworkConnectivityChecker
-import com.storymotion.app.data.remote.StoryRepository
-import com.storymotion.app.data.remote.UserDataRepository
+import com.storymotion.app.data.remote.StoryCatalogSource
+import com.storymotion.app.data.remote.UserDataSource
 import com.storymotion.app.model.CatalogRecord
 import com.storymotion.app.model.FavoriteRecord
 import com.storymotion.app.model.ReadingProgress
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -21,22 +21,49 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.emitAll
-import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicInteger
 
-@OptIn(ExperimentalCoroutinesApi::class, FlowPreview::class)
+@OptIn(FlowPreview::class)
 class LibraryViewModel(
     private val currentUserId: String,
-    private val storyRepositoryProvider: () -> StoryRepository,
-    private val userDataRepositoryProvider: () -> UserDataRepository,
-    connectivityChecker: NetworkConnectivityChecker
+    private val storyRepositoryProvider: () -> StoryCatalogSource,
+    private val userDataRepositoryProvider: () -> UserDataSource,
+    connectivityChecker: NetworkConnectivityChecker,
+    private val pageSize: Int = PAGE_SIZE,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) : ViewModel() {
 
-    private val retryTrigger = MutableStateFlow(0)
+    private data class PagedCatalogState(
+        val isLoading: Boolean = true,
+        val isLoadingMore: Boolean = false,
+        val recordsById: LinkedHashMap<String, CatalogRecord> = linkedMapOf(),
+        val nextCursor: Any? = null,
+        val hasMoreServerPages: Boolean = false,
+        val error: LibraryError? = null,
+        val loadMoreError: LibraryError? = null
+    )
+
+    private data class FilterInputs(
+        val search: String,
+        val category: String?,
+        val favOnly: Boolean,
+        val sort: SortOption
+    )
+
+    private val pagingMutex = Mutex()
+    private val catalogEpoch = AtomicInteger(0)
+    private val catalogState = MutableStateFlow(PagedCatalogState())
+    private val offlineInterruptedNotice = MutableStateFlow(false)
+
     private val rawSearchQuery = MutableStateFlow("")
     private val debouncedSearchQuery = rawSearchQuery
         .debounce(200L)
@@ -44,45 +71,9 @@ class LibraryViewModel(
     private val selectedCategory = MutableStateFlow<String?>(null)
     private val favoritesOnly = MutableStateFlow(false)
     private val sortOption = MutableStateFlow(SortOption.NEWEST)
-    private val visibleLimit = MutableStateFlow(PAGE_SIZE)
 
-    private sealed interface CatalogSnapshot {
-        data object Loading : CatalogSnapshot
-        data class Loaded(val records: List<CatalogRecord>) : CatalogSnapshot
-        data class Failed(val error: LibraryError) : CatalogSnapshot
-    }
-
-    private data class FilterInputs(
-        val search: String,
-        val category: String?,
-        val favOnly: Boolean,
-        val sort: SortOption,
-        val limit: Int
-    )
-
-    private val catalogFlow = retryTrigger.flatMapLatest {
-        flow {
-            emit(CatalogSnapshot.Loading)
-            emitAll(
-                storyRepositoryProvider().observePublishedCatalog()
-                    .map<List<CatalogRecord>, CatalogSnapshot> { CatalogSnapshot.Loaded(it) }
-            )
-        }
-            .flowOn(Dispatchers.IO)
-            .catch { error ->
-                val firestoreError = generateSequence(error) { it.cause }
-                    .filterIsInstance<FirebaseFirestoreException>()
-                    .firstOrNull()
-                if (firestoreError == null && error is CancellationException) throw error
-                val rootError = firestoreError ?: error
-                Log.w(TAG, "Failed to observe catalog", rootError)
-                val mapped = if (firestoreError?.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
-                    LibraryError.PermissionDenied
-                } else {
-                    LibraryError.Network(rootError.message ?: "Failed to load online catalog.")
-                }
-                emit(CatalogSnapshot.Failed(mapped))
-            }
+    init {
+        loadInitialPage()
     }
 
     private val favoritesFlow = flow {
@@ -91,7 +82,7 @@ class LibraryViewModel(
                 .map { list -> list.associateBy(FavoriteRecord::storyId) }
         )
     }
-        .flowOn(Dispatchers.IO)
+        .flowOn(ioDispatcher)
         .catch { error ->
             if (error is CancellationException) throw error
             Log.w(TAG, "Favorites listener degraded", error)
@@ -104,7 +95,7 @@ class LibraryViewModel(
                 .map { list -> list.associateBy(ReadingProgress::storyId) }
         )
     }
-        .flowOn(Dispatchers.IO)
+        .flowOn(ioDispatcher)
         .catch { error ->
             if (error is CancellationException) throw error
             Log.w(TAG, "Progress listener degraded", error)
@@ -115,49 +106,58 @@ class LibraryViewModel(
         debouncedSearchQuery,
         selectedCategory,
         favoritesOnly,
-        sortOption,
-        visibleLimit
-    ) { search, category, favOnly, sort, limit ->
-        FilterInputs(search, category, favOnly, sort, limit)
+        sortOption
+    ) { search, category, favOnly, sort ->
+        FilterInputs(search, category, favOnly, sort)
+    }
+
+    private val statusInputsFlow = combine(
+        connectivityChecker.observeConnectivity(),
+        offlineInterruptedNotice
+    ) { isOnline, offlineNotice ->
+        isOnline to offlineNotice
     }
 
     val liveSearchText: StateFlow<String> = rawSearchQuery
 
     val uiState: StateFlow<LibraryUiState> = combine(
-        catalogFlow,
+        catalogState,
         favoritesFlow,
         progressFlow,
-        connectivityChecker.observeConnectivity(),
+        statusInputsFlow,
         filterInputsFlow
-    ) { catalog, favorites, progressMap, isOnline, filters ->
-        when (catalog) {
-            CatalogSnapshot.Loading -> LibraryUiState(
+    ) { paged, favorites, progressMap, statusPair, filters ->
+        val (isOnline, offlineNotice) = statusPair
+        when {
+            paged.isLoading && paged.recordsById.isEmpty() -> LibraryUiState(
                 isLoading = true,
                 isOnline = isOnline,
+                offlineInterruptedNotice = offlineNotice,
                 searchQuery = filters.search,
                 selectedCategory = filters.category,
                 favoritesOnly = filters.favOnly,
                 sortOption = filters.sort
             )
 
-            is CatalogSnapshot.Failed -> LibraryUiState(
+            paged.error != null && paged.recordsById.isEmpty() -> LibraryUiState(
                 isLoading = false,
                 isOnline = isOnline,
-                error = catalog.error,
+                error = paged.error,
+                offlineInterruptedNotice = offlineNotice,
                 searchQuery = filters.search,
                 selectedCategory = filters.category,
                 favoritesOnly = filters.favOnly,
                 sortOption = filters.sort
             )
 
-            is CatalogSnapshot.Loaded -> {
-                val validStories = catalog.records
+            else -> {
+                val allRecords = paged.recordsById.values.toList()
+                val validStories = allRecords
                     .filterIsInstance<CatalogRecord.ValidStory>()
                     .map { it.summary }
-                val invalidCount = catalog.records.count { it is CatalogRecord.InvalidRecord }
+                val invalidCount = allRecords.count { it is CatalogRecord.InvalidRecord }
                 val categories = LibraryCatalogProcessor.deriveCategories(validStories)
 
-                // If active category disappeared on catalog refresh, reset cleanly
                 val effectiveCategory = filters.category?.takeIf { sel ->
                     categories.any { it.equals(sel, ignoreCase = true) }
                 }
@@ -185,11 +185,13 @@ class LibraryViewModel(
                     sortOption = filters.sort
                 )
 
-                val visible = filtered.take(filters.limit)
                 LibraryUiState(
                     isLoading = false,
+                    isLoadingMore = paged.isLoadingMore,
                     isOnline = isOnline,
                     error = null,
+                    loadMoreError = paged.loadMoreError,
+                    offlineInterruptedNotice = offlineNotice,
                     searchQuery = filters.search,
                     selectedCategory = effectiveCategory,
                     favoritesOnly = filters.favOnly,
@@ -198,11 +200,12 @@ class LibraryViewModel(
                     featuredStory = featured,
                     topRatedStories = topRated,
                     recentlyAddedStories = recentlyAdded,
-                    visibleCatalogStories = visible,
+                    visibleCatalogStories = filtered,
                     totalFilteredCount = filtered.size,
                     totalCatalogCount = items.size,
                     quarantinedInvalidCount = invalidCount,
-                    hasMoreStories = filtered.size > visible.size
+                    hasMoreServerPages = paged.hasMoreServerPages,
+                    hasMoreStories = paged.hasMoreServerPages
                 )
             }
         }
@@ -214,13 +217,129 @@ class LibraryViewModel(
             initialValue = LibraryUiState(isLoading = true)
         )
 
+    private fun loadInitialPage() {
+        val epoch = catalogEpoch.incrementAndGet()
+        viewModelScope.launch {
+            pagingMutex.withLock {
+                if (epoch != catalogEpoch.get()) return@withLock
+                catalogState.value = PagedCatalogState(isLoading = true)
+            }
+
+            val result = withContext(ioDispatcher) {
+                storyRepositoryProvider().fetchPublishedCatalogPage(pageSize = pageSize, startAfterCursor = null)
+            }
+
+            pagingMutex.withLock {
+                if (epoch != catalogEpoch.get()) return@withLock
+                result.onSuccess { page ->
+                    val map = LinkedHashMap<String, CatalogRecord>()
+                    page.records.forEach { rec ->
+                        map[rec.storyId] = rec
+                    }
+                    val hasMore = page.hasMoreServerPages && page.records.isNotEmpty()
+                    catalogState.value = PagedCatalogState(
+                        isLoading = false,
+                        isLoadingMore = false,
+                        recordsById = map,
+                        nextCursor = page.cursor,
+                        hasMoreServerPages = hasMore,
+                        error = null,
+                        loadMoreError = null
+                    )
+                }.onFailure { error ->
+                    if (error is CancellationException) throw error
+                    catalogState.value = PagedCatalogState(
+                        isLoading = false,
+                        error = mapLibraryError(error)
+                    )
+                }
+            }
+        }
+    }
+
+    fun loadMore() {
+        viewModelScope.launch {
+            val requestParams = pagingMutex.withLock {
+                val cur = catalogState.value
+                if (cur.isLoading || cur.isLoadingMore || !cur.hasMoreServerPages) {
+                    return@withLock null
+                }
+                catalogState.value = cur.copy(isLoadingMore = true, loadMoreError = null)
+                Triple(catalogEpoch.get(), cur.nextCursor, cur.recordsById.size)
+            } ?: return@launch
+
+            val (epoch, cursor, previousSize) = requestParams
+            val result = withContext(ioDispatcher) {
+                storyRepositoryProvider().fetchPublishedCatalogPage(
+                    pageSize = pageSize,
+                    startAfterCursor = cursor
+                )
+            }
+
+            var shouldReloadFromStart = false
+            pagingMutex.withLock {
+                if (epoch != catalogEpoch.get()) return@withLock
+                val cur = catalogState.value
+                result.onSuccess { page ->
+                    val merged = LinkedHashMap(cur.recordsById)
+                    page.records.forEach { rec ->
+                        merged[rec.storyId] = rec
+                    }
+                    val cursorUnchanged = page.cursor != null && page.cursor == cursor
+                    val noNewItems = merged.size == previousSize
+                    val hasMore = page.hasMoreServerPages &&
+                        page.records.isNotEmpty() &&
+                        !(cursorUnchanged && noNewItems)
+
+                    catalogState.value = cur.copy(
+                        isLoadingMore = false,
+                        recordsById = merged,
+                        nextCursor = page.cursor ?: cur.nextCursor,
+                        hasMoreServerPages = hasMore,
+                        loadMoreError = null
+                    )
+                }.onFailure { error ->
+                    if (error is CancellationException) throw error
+                    val firestoreError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (firestoreError?.code == FirebaseFirestoreException.Code.NOT_FOUND ||
+                        firestoreError?.code == FirebaseFirestoreException.Code.INVALID_ARGUMENT
+                    ) {
+                        // Cursor document missing/invalid: safely recover by refreshing from page 1
+                        shouldReloadFromStart = true
+                    } else {
+                        catalogState.value = cur.copy(
+                            isLoadingMore = false,
+                            loadMoreError = mapLibraryError(error)
+                        )
+                    }
+                }
+            }
+            if (shouldReloadFromStart) {
+                loadInitialPage()
+            }
+        }
+    }
+
+    fun retryLoadMore() {
+        loadMore()
+    }
+
     fun retryCatalog() {
-        retryTrigger.update { it + 1 }
+        loadInitialPage()
+    }
+
+    fun notifyOfflineSessionInterrupted() {
+        offlineInterruptedNotice.value = true
+    }
+
+    fun dismissOfflineInterruptedNotice() {
+        offlineInterruptedNotice.value = false
     }
 
     fun onSearchQueryChanged(query: String) {
         rawSearchQuery.value = query
-        visibleLimit.value = PAGE_SIZE
     }
 
     fun onCategorySelected(category: String?) {
@@ -229,17 +348,14 @@ class LibraryViewModel(
         } else {
             category
         }
-        visibleLimit.value = PAGE_SIZE
     }
 
     fun onToggleFavoritesFilter() {
         favoritesOnly.update { !it }
-        visibleLimit.value = PAGE_SIZE
     }
 
     fun onSortSelected(option: SortOption) {
         sortOption.value = option
-        visibleLimit.value = PAGE_SIZE
     }
 
     fun resetFilters() {
@@ -247,11 +363,19 @@ class LibraryViewModel(
         selectedCategory.value = null
         favoritesOnly.value = false
         sortOption.value = SortOption.NEWEST
-        visibleLimit.value = PAGE_SIZE
     }
 
-    fun loadMore() {
-        visibleLimit.update { it + PAGE_SIZE }
+    private fun mapLibraryError(error: Throwable): LibraryError {
+        val firestoreError = generateSequence(error) { it.cause }
+            .filterIsInstance<FirebaseFirestoreException>()
+            .firstOrNull()
+        val rootError = firestoreError ?: error
+        Log.w(TAG, "Failed loading catalog page", rootError)
+        return if (firestoreError?.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+            LibraryError.PermissionDenied
+        } else {
+            LibraryError.Network(rootError.message ?: "Failed to load online catalog.")
+        }
     }
 
     companion object {

@@ -1,0 +1,113 @@
+{
+  "schemaVersion": 3,
+  "storyId": "lantern_harbor",
+  "version": 1,
+  "title": "The Lantern Harbor",
+  "language": "en",
+  "totalDurationMs": 9000,
+  "narration": {
+    "file": "narration.mp3",
+    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "sizeBytes": 420000,
+    "mimeType": "audio/mpeg",
+    "role": "narration"
+  },
+  "cover": {
+    "file": "cover.webp",
+    "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "sizeBytes": 85000,
+    "mimeType": "image/webp",
+    "role": "cover",
+    "width": 700,
+    "height": 1000
+  },
+  "pages": [
+    {
+      "pageNumber": 1,
+      "startTimeMs": 0,
+      "endTimeMs": 4500,
+      "primaryImage": {
+        "file": "images/page_001_a.webp",
+        "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "sizeBytes": 160000,
+        "mimeType": "image/webp",
+        "role": "page_primary_image"
+      },
+      "secondaryImage": {
+        "file": "images/page_001_b.jpg",
+        "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "sizeBytes": 145000,
+        "mimeType": "image/jpeg",
+        "role": "page_secondary_image"
+      },
+      "swapAtMs": 2200,
+      "words": [
+        {
+          "text": "The",
+          "startMs": 0,
+          "endMs": 800
+        },
+        {
+          "text": "harbor",
+          "startMs": 800,
+          "endMs": 2200,
+          "sfx": {
+            "id": "foghorn",
+            "file": "sfx/foghorn.wav",
+            "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "sizeBytes": 64000,
+            "mimeType": "audio/wav",
+            "role": "sfx",
+            "offsetMs": -100,
+            "onsetTrimMs": 20,
+            "gain": 0.9
+          }
+        },
+        {
+          "text": "glowed.",
+          "startMs": 2200,
+          "endMs": 4500
+        }
+      ]
+    },
+    {
+      "pageNumber": 2,
+      "startTimeMs": 4500,
+      "endTimeMs": 9000,
+      "primaryImage": {
+        "file": "images/page_002_a.png",
+        "sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "sizeBytes": 210000,
+        "mimeType": "image/png",
+        "role": "page_primary_image"
+      },
+      "words": [
+        {
+          "text": "Dawn",
+          "startMs": 4500,
+          "endMs": 6500
+        },
+        {
+          "text": "arrived.",
+          "startMs": 6500,
+          "endMs": 9000
+        }
+      ]
+    }
+  ],
+  "sfxEvents": [
+    {
+      "eventId": "evt_1_waves",
+      "id": "waves",
+      "file": "sfx/waves.mp3",
+      "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+      "sizeBytes": 92000,
+      "mimeType": "audio/mpeg",
+      "role": "sfx",
+      "startMs": 1200,
+      "onsetTrimMs": 15,
+      "gain": 0.65,
+      "pageNumber": 1
+    }
+  ]
+}

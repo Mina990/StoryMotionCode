@@ -62,11 +62,17 @@ object CatalogValidation {
         if (summary.language !in SUPPORTED_LANGUAGES) {
             return CatalogRecord.InvalidRecord(id, "Unsupported language '${summary.language}'.")
         }
-        if (!isValidHttpsUrl(summary.coverUrl, allowLocalHttpForTests)) {
-            return CatalogRecord.InvalidRecord(id, "Invalid or non-HTTPS coverUrl.")
+        if (!isApprovedCdnUrl(summary.coverUrl, allowLocalHttpForTests)) {
+            return CatalogRecord.InvalidRecord(
+                id,
+                "coverUrl must target approved StoryMotion CDN (raw.githubusercontent.com/Mina990/storymotion-cdn/)."
+            )
         }
-        if (!isValidHttpsUrl(summary.manifestUrl, allowLocalHttpForTests)) {
-            return CatalogRecord.InvalidRecord(id, "Invalid or non-HTTPS manifestUrl.")
+        if (!isApprovedCdnUrl(summary.manifestUrl, allowLocalHttpForTests)) {
+            return CatalogRecord.InvalidRecord(
+                id,
+                "manifestUrl must target approved StoryMotion CDN (raw.githubusercontent.com/Mina990/storymotion-cdn/)."
+            )
         }
         if (summary.version < 1L) {
             return CatalogRecord.InvalidRecord(id, "Story version must be >= 1.")
@@ -85,14 +91,35 @@ object CatalogValidation {
         return CatalogRecord.ValidStory(summary)
     }
 
-    fun isValidHttpsUrl(url: String, allowLocalHttpForTests: Boolean = false): Boolean {
+    const val APPROVED_CDN_HOST = "raw.githubusercontent.com"
+    const val APPROVED_CDN_PATH_PREFIX = "/Mina990/storymotion-cdn/"
+
+    fun isValidHttpsUrl(url: String, allowLocalHttpForTests: Boolean = false): Boolean =
+        isApprovedCdnUrl(url, allowLocalHttpForTests)
+
+    fun isApprovedCdnUrl(url: String, allowLocalHttpForTests: Boolean = false): Boolean {
         val trimmed = url.trim()
         if (trimmed.length < 8 || trimmed.length > MAX_HTTPS_URL_LENGTH) return false
-        if (trimmed.contains("..") || trimmed.any { it.isWhitespace() }) return false
-        return if (allowLocalHttpForTests && (trimmed.startsWith("http://127.0.0.1") || trimmed.startsWith("http://localhost"))) {
-            true
-        } else {
-            trimmed.startsWith("https://")
+        if (trimmed.contains("..") || trimmed.contains("\\") || trimmed.any { it.isWhitespace() || it.isISOControl() }) {
+            return false
         }
+        val uri = try {
+            java.net.URI(trimmed)
+        } catch (_: Exception) {
+            return false
+        }
+        if (uri.rawUserInfo != null) return false
+        val scheme = uri.scheme?.lowercase(java.util.Locale.US) ?: return false
+        val host = uri.host?.lowercase(java.util.Locale.US) ?: return false
+        val path = uri.rawPath ?: return false
+        if (path.contains("..") || path.contains("//")) return false
+
+        if (allowLocalHttpForTests && scheme == "http" && (host == "127.0.0.1" || host == "localhost")) {
+            return path.startsWith("/")
+        }
+        if (scheme != "https") return false
+        if (host != APPROVED_CDN_HOST) return false
+        if (uri.port != -1 && uri.port != 443) return false
+        return path.startsWith(APPROVED_CDN_PATH_PREFIX) && path.length > APPROVED_CDN_PATH_PREFIX.length
     }
 }

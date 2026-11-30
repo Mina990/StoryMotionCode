@@ -18,7 +18,19 @@ sealed interface SessionPreparationError {
     data class InvalidMediaFormat(val assetPath: String, val reason: String) : SessionPreparationError
     data class FileSizeLimitExceeded(val assetPath: String, val sizeBytes: Long, val limitBytes: Long) : SessionPreparationError
     data class CacheEvicted(val missingPaths: List<String>) : SessionPreparationError
+    data class StorageFailure(val reason: String) : SessionPreparationError
 }
+
+data class VerifiedAssetRecord(
+    val relativePath: String,
+    val file: File,
+    val actualSizeBytes: Long,
+    val actualSha256: String,
+    val expectedSha256: String?,
+    val expectedSizeBytes: Long?,
+    val sha256Verified: Boolean,
+    val formatVerified: Boolean
+)
 
 data class ReadyStorySession(
     val sessionId: String,
@@ -33,10 +45,26 @@ data class ReadyStorySession(
     val pageAudioFiles: Map<Int, File>,
     val sfxFiles: Map<String, File>,
     val integrityCoverage: IntegrityCoverage,
-    val totalVerifiedBytes: Long
+    val totalVerifiedBytes: Long,
+    val verifiedAssets: Map<String, VerifiedAssetRecord> = emptyMap()
 ) {
+    fun findLeftoverPartFiles(): List<String> {
+        if (!sessionDir.exists()) return emptyList()
+        return sessionDir.walkTopDown()
+            .filter { it.isFile && it.name.endsWith(".part") }
+            .map { it.relativeTo(sessionDir).path }
+            .toList()
+    }
+
     fun verifyRequiredFilesPresent(): List<String> {
         val missing = mutableListOf<String>()
+        if (!sessionDir.exists() || !sessionDir.isDirectory) {
+            return listOf("session_dir_missing")
+        }
+        val leftoverParts = findLeftoverPartFiles()
+        if (leftoverParts.isNotEmpty()) {
+            missing += leftoverParts.map { "leftover_part:$it" }
+        }
         coverFile?.let { if (!it.exists() || !it.isFile || it.length() <= 0L) missing += it.name }
         narrationFile?.let { if (!it.exists() || !it.isFile || it.length() <= 0L) missing += it.name }
         manifest.pages.forEach { page ->
@@ -70,6 +98,11 @@ data class ReadyStorySession(
 sealed interface SessionPreparationState {
     data object Idle : SessionPreparationState
 
+    data class Created(
+        val storyId: String,
+        val sessionId: String
+    ) : SessionPreparationState
+
     data class Validating(
         val storyId: String,
         val step: PreparationStep
@@ -79,11 +112,19 @@ sealed interface SessionPreparationState {
         val storyId: String,
         val version: Long,
         val bytesDownloaded: Long,
-        val totalExpectedBytes: Long?,
-        val completedAssets: Int,
+        val knownExpectedBytes: Long?,
+        val sizedAssetCount: Int,
         val totalAssets: Int,
-        val currentAssetPath: String
-    ) : SessionPreparationState
+        val completedAssets: Int,
+        val currentAssetPath: String,
+        val perAssetActualBytes: Map<String, Long> = emptyMap()
+    ) : SessionPreparationState {
+        val hasCompleteExpectedSize: Boolean
+            get() = totalAssets > 0 && sizedAssetCount == totalAssets && knownExpectedBytes != null
+
+        val totalExpectedBytes: Long?
+            get() = if (hasCompleteExpectedSize) knownExpectedBytes else null
+    }
 
     data class Verifying(
         val storyId: String,
@@ -94,18 +135,39 @@ sealed interface SessionPreparationState {
         val session: ReadyStorySession
     ) : SessionPreparationState
 
-    data class PausedOffline(
+    data class Active(
         val session: ReadyStorySession
+    ) : SessionPreparationState
+
+    data class Closing(
+        val sessionId: String,
+        val storyId: String
+    ) : SessionPreparationState
+
+    data class Closed(
+        val sessionId: String,
+        val storyId: String
     ) : SessionPreparationState
 
     data class Cancelled(
         val storyId: String
     ) : SessionPreparationState
 
+    data class ConnectivityLost(
+        val storyId: String,
+        val sessionId: String? = null
+    ) : SessionPreparationState
+
     data class Error(
         val storyId: String,
         val error: SessionPreparationError
     ) : SessionPreparationState
+
+    fun sessionForIdOrNull(sessionId: String): ReadyStorySession? = when (this) {
+        is Ready -> session.takeIf { it.sessionId == sessionId }
+        is Active -> session.takeIf { it.sessionId == sessionId }
+        else -> null
+    }
 }
 
 enum class PreparationStep {
@@ -123,3 +185,9 @@ data class SessionCacheStats(
 ) {
     val totalBytes: Long get() = activeBytes + inactiveBytes
 }
+
+data class SessionClearResult(
+    val stats: SessionCacheStats,
+    val allCleaned: Boolean,
+    val failedPaths: List<String> = emptyList()
+)

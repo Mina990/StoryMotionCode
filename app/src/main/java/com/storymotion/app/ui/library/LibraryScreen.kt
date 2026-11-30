@@ -53,6 +53,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -126,6 +127,14 @@ fun LibraryScreen(
                 if (!uiState.isOnline) {
                     item(key = "offline_banner") {
                         OfflineNoticeCard()
+                    }
+                }
+
+                if (uiState.offlineInterruptedNotice) {
+                    item(key = "offline_interrupted_notice") {
+                        SessionOfflineInterruptedCard(
+                            onDismiss = viewModel::dismissOfflineInterruptedNotice
+                        )
                     }
                 }
 
@@ -220,10 +229,13 @@ fun LibraryScreen(
                         }
 
                         item(key = "section_catalog_header") {
-                            val headerTitle = if (uiState.isFilteringActive) {
-                                "${stringResource(R.string.library_section_filtered_results)} (${uiState.totalFilteredCount})"
-                            } else {
-                                "${stringResource(R.string.library_section_all_stories)} (${uiState.totalCatalogCount})"
+                            val headerTitle = when {
+                                uiState.isFilteringActive ->
+                                    "${stringResource(R.string.library_section_filtered_results)} (${uiState.totalFilteredCount})"
+                                uiState.hasMoreServerPages ->
+                                    stringResource(R.string.library_section_loaded_stories_more, uiState.totalCatalogCount)
+                                else ->
+                                    "${stringResource(R.string.library_section_all_stories)} (${uiState.totalCatalogCount})"
                             }
                             SectionHeader(title = headerTitle)
                         }
@@ -254,23 +266,50 @@ fun LibraryScreen(
                                     }
                                 }
                             }
+                        }
 
-                            if (uiState.hasMoreStories) {
-                                item(key = "load_more_button") {
-                                    OutlinedButton(
-                                        onClick = viewModel::loadMore,
-                                        border = BorderStroke(1.dp, SubtleBorder),
-                                        shape = RoundedCornerShape(14.dp),
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .height(48.dp)
-                                            .testTag("load_more_stories_button")
-                                    ) {
-                                        Text(
-                                            text = stringResource(R.string.library_load_more),
-                                            color = RoyalGold
-                                        )
-                                    }
+                        if (uiState.isLoadingMore) {
+                            item(key = "load_more_loading") {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 8.dp)
+                                        .testTag("library_loading_more_indicator"),
+                                    horizontalArrangement = Arrangement.Center,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    CircularProgressIndicator(
+                                        color = RoyalGold,
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Text(
+                                        text = stringResource(R.string.library_loading_more),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        } else if (uiState.loadMoreError != null) {
+                            item(key = "load_more_error") {
+                                LoadMoreErrorCard(onRetry = viewModel::retryLoadMore)
+                            }
+                        } else if (uiState.hasMoreServerPages) {
+                            item(key = "load_more_button") {
+                                OutlinedButton(
+                                    onClick = viewModel::loadMore,
+                                    border = BorderStroke(1.dp, SubtleBorder),
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(48.dp)
+                                        .testTag("load_more_stories_button")
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.library_load_more),
+                                        color = RoyalGold
+                                    )
                                 }
                             }
                         }
@@ -376,6 +415,78 @@ private fun OfflineNoticeCard() {
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurface
             )
+        }
+    }
+}
+
+@Composable
+private fun SessionOfflineInterruptedCard(onDismiss: () -> Unit) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.error.copy(alpha = 0.14f)),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.5f)),
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("library_session_offline_notice")
+    ) {
+        Row(
+            modifier = Modifier.padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = Icons.Default.CloudOff,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.error
+            )
+            Spacer(modifier = Modifier.width(10.dp))
+            Text(
+                text = stringResource(R.string.library_session_offline_interrupted),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.weight(1f)
+            )
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.testTag("dismiss_offline_session_notice_button")
+            ) {
+                Text(stringResource(R.string.close))
+            }
+        }
+    }
+}
+
+@Composable
+private fun LoadMoreErrorCard(onRetry: () -> Unit) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = CardSurface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.5f)),
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("library_load_more_error")
+    ) {
+        Row(
+            modifier = Modifier.padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = Icons.Default.WarningAmber,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.error
+            )
+            Spacer(modifier = Modifier.width(10.dp))
+            Text(
+                text = stringResource(R.string.library_load_more_error),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.weight(1f)
+            )
+            TextButton(
+                onClick = onRetry,
+                modifier = Modifier.testTag("library_retry_load_more_button")
+            ) {
+                Text(stringResource(R.string.retry), color = RoyalGold)
+            }
         }
     }
 }

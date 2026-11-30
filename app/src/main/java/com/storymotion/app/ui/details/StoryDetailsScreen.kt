@@ -29,7 +29,6 @@ import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -48,9 +47,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
@@ -80,7 +76,6 @@ fun StoryDetailsScreen(
     modifier: Modifier = Modifier
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-    var navigatedSessionId by remember { mutableStateOf<String?>(null) }
 
     val handleBack = {
         viewModel.cancelOngoingPreparationOnExit()
@@ -89,21 +84,10 @@ fun StoryDetailsScreen(
 
     BackHandler(onBack = handleBack)
 
-    // Enter Reader Gate ONLY when Phase 5 marks the session READY
-    LaunchedEffect(uiState.preparationState) {
-        when (val prep = uiState.preparationState) {
-            is SessionPreparationState.Ready -> {
-                if (navigatedSessionId != prep.session.sessionId) {
-                    navigatedSessionId = prep.session.sessionId
-                    onEnterReaderGate(prep.session.sessionId)
-                }
-            }
-            SessionPreparationState.Idle,
-            is SessionPreparationState.Cancelled,
-            is SessionPreparationState.Error -> {
-                navigatedSessionId = null
-            }
-            else -> Unit
+    // Enter Reader Gate strictly on explicit one-shot launch events from Start Reading
+    LaunchedEffect(viewModel) {
+        viewModel.enterReaderGateEvents.collect { sessionId ->
+            onEnterReaderGate(sessionId)
         }
     }
 
@@ -287,6 +271,15 @@ fun StoryDetailsScreen(
                                     modifier = Modifier.testTag("details_story_title")
                                 )
 
+                                if (!story.author.isNullOrBlank()) {
+                                    Text(
+                                        text = story.author,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.testTag("details_story_author")
+                                    )
+                                }
+
                                 Surface(
                                     color = ElevatedSurface,
                                     shape = RoundedCornerShape(8.dp)
@@ -326,7 +319,7 @@ fun StoryDetailsScreen(
                             }
                         }
 
-                        // Metadata grid card (strictly real Firestore fields; omits author & synopsis)
+                        // Metadata grid card (strictly real Firestore fields)
                         Card(
                             colors = CardDefaults.cardColors(containerColor = CardSurface),
                             border = BorderStroke(1.dp, SubtleBorder),
@@ -418,12 +411,11 @@ fun StoryDetailsScreen(
                             )
                         }
 
-                        // Primary Start / Resume CTA & Preparation Card
-                        val isPreparing = uiState.preparationState is SessionPreparationState.Validating ||
+                        // Single Start Reading CTA (no split Resume / Start from Beginning buttons before Phase 6)
+                        val isPreparing = uiState.preparationState is SessionPreparationState.Created ||
+                            uiState.preparationState is SessionPreparationState.Validating ||
                             uiState.preparationState is SessionPreparationState.Downloading ||
                             uiState.preparationState is SessionPreparationState.Verifying
-
-                        val hasResumeProgress = state.progress != null && !state.progress.completed && state.progress.currentPage > 1L
 
                         Button(
                             onClick = viewModel::startReading,
@@ -439,34 +431,14 @@ fun StoryDetailsScreen(
                                 .testTag("start_reading_button")
                         ) {
                             Icon(
-                                imageVector = if (hasResumeProgress) Icons.Default.Replay else Icons.Default.PlayArrow,
+                                imageVector = Icons.Default.PlayArrow,
                                 contentDescription = null
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = stringResource(
-                                    if (hasResumeProgress) R.string.details_resume_reading else R.string.details_start_reading
-                                ),
+                                text = stringResource(R.string.details_start_reading),
                                 style = MaterialTheme.typography.labelLarge
                             )
-                        }
-
-                        if (hasResumeProgress) {
-                            OutlinedButton(
-                                onClick = viewModel::startReading,
-                                enabled = !isPreparing,
-                                border = BorderStroke(1.dp, SubtleBorder),
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(48.dp)
-                                    .testTag("start_from_beginning_button")
-                            ) {
-                                Text(
-                                    text = stringResource(R.string.details_start_from_beginning),
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                            }
                         }
 
                         PreparationStatusCard(
@@ -489,7 +461,17 @@ private fun PreparationStatusCard(
 ) {
     val context = LocalContext.current
     when (state) {
-        SessionPreparationState.Idle -> Unit
+        SessionPreparationState.Idle,
+        is SessionPreparationState.Closed -> Unit
+
+        is SessionPreparationState.Created -> {
+            PreparationProgressContainer(
+                statusText = stringResource(R.string.prep_checking_storage),
+                progressFraction = null,
+                bytesText = null,
+                onCancel = onCancel
+            )
+        }
 
         is SessionPreparationState.Validating -> {
             val stepText = when (state.step) {
@@ -508,10 +490,19 @@ private fun PreparationStatusCard(
 
         is SessionPreparationState.Downloading -> {
             val downloadedLabel = Formatter.formatShortFileSize(context, state.bytesDownloaded)
-            val totalLabel = state.totalExpectedBytes?.let { Formatter.formatShortFileSize(context, it) }
-            val bytesText = if (totalLabel != null) "$downloadedLabel / $totalLabel" else downloadedLabel
-            val fraction = state.totalExpectedBytes?.takeIf { it > 0L }?.let { total ->
-                (state.bytesDownloaded.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+            val (bytesText, fraction) = if (state.hasCompleteExpectedSize) {
+                val total = state.totalExpectedBytes!!
+                val totalLabel = Formatter.formatShortFileSize(context, total)
+                val pct = (state.bytesDownloaded.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+                "$downloadedLabel / $totalLabel" to pct
+            } else {
+                // Honest accounting for partial/legacy manifests: never clamp or show partial sum as total
+                stringResource(
+                    R.string.prep_downloaded_partial_sizes,
+                    downloadedLabel,
+                    state.sizedAssetCount,
+                    state.totalAssets
+                ) to null
             }
             PreparationProgressContainer(
                 statusText = stringResource(R.string.prep_downloading_assets, state.completedAssets, state.totalAssets),
@@ -531,7 +522,7 @@ private fun PreparationStatusCard(
         }
 
         is SessionPreparationState.Ready,
-        is SessionPreparationState.PausedOffline -> {
+        is SessionPreparationState.Active -> {
             Card(
                 colors = CardDefaults.cardColors(containerColor = SuccessGreen.copy(alpha = 0.14f)),
                 border = BorderStroke(1.dp, SuccessGreen.copy(alpha = 0.5f)),
@@ -549,6 +540,8 @@ private fun PreparationStatusCard(
             }
         }
 
+        is SessionPreparationState.Closing -> Unit
+
         is SessionPreparationState.Cancelled -> {
             Card(
                 colors = CardDefaults.cardColors(containerColor = CardSurface),
@@ -565,6 +558,13 @@ private fun PreparationStatusCard(
                     modifier = Modifier.padding(14.dp)
                 )
             }
+        }
+
+        is SessionPreparationState.ConnectivityLost -> {
+            PreparationErrorBanner(
+                message = stringResource(R.string.prep_error_offline),
+                onRetry = onRetry
+            )
         }
 
         is SessionPreparationState.Error -> {
@@ -600,44 +600,53 @@ private fun PreparationStatusCard(
                     )
                 is SessionPreparationError.CacheEvicted ->
                     stringResource(R.string.prep_error_cache_evicted, err.missingPaths.joinToString())
+                is SessionPreparationError.StorageFailure ->
+                    stringResource(R.string.prep_error_storage_failure, err.reason)
             }
+            PreparationErrorBanner(message = message, onRetry = onRetry)
+        }
+    }
+}
 
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.error.copy(alpha = 0.14f)),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.55f)),
-                shape = RoundedCornerShape(16.dp),
+@Composable
+private fun PreparationErrorBanner(
+    message: String,
+    onRetry: () -> Unit
+) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.error.copy(alpha = 0.14f)),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.55f)),
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("prep_error_banner")
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Default.ErrorOutline, contentDescription = null, tint = MaterialTheme.colorScheme.error)
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = message,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+            }
+            Button(
+                onClick = onRetry,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = RoyalGold,
+                    contentColor = MaterialTheme.colorScheme.onPrimary
+                ),
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("prep_error_banner")
+                    .height(48.dp)
+                    .testTag("prep_retry_button")
             ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Default.ErrorOutline, contentDescription = null, tint = MaterialTheme.colorScheme.error)
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = message,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                    }
-                    Button(
-                        onClick = onRetry,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = RoyalGold,
-                            contentColor = MaterialTheme.colorScheme.onPrimary
-                        ),
-                        modifier = Modifier
-                            .height(48.dp)
-                            .testTag("prep_retry_button")
-                    ) {
-                        Icon(Icons.Default.Refresh, contentDescription = null)
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(stringResource(R.string.retry))
-                    }
-                }
+                Icon(Icons.Default.Refresh, contentDescription = null)
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(stringResource(R.string.retry))
             }
         }
     }

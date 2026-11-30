@@ -25,8 +25,11 @@ data class LibraryStoryItem(
 data class LibraryUiState(
     val isLoading: Boolean = true,
     val isRefreshing: Boolean = false,
+    val isLoadingMore: Boolean = false,
     val isOnline: Boolean = true,
     val error: LibraryError? = null,
+    val loadMoreError: LibraryError? = null,
+    val offlineInterruptedNotice: Boolean = false,
     val searchQuery: String = "",
     val selectedCategory: String? = null,
     val favoritesOnly: Boolean = false,
@@ -39,12 +42,20 @@ data class LibraryUiState(
     val totalFilteredCount: Int = 0,
     val totalCatalogCount: Int = 0,
     val quarantinedInvalidCount: Int = 0,
+    val hasMoreServerPages: Boolean = false,
     val hasMoreStories: Boolean = false
 ) {
     val isFilteringActive: Boolean
         get() = searchQuery.isNotBlank() || selectedCategory != null || favoritesOnly || sortOption != SortOption.NEWEST
 }
 
+/**
+ * Pure deterministic processor for loaded published catalog pages.
+ *
+ * Discovery shelves ([recentlyAddedStories], [topRatedStories]) and local sorting/filtering
+ * operate honestly over the currently loaded cursor slice (which is ordered deterministically
+ * on Firestore by FieldPath.documentId() without requiring custom composite indexes).
+ */
 object LibraryCatalogProcessor {
     private const val DISCOVERY_LIMIT = 10
 
@@ -104,7 +115,8 @@ object LibraryCatalogProcessor {
                 item.summary.category.trim().lowercase() == normalizedCat
             val matchesQuery = trimmedQuery.isEmpty() ||
                 item.summary.title.lowercase().contains(trimmedQuery) ||
-                item.summary.category.lowercase().contains(trimmedQuery)
+                item.summary.category.lowercase().contains(trimmedQuery) ||
+                (!item.summary.author.isNullOrBlank() && item.summary.author.lowercase().contains(trimmedQuery))
             matchesFav && matchesCat && matchesQuery
         }
 

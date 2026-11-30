@@ -16,7 +16,7 @@
     <!-- Phase 4 Library, Discovery & Story Details -->
     <string name="library_title">Library</string>
     <string name="library_subtitle">Online Illustrated Audio Library</string>
-    <string name="library_search_hint">Search titles or categories</string>
+    <string name="library_search_hint">Search titles, authors, or categories</string>
     <string name="library_clear_search">Clear search</string>
     <string name="library_filter_all">All</string>
     <string name="library_filter_favorites">Favorites</string>
@@ -30,8 +30,11 @@
     <string name="library_section_top_rated">Top Rated</string>
     <string name="library_section_recently_added">Recently Added</string>
     <string name="library_section_all_stories">All Stories</string>
+    <string name="library_section_loaded_stories_more">Loaded Stories (%1$d+)</string>
     <string name="library_section_filtered_results">Matching Stories</string>
     <string name="library_loading_message">Loading published stories from StoryMotion catalog…</string>
+    <string name="library_loading_more">Loading more stories…</string>
+    <string name="library_load_more_error">Unable to load more stories. Already loaded stories remain available.</string>
     <string name="library_empty_title">No published stories yet</string>
     <string name="catalog_empty_message">No published stories are available right now. Check back soon after new editions are published.</string>
     <string name="library_filtered_empty_title">No matching stories</string>
@@ -41,6 +44,7 @@
     <string name="library_permission_error">Unable to read catalog due to Firebase permission settings. Please sign out and sign back in.</string>
     <string name="library_network_error">Unable to load the online story catalog. Check your internet connection and try again.</string>
     <string name="library_offline_banner">No internet connection. Online connectivity is required to browse and open stories.</string>
+    <string name="library_session_offline_interrupted">Internet connection was lost, so the temporary story session was safely closed. Reconnect and select Start Reading to begin again.</string>
     <string name="library_quarantined_notice">%1$d incomplete catalog record(s) skipped for safety.</string>
     <string name="rating_unrated">Unrated</string>
     <string name="rating_format">%1$.1f/10</string>
@@ -60,8 +64,6 @@
     <string name="details_add_favorite">Save to Favorites</string>
     <string name="details_remove_favorite">Remove Favorite</string>
     <string name="details_start_reading">Start Reading</string>
-    <string name="details_resume_reading">Resume Reading</string>
-    <string name="details_start_from_beginning">Start from Beginning</string>
     <string name="details_not_found">This story is no longer published or could not be found.</string>
     <string name="details_offline_error">Internet connection is required to open StoryMotion stories. Please reconnect and try again.</string>
     <string name="details_invalid_manifest_url">This story has an invalid or insecure manifest URL and cannot be opened.</string>
@@ -79,6 +81,7 @@
     <string name="prep_fetching_manifest">Fetching and validating story manifest…</string>
     <string name="prep_checking_storage">Checking temporary session storage…</string>
     <string name="prep_downloading_assets">Downloading story bundle (%1$d/%2$d assets)…</string>
+    <string name="prep_downloaded_partial_sizes">Downloaded %1$s (partial manifest sizes: %2$d/%3$d assets)</string>
     <string name="prep_verifying_integrity">Verifying bundle integrity…</string>
     <string name="prep_cancelled_message">Story preparation was cancelled and temporary files were removed.</string>
     <string name="prep_ready_entering">Verified! Opening story session…</string>
@@ -88,6 +91,7 @@
     <string name="prep_error_unsupported_schema">Unsupported story manifest schema (v%1$d). Update the app or contact the publisher.</string>
     <string name="prep_error_manifest_invalid">Story manifest failed validation: %1$s</string>
     <string name="prep_error_storage_full">Not enough temporary cache storage. Need %1$s, available %2$s.</string>
+    <string name="prep_error_storage_failure">Temporary session storage error: %1$s</string>
     <string name="prep_error_network">Network error preparing story: %1$s</string>
     <string name="prep_error_integrity">Asset integrity verification failed for %1$s: %2$s</string>
     <string name="prep_error_format">Invalid or corrupted media format in %1$s: %2$s</string>
@@ -95,15 +99,15 @@
     <string name="prep_error_cache_evicted">Temporary session files were cleared by the system (%1$s). Tap Retry to prepare again.</string>
 
     <!-- Phase 5 Temporary Reader Entry Gate -->
-    <string name="reader_gate_title">Verified Session Ready</string>
-    <string name="reader_gate_phase_badge">Phase 5 Entry Gate (Reader Engine Scheduled for Phase 6)</string>
+    <string name="reader_gate_title">Session Active &amp; Verified</string>
+    <string name="reader_gate_phase_badge">Phase 5 Entry Gate (Reader Engine Deferred to Phase 6)</string>
+    <string name="reader_gate_deferred_note">Bundle download and integrity verification are complete. Synchronized page and audio playback will be delivered in the Phase 6 Reader Engine.</string>
+    <string name="reader_gate_closing">Closing temporary session and returning to library…</string>
     <string name="reader_gate_blocked_title">Reader Entry Blocked</string>
     <string name="reader_gate_blocked_body">No verified READY story session is active, or temporary session files are missing.</string>
-    <string name="reader_gate_offline_overlay_title">Internet Connection Lost</string>
-    <string name="reader_gate_offline_overlay_body">StoryMotion is online-only. Reconnect to continue using this active session or close the story.</string>
     <string name="reader_gate_close_story">Close Story &amp; Clean Session</string>
-    <string name="reader_gate_integrity_full">Verified: Full per-asset SHA-256 (Schema v3)</string>
-    <string name="reader_gate_integrity_v2">Verified: Schema v2 (SHA-256 on cover, narration, SFX; format-checked pages)</string>
+    <string name="reader_gate_integrity_full">Verified: Full per-asset SHA-256 integrity hash (Schema v3)</string>
+    <string name="reader_gate_integrity_v2">Verified: Schema v2 legacy partial integrity hash (SHA-256 on cover, narration, SFX; format-checked pages)</string>
     <string name="reader_gate_integrity_v1">Verified: Legacy v1 format &amp; path validation (unhashed legacy bundle)</string>
 
     <!-- Settings Screen -->
@@ -116,26 +120,19 @@
     <string name="settings_language_system">System default</string>
     <string name="settings_language_english">English</string>
     <string name="settings_language_arabic">العربية (Arabic)</string>
-    <string name="settings_section_reader_defaults">Reader &amp; Audio Defaults</string>
-    <string name="settings_reader_defaults_caption">Synced to your account for Reader playback in the upcoming Reader module.</string>
-    <string name="settings_pref_auto_turn">Auto-turn pages with narration</string>
-    <string name="settings_pref_sfx_enabled">Sound effects (SFX)</string>
-    <string name="settings_pref_narration_volume">Narration volume (%1$d%%)</string>
-    <string name="settings_pref_text_scale">Reader text scale (%1$.1fx)</string>
-    <string name="settings_prefs_saved">Preferences synced</string>
-    <string name="settings_prefs_error">Could not sync preferences right now.</string>
     <string name="settings_section_session_storage">Temporary Session Storage</string>
     <string name="settings_storage_notice">Online-only app: stories download temporarily into app cache only for the active session and are cleaned up automatically.</string>
     <string name="settings_storage_active">Active session cache: %1$s</string>
     <string name="settings_storage_inactive">Inactive / stale cache: %1$s (%2$d folder(s))</string>
     <string name="settings_clear_inactive_cache">Clear Inactive Session Cache</string>
     <string name="settings_clear_inactive_done">Cleared inactive temporary session cache.</string>
+    <string name="settings_clear_inactive_failed">Some inactive temporary cache files could not be removed. Please try again.</string>
     <string name="settings_section_about">Application Info</string>
     <string name="settings_app_version">Version %1$s</string>
     <string name="settings_privacy_policy">Privacy Policy</string>
     <string name="settings_terms_of_use">Terms of Use</string>
     <string name="settings_about_app">About StoryMotion</string>
-    <string name="privacy_policy_body">StoryMotion signs you in with Google via Firebase Authentication to identify your private favorites, reading progress, and playback defaults stored in Cloud Firestore.\n\nStoryMotion is online-only and never saves permanent story media libraries or offline entitlements. While reading, the active story bundle is staged inside app-private cache memory/storage solely for that session and removed automatically upon close, cancellation, failure, or sign-out.\n\nNo third-party ad networks or ad tracking SDKs are included in this release.</string>
-    <string name="terms_of_use_body">StoryMotion provides online access to illustrated audio stories hosted for streaming and temporary session playback.\n\nPublished story assets, audio tracks, and manifests remain owned by their respective publisher and may not be redistributed or retained offline outside an active authenticated session.</string>
-    <string name="about_app_body">StoryMotion brings illustrated books and synchronized narration together with ambient sound effects.\n\nEdition: Phase 4 &amp; Phase 5 Online Catalog and Verified Session Delivery.</string>
+    <string name="privacy_policy_body">StoryMotion signs you in with Google via Firebase Authentication to identify your favorites and reading progress records stored in Cloud Firestore.\n\nStoryMotion is online-only and never saves permanent story media libraries or offline entitlements. During preparation, the active story bundle is staged inside app-private cache storage solely for that session and removed automatically upon close, cancellation, failure, connectivity loss, or sign-out.\n\nNo third-party ad networks or ad tracking SDKs are included in this release.</string>
+    <string name="terms_of_use_body">StoryMotion provides online access to illustrated audio stories hosted for temporary session verification and playback.\n\nPublished story assets, audio tracks, and manifests remain owned by their respective publisher and may not be redistributed or retained offline outside an active authenticated session.</string>
+    <string name="about_app_body">StoryMotion brings illustrated books and synchronized narration together with ambient sound effects.\n\nEdition: Phase 4 &amp; Phase 5 Online Catalog and Verified Session Delivery (Reader Engine scheduled for Phase 6).</string>
 </resources>

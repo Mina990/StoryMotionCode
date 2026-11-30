@@ -6,11 +6,10 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.storymotion.app.data.local.AppLanguage
 import com.storymotion.app.data.local.UserPreferencesDataStore
-import com.storymotion.app.data.remote.AuthRepository
-import com.storymotion.app.data.remote.UserDataRepository
+import com.storymotion.app.data.remote.AuthSignOutPort
+import com.storymotion.app.data.remote.UserDataSource
 import com.storymotion.app.data.session.SessionCacheStats
 import com.storymotion.app.data.session.StorySessionManager
-import com.storymotion.app.model.UserPreferences
 import com.storymotion.app.model.UserProfile
 import com.storymotion.app.util.LocaleHelper
 import kotlinx.coroutines.CancellationException
@@ -25,13 +24,11 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 enum class PrefSyncFeedback {
     NONE,
-    SAVED,
-    ERROR,
-    CACHE_CLEARED
+    CACHE_CLEARED,
+    CACHE_CLEAR_ERROR
 }
 
 data class SettingsUiState(
@@ -39,10 +36,8 @@ data class SettingsUiState(
     val email: String = "",
     val photoUrl: String? = null,
     val language: AppLanguage = AppLanguage.SYSTEM,
-    val preferences: UserPreferences = UserPreferences(),
     val cacheStats: SessionCacheStats = SessionCacheStats(),
     val isSigningOut: Boolean = false,
-    val isSavingPreferences: Boolean = false,
     val feedback: PrefSyncFeedback = PrefSyncFeedback.NONE
 )
 
@@ -51,14 +46,13 @@ class SettingsViewModel(
     private val fallbackName: String,
     private val fallbackEmail: String,
     private val fallbackPhotoUrl: String?,
-    private val authRepository: AuthRepository,
-    private val userDataRepositoryProvider: () -> UserDataRepository,
+    private val authRepository: AuthSignOutPort,
+    private val userDataRepositoryProvider: () -> UserDataSource,
     private val preferencesDataStore: UserPreferencesDataStore,
     private val storySessionManager: StorySessionManager
 ) : ViewModel() {
 
     private val isSigningOut = MutableStateFlow(false)
-    private val isSavingPrefs = MutableStateFlow(false)
     private val feedback = MutableStateFlow(PrefSyncFeedback.NONE)
 
     private val profileFlow = flow {
@@ -80,21 +74,18 @@ class SettingsViewModel(
     val uiState: StateFlow<SettingsUiState> = combine(
         profileFlow,
         preferencesDataStore.languageFlow,
-        preferencesDataStore.preferencesFlow,
         storySessionManager.cacheStats,
-        combine(isSigningOut, isSavingPrefs, feedback) { a, b, c -> Triple(a, b, c) }
-    ) { profile: UserProfile?, language, localPrefs, cacheStats, flags ->
-        val syncedPrefs = profile?.preferences ?: localPrefs
+        isSigningOut,
+        feedback
+    ) { profile: UserProfile?, language, cacheStats, signingOut, fb ->
         SettingsUiState(
             displayName = profile?.displayName?.ifBlank { null } ?: fallbackName.ifBlank { "StoryMotion Reader" },
             email = profile?.email?.ifBlank { null } ?: fallbackEmail,
             photoUrl = profile?.photoUrl ?: fallbackPhotoUrl,
             language = language,
-            preferences = syncedPrefs,
             cacheStats = cacheStats,
-            isSigningOut = flags.first,
-            isSavingPreferences = flags.second,
-            feedback = flags.third
+            isSigningOut = signingOut,
+            feedback = fb
         )
     }.stateIn(
         scope = viewModelScope,
@@ -120,31 +111,14 @@ class SettingsViewModel(
         }
     }
 
-    fun updateReaderPreferences(updated: UserPreferences) {
-        val coerced = updated.copy(
-            narrationVolume = updated.narrationVolume.coerceIn(0.0, 1.0),
-            textScale = updated.textScale.coerceIn(0.8, 2.0)
-        )
-        viewModelScope.launch {
-            isSavingPrefs.value = true
-            feedback.value = PrefSyncFeedback.NONE
-            val remoteResult = withContext(Dispatchers.IO) {
-                userDataRepositoryProvider().updatePreferences(coerced)
-            }
-            if (remoteResult.isSuccess) {
-                preferencesDataStore.savePreferences(coerced)
-                feedback.value = PrefSyncFeedback.SAVED
-            } else {
-                feedback.value = PrefSyncFeedback.ERROR
-            }
-            isSavingPrefs.value = false
-        }
-    }
-
     fun clearInactiveCache() {
         viewModelScope.launch {
-            storySessionManager.clearInactiveCache()
-            feedback.value = PrefSyncFeedback.CACHE_CLEARED
+            val result = storySessionManager.clearInactiveCache()
+            feedback.value = if (result.allCleaned) {
+                PrefSyncFeedback.CACHE_CLEARED
+            } else {
+                PrefSyncFeedback.CACHE_CLEAR_ERROR
+            }
         }
     }
 

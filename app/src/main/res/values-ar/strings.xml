@@ -16,7 +16,7 @@
     <!-- Phase 4 Library, Discovery & Story Details -->
     <string name="library_title">المكتبة</string>
     <string name="library_subtitle">مكتبة القصص الصوتية المصوّرة المتصلة</string>
-    <string name="library_search_hint">ابحث بالعنوان أو التصنيف</string>
+    <string name="library_search_hint">ابحث بالعنوان أو المؤلف أو التصنيف</string>
     <string name="library_clear_search">مسح البحث</string>
     <string name="library_filter_all">الكل</string>
     <string name="library_filter_favorites">المفضلة</string>
@@ -30,8 +30,11 @@
     <string name="library_section_top_rated">الأعلى تقييماً</string>
     <string name="library_section_recently_added">المضافة حديثاً</string>
     <string name="library_section_all_stories">جميع القصص</string>
+    <string name="library_section_loaded_stories_more">القصص المحمّلة (%1$d+)</string>
     <string name="library_section_filtered_results">نتائج التصفية</string>
     <string name="library_loading_message">جارٍ تحميل القصص المنشورة من كتالوج StoryMotion…</string>
+    <string name="library_loading_more">جارٍ تحميل المزيد من القصص…</string>
+    <string name="library_load_more_error">تعذر تحميل المزيد من القصص. القصص المحمّلة ما زالت متاحة.</string>
     <string name="library_empty_title">لا توجد قصص منشورة بعد</string>
     <string name="catalog_empty_message">لا تتوفر قصص منشورة حالياً. يرجى المحاولة لاحقاً بعد نشر إصدارات جديدة.</string>
     <string name="library_filtered_empty_title">لا توجد قصص مطابقة</string>
@@ -41,6 +44,7 @@
     <string name="library_permission_error">تعذر قراءة الكتالوج بسبب صلاحيات Firebase. يرجى تسجيل الخروج وإعادة الدخول.</string>
     <string name="library_network_error">تعذر تحميل كتالوج القصص المتصل. تحقق من اتصال الإنترنت وأعد المحاولة.</string>
     <string name="library_offline_banner">لا يوجد اتصال بالإنترنت. الاتصال مطلوب لتصفح القصص وفتحها.</string>
+    <string name="library_session_offline_interrupted">انقطع الاتصال بالإنترنت، لذا تم إغلاق جلسة القصة المؤقتة بأمان. أعد الاتصال واضغط بدء القراءة من جديد.</string>
     <string name="library_quarantined_notice">تم استبعاد %1$d سجل غير مكتمل من الكتالوج للحماية.</string>
     <string name="rating_unrated">غير مُقيّمة</string>
     <string name="rating_format">%1$.1f/10</string>
@@ -60,8 +64,6 @@
     <string name="details_add_favorite">إضافة إلى المفضلة</string>
     <string name="details_remove_favorite">إزالة من المفضلة</string>
     <string name="details_start_reading">بدء القراءة</string>
-    <string name="details_resume_reading">متابعة القراءة</string>
-    <string name="details_start_from_beginning">البدء من البداية</string>
     <string name="details_not_found">هذه القصة لم تعد منشورة أو تعذر العثور عليها.</string>
     <string name="details_offline_error">يلزم اتصال بالإنترنت لفتح قصص StoryMotion. أعد الاتصال وحاول مرة أخرى.</string>
     <string name="details_invalid_manifest_url">تحتوي هذه القصة على رابط بيان غير صالح أو غير آمن ولا يمكن فتحها.</string>
@@ -79,6 +81,7 @@
     <string name="prep_fetching_manifest">جارٍ جلب والتحقق من بيان القصة…</string>
     <string name="prep_checking_storage">جارٍ فحص مساحة الجلسة المؤقتة…</string>
     <string name="prep_downloading_assets">جارٍ تنزيل حزمة القصة (%1$d/%2$d ملفات)…</string>
+    <string name="prep_downloaded_partial_sizes">تم تنزيل %1$s (أحجام جزئية في البيان: %2$d/%3$d ملفات)</string>
     <string name="prep_verifying_integrity">جارٍ التحقق من سلامة الملفات…</string>
     <string name="prep_cancelled_message">تم إلغاء تجهيز القصة وحذف الملفات المؤقتة.</string>
     <string name="prep_ready_entering">تم التحقق! جارٍ فتح جلسة القصة…</string>
@@ -88,6 +91,7 @@
     <string name="prep_error_unsupported_schema">إصدار مخطط البيان غير مدعوم (v%1$d). يرجى تحديث التطبيق.</string>
     <string name="prep_error_manifest_invalid">فشل التحقق من بيان القصة: %1$s</string>
     <string name="prep_error_storage_full">لا توجد مساحة مؤقتة كافية. المطلوب %1$s، المتاح %2$s.</string>
+    <string name="prep_error_storage_failure">خطأ في التخزين المؤقت للجلسة: %1$s</string>
     <string name="prep_error_network">خطأ شبكة أثناء تجهيز القصة: %1$s</string>
     <string name="prep_error_integrity">فشل التحقق من سلامة الملف %1$s: %2$s</string>
     <string name="prep_error_format">صيغة ملف غير صالحة أو تالفة في %1$s: %2$s</string>
@@ -95,15 +99,15 @@
     <string name="prep_error_cache_evicted">تم حذف ملفات الجلسة المؤقتة بواسطة النظام (%1$s). اضغط إعادة المحاولة لإعادة التجهيز.</string>
 
     <!-- Phase 5 Temporary Reader Entry Gate -->
-    <string name="reader_gate_title">الجلسة موثّقة وجاهزة</string>
-    <string name="reader_gate_phase_badge">بوابة دخول المرحلة 5 (محرك القراءة مجدول للمرحلة 6)</string>
+    <string name="reader_gate_title">الجلسة نشطة وموثّقة</string>
+    <string name="reader_gate_phase_badge">بوابة دخول المرحلة 5 (محرك القراءة مؤجل للمرحلة 6)</string>
+    <string name="reader_gate_deferred_note">اكتمل تنزيل الحزمة والتحقق من سلامتها. سيتم توفير القارئ وتشغيل الصوت المتزامن في المرحلة 6.</string>
+    <string name="reader_gate_closing">جارٍ إغلاق الجلسة المؤقتة والعودة إلى المكتبة…</string>
     <string name="reader_gate_blocked_title">تم حظر الدخول إلى القارئ</string>
     <string name="reader_gate_blocked_body">لا توجد جلسة READY موثّقة أو فُقدت ملفات الجلسة المؤقتة.</string>
-    <string name="reader_gate_offline_overlay_title">انقطع الاتصال بالإنترنت</string>
-    <string name="reader_gate_offline_overlay_body">تطبيق StoryMotion متصل دائماً بالإنترنت. أعد الاتصال للمتابعة أو أغلق القصة.</string>
     <string name="reader_gate_close_story">إغلاق القصة وتنظيف الجلسة</string>
     <string name="reader_gate_integrity_full">موثّق: بصمة SHA-256 كاملة لكل ملف (Schema v3)</string>
-    <string name="reader_gate_integrity_v2">موثّق: Schema v2 (SHA-256 للغلاف والسرد والمؤثرات + فحص صيغة الصفحات)</string>
+    <string name="reader_gate_integrity_v2">موثّق: Schema v2 قديم (SHA-256 للغلاف والسرد والمؤثرات + فحص صيغة الصفحات)</string>
     <string name="reader_gate_integrity_v1">موثّق: بنية v1 القديمة (فحص المسارات والصيغ بدون بصمات SHA-256)</string>
 
     <!-- Settings Screen -->
@@ -116,26 +120,19 @@
     <string name="settings_language_system">لغة النظام الافتراضية</string>
     <string name="settings_language_english">English (الإنجليزية)</string>
     <string name="settings_language_arabic">العربية</string>
-    <string name="settings_section_reader_defaults">إعدادات القراءة والصوت الافتراضية</string>
-    <string name="settings_reader_defaults_caption">تُزامن مع حسابك لتُستخدم في وحدة القارئ القادمة.</string>
-    <string name="settings_pref_auto_turn">قلب الصفحات تلقائياً مع السرد</string>
-    <string name="settings_pref_sfx_enabled">المؤثرات الصوتية (SFX)</string>
-    <string name="settings_pref_narration_volume">مستوى صوت السرد (%1$d%%)</string>
-    <string name="settings_pref_text_scale">حجم نص القراءة (%1$.1fx)</string>
-    <string name="settings_prefs_saved">تمت مزامنة الإعدادات</string>
-    <string name="settings_prefs_error">تعذر مزامنة الإعدادات حالياً.</string>
     <string name="settings_section_session_storage">التخزين المؤقت للجلسات</string>
     <string name="settings_storage_notice">تطبيق متصل بالإنترنت: تُنزّل القصة مؤقتاً في ذاكرة التخزين المؤقت للتطبيق طوال الجلسة النشطة فقط وتُحذف تلقائياً.</string>
     <string name="settings_storage_active">مساحة الجلسة النشطة: %1$s</string>
     <string name="settings_storage_inactive">مساحة غير نشطة / قديمة: %1$s (%2$d مجلد)</string>
     <string name="settings_clear_inactive_cache">مسح التخزين المؤقت غير النشط</string>
     <string name="settings_clear_inactive_done">تم مسح مجلدات الجلسات غير النشطة.</string>
+    <string name="settings_clear_inactive_failed">تعذر حذف بعض ملفات التخزين المؤقت غير النشطة. حاول مرة أخرى.</string>
     <string name="settings_section_about">معلومات التطبيق</string>
     <string name="settings_app_version">الإصدار %1$s</string>
     <string name="settings_privacy_policy">سياسة الخصوصية</string>
     <string name="settings_terms_of_use">شروط الاستخدام</string>
     <string name="settings_about_app">حول StoryMotion</string>
-    <string name="privacy_policy_body">يستخدم StoryMotion تسجيل الدخول بحساب Google عبر Firebase Authentication لتعريف المفضلة وتقدّم القراءة والإعدادات الخاصة بك والمحفوظة في Cloud Firestore.\n\nالتطبيق يعمل بالاتصال بالإنترنت ولا يحفظ مكتبة قصص دائمة أو قراءة دون اتصال. أثناء القراءة تُحفظ حزمة القصة مؤقتاً داخل مجلد cache الخاص بالتطبيق طوال الجلسة النشطة فقط وتُحذف عند الإغلاق أو الإلغاء أو الفشل أو تسجيل الخروج.\n\nلا يحتوي هذا الإصدار على أي شبكات إعلانية أو حزم تتبع إعلاني.</string>
+    <string name="privacy_policy_body">يستخدم StoryMotion تسجيل الدخول بحساب Google عبر Firebase Authentication لتعريف المفضلة وسجلات تقدّم القراءة المحفوظة في Cloud Firestore.\n\nالتطبيق يعمل بالاتصال بالإنترنت ولا يحفظ مكتبة قصص دائمة أو قراءة دون اتصال. أثناء التجهيز تُحفظ حزمة القصة مؤقتاً داخل مجلد cache الخاص بالتطبيق طوال الجلسة النشطة فقط وتُحذف عند الإغلاق أو الإلغاء أو الفشل أو انقطاع الاتصال أو تسجيل الخروج.\n\nلا يحتوي هذا الإصدار على أي شبكات إعلانية أو حزم تتبع إعلاني.</string>
     <string name="terms_of_use_body">يوفر StoryMotion وصولاً متصلاً عبر الإنترنت إلى قصص صوتية مصوّرة.\n\nتظل ملفات القصة والصوت والرسوم والبيانات مملوكة للناشر ولا يجوز إعادة توزيعها أو الاحتفاظ بها خارج الجلسة المصادق عليها.</string>
-    <string name="about_app_body">يجمع StoryMotion بين الكتب المصوّرة والسرد الصوتي المتزامن والمؤثرات الصوتية.\n\nالإصدار: المرحلة 4 والمرحلة 5 (الكتالوج المتصل وتجهيز الجلسات الموثّقة).</string>
+    <string name="about_app_body">يجمع StoryMotion بين الكتب المصوّرة والسرد الصوتي المتزامن والمؤثرات الصوتية.\n\nالإصدار: المرحلة 4 والمرحلة 5 (الكتالوج المتصل وتجهيز الجلسات الموثّقة — محرك القراءة مجدول للمرحلة 6).</string>
 </resources>
