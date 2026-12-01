@@ -35,15 +35,146 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
 import java.util.concurrent.ConcurrentHashMap
 
+data class ProgressSnapshotResult(
+    val itemsByStoryId: Map<String, ReadingProgress>,
+    val isComplete: Boolean,
+    val fromCache: Boolean = false
+)
+
+sealed interface StoryProgressResult {
+    data class Found(val progress: ReadingProgress) : StoryProgressResult
+    data object NotFound : StoryProgressResult
+    data class LoadError(val message: String, val cause: Throwable? = null) : StoryProgressResult
+}
+
+data class UserDataCacheMetrics(
+    val progressSnapshotFetches: Int = 0,
+    val progressSnapshotCacheHits: Int = 0,
+    val storyProgressCacheHits: Int = 0,
+    val storyProgressCacheCompleteMisses: Int = 0,
+    val storyProgressSingleDocFallbacks: Int = 0
+)
+
 interface UserDataSource {
     fun observeUserProfile(userId: String): Flow<UserProfile?>
     fun observeFavorites(userId: String): Flow<List<FavoriteRecord>>
+    fun observeStoryFavorite(userId: String, storyId: String): Flow<Boolean> =
+        observeFavorites(userId).map { list -> list.any { it.storyId == storyId } }
     fun observeProgress(userId: String): Flow<List<ReadingProgress>>
     suspend fun fetchProgressSnapshot(userId: String): List<ReadingProgress> =
         observeProgress(userId).first()
+    suspend fun fetchProgressSnapshotResult(userId: String): Result<ProgressSnapshotResult> =
+        runCatching {
+            val list = fetchProgressSnapshot(userId)
+            ProgressSnapshotResult(
+                itemsByStoryId = list.associateBy(ReadingProgress::storyId),
+                isComplete = list.size < UserDataRepository.MAX_USER_SUBCOLLECTION_DOCS_INT,
+                fromCache = false
+            )
+        }
     suspend fun fetchStoryProgress(userId: String, storyId: String): ReadingProgress? =
         observeProgress(userId).first().firstOrNull { it.storyId == storyId }
+    suspend fun fetchStoryProgressResult(userId: String, storyId: String): StoryProgressResult =
+        try {
+            val found = fetchStoryProgress(userId, storyId)
+            if (found != null) StoryProgressResult.Found(found) else StoryProgressResult.NotFound
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            StoryProgressResult.LoadError(e.message ?: "Could not load reading progress.", e)
+        }
+    fun invalidateProgressCache(userId: String? = null) {}
+    fun cacheMetricsSnapshot(): UserDataCacheMetrics = UserDataCacheMetrics()
     suspend fun toggleFavorite(storyId: String, makeFavorite: Boolean): Result<Unit>
+}
+
+internal sealed interface CachedStoryLookup {
+    data class Hit(val progress: ReadingProgress) : CachedStoryLookup
+    data object CompleteMiss : CachedStoryLookup
+    data object RequiresRemoteLookup : CachedStoryLookup
+}
+
+internal class BoundedProgressSessionCache(
+    private val maxSubcollectionDocs: Int = UserDataRepository.MAX_USER_SUBCOLLECTION_DOCS_INT
+) {
+    private data class CachedEntry(
+        val itemsByStoryId: MutableMap<String, ReadingProgress>,
+        val isComplete: Boolean
+    )
+
+    private val lock = Any()
+    private val byUid = mutableMapOf<String, CachedEntry>()
+    private var metrics = UserDataCacheMetrics()
+
+    fun getSnapshotIfPresent(userId: String): ProgressSnapshotResult? = synchronized(lock) {
+        val entry = byUid[userId] ?: return null
+        metrics = metrics.copy(progressSnapshotCacheHits = metrics.progressSnapshotCacheHits + 1)
+        ProgressSnapshotResult(
+            itemsByStoryId = entry.itemsByStoryId.toMap(),
+            isComplete = entry.isComplete,
+            fromCache = true
+        )
+    }
+
+    fun putSnapshot(
+        userId: String,
+        items: List<ReadingProgress>,
+        rawDocumentCount: Int
+    ): ProgressSnapshotResult = synchronized(lock) {
+        val isComplete = rawDocumentCount < maxSubcollectionDocs
+        val map = linkedMapOf<String, ReadingProgress>()
+        items.forEach { map[it.storyId] = it }
+        byUid[userId] = CachedEntry(itemsByStoryId = map, isComplete = isComplete)
+        metrics = metrics.copy(progressSnapshotFetches = metrics.progressSnapshotFetches + 1)
+        ProgressSnapshotResult(
+            itemsByStoryId = map.toMap(),
+            isComplete = isComplete,
+            fromCache = false
+        )
+    }
+
+    fun lookupStory(userId: String, storyId: String): CachedStoryLookup = synchronized(lock) {
+        val entry = byUid[userId] ?: return CachedStoryLookup.RequiresRemoteLookup
+        val hit = entry.itemsByStoryId[storyId]
+        if (hit != null) {
+            metrics = metrics.copy(storyProgressCacheHits = metrics.storyProgressCacheHits + 1)
+            return CachedStoryLookup.Hit(hit)
+        }
+        return if (entry.isComplete) {
+            metrics = metrics.copy(
+                storyProgressCacheCompleteMisses = metrics.storyProgressCacheCompleteMisses + 1
+            )
+            CachedStoryLookup.CompleteMiss
+        } else {
+            CachedStoryLookup.RequiresRemoteLookup
+        }
+    }
+
+    fun recordRemoteFallbackAttempt() {
+        synchronized(lock) {
+            metrics = metrics.copy(
+                storyProgressSingleDocFallbacks = metrics.storyProgressSingleDocFallbacks + 1
+            )
+        }
+    }
+
+    fun upsertIfUserCached(userId: String, progress: ReadingProgress) {
+        synchronized(lock) {
+            byUid[userId]?.itemsByStoryId?.set(progress.storyId, progress)
+        }
+    }
+
+    fun invalidate(userId: String? = null) {
+        synchronized(lock) {
+            if (userId == null) {
+                byUid.clear()
+            } else {
+                byUid.remove(userId)
+            }
+        }
+    }
+
+    fun metricsSnapshot(): UserDataCacheMetrics = synchronized(lock) { metrics }
 }
 
 open class UserDataRepository(
@@ -61,7 +192,7 @@ open class UserDataRepository(
     private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val sharedProfileResults = mutableMapOf<String, SharedFlow<Result<UserProfile?>>>()
     private val sharedFavoriteResults = mutableMapOf<String, SharedFlow<Result<List<FavoriteRecord>>>>()
-    private val cachedProgressByUid = mutableMapOf<String, MutableMap<String, ReadingProgress>>()
+    private val progressCache = BoundedProgressSessionCache(MAX_USER_SUBCOLLECTION_DOCS_INT)
     private val progressFetchMutexByUid = ConcurrentHashMap<String, Mutex>()
 
     fun close() {
@@ -69,14 +200,25 @@ open class UserDataRepository(
         synchronized(cacheLock) {
             sharedProfileResults.clear()
             sharedFavoriteResults.clear()
-            cachedProgressByUid.clear()
         }
+        progressCache.invalidate(null)
         progressFetchMutexByUid.clear()
     }
 
-    private fun requireUserId(): String {
-        return auth.currentUser?.uid
+    override fun invalidateProgressCache(userId: String?) {
+        progressCache.invalidate(userId)
+    }
+
+    override fun cacheMetricsSnapshot(): UserDataCacheMetrics = progressCache.metricsSnapshot()
+
+    private fun requireUserId(expectedUserId: String? = null): String {
+        val current = auth.currentUser?.uid
             ?: throw IllegalStateException("User must be signed in before accessing user data.")
+        if (expectedUserId != null && current != expectedUserId) {
+            invalidateProgressCache(expectedUserId)
+            throw IllegalStateException("Authenticated user mismatch.")
+        }
+        return current
     }
 
     suspend fun ensureUserProfileInitialized(user: FirebaseUser): Result<Unit> {
@@ -84,8 +226,7 @@ open class UserDataRepository(
         val docPath = "users/$uid"
         return profileInitMutex.withLock {
             try {
-                val currentUid = requireUserId()
-                check(currentUid == uid) { "Authenticated user mismatch." }
+                requireUserId(uid)
                 val userRef = db.collection("users").document(uid)
 
                 val existingSnap = try {
@@ -168,6 +309,22 @@ open class UserDataRepository(
     override fun observeFavorites(userId: String): Flow<List<FavoriteRecord>> =
         getOrCreateSharedFavoritesFlow(userId).map { it.getOrThrow() }
 
+    override fun observeStoryFavorite(userId: String, storyId: String): Flow<Boolean> = flow {
+        requireUserId(userId)
+        require(storyId.isNotBlank()) { "storyId must not be blank" }
+        val path = "users/$userId/favorites/$storyId"
+        emitAll(
+            db.collection("users").document(userId)
+                .collection("favorites").document(storyId)
+                .snapshots()
+                .map { it.exists() }
+                .catch { error ->
+                    unwrapAndLog(error, OperationType.GET, path, userId)
+                    throw error
+                }
+        )
+    }
+
     private fun getOrCreateSharedFavoritesFlow(userId: String): SharedFlow<Result<List<FavoriteRecord>>> =
         synchronized(cacheLock) {
             sharedFavoriteResults.getOrPut(userId) {
@@ -197,20 +354,26 @@ open class UserDataRepository(
 
     /**
      * One-time bounded session snapshot read for Phase 4/5 read-only Library progress indicators.
-     * Avoids keeping an active real-time progress listener open while Phase 6 reading writes are deferred.
+     * Avoids keeping an active real-time progress listener open while Phase 6 reading writes are deferred,
+     * and propagates read errors cleanly instead of impersonating an empty progress collection.
      */
-    override suspend fun fetchProgressSnapshot(userId: String): List<ReadingProgress> {
-        synchronized(cacheLock) {
-            cachedProgressByUid[userId]?.let { return it.values.toList() }
+    override suspend fun fetchProgressSnapshotResult(userId: String): Result<ProgressSnapshotResult> {
+        try {
+            requireUserId(userId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            return Result.failure(e)
         }
+
+        progressCache.getSnapshotIfPresent(userId)?.let { return Result.success(it) }
+
         val mutex = progressFetchMutexByUid.computeIfAbsent(userId) { Mutex() }
         return mutex.withLock {
-            synchronized(cacheLock) {
-                cachedProgressByUid[userId]?.let { return@withLock it.values.toList() }
-            }
+            progressCache.getSnapshotIfPresent(userId)?.let { return@withLock Result.success(it) }
             val path = "users/$userId/progress"
             try {
-                requireUserId()
+                requireUserId(userId)
                 val snapshot = db.collection("users").document(userId)
                     .collection("progress")
                     .limit(MAX_USER_SUBCOLLECTION_DOCS)
@@ -220,59 +383,77 @@ open class UserDataRepository(
                     ReadingProgress::class.java,
                     DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
                 )
-                synchronized(cacheLock) {
-                    val map = linkedMapOf<String, ReadingProgress>()
-                    list.forEach { map[it.storyId] = it }
-                    cachedProgressByUid[userId] = map
-                }
-                list
+                val result = progressCache.putSnapshot(
+                    userId = userId,
+                    items = list,
+                    rawDocumentCount = snapshot.documents.size
+                )
+                Result.success(result)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 handleFirestoreError(e, OperationType.LIST, path)
-                emptyList()
+                Result.failure(e)
             }
         }
     }
 
+    override suspend fun fetchProgressSnapshot(userId: String): List<ReadingProgress> {
+        return fetchProgressSnapshotResult(userId).getOrThrow().itemsByStoryId.values.toList()
+    }
+
     /**
-     * Single-story progress lookup: serves from session memory cache when available (0 Firestore reads),
-     * or executes a direct single-document get (max 1 read) rather than listing the whole progress collection.
+     * Single-story progress lookup: serves from session memory cache when found or when the cached
+     * snapshot is complete (< 200 docs); otherwise executes a direct single-document get (max 1 read)
+     * and distinguishes [StoryProgressResult.NotFound] from [StoryProgressResult.LoadError].
      */
-    override suspend fun fetchStoryProgress(userId: String, storyId: String): ReadingProgress? {
-        synchronized(cacheLock) {
-            cachedProgressByUid[userId]?.let { return it[storyId] }
+    override suspend fun fetchStoryProgressResult(userId: String, storyId: String): StoryProgressResult {
+        try {
+            requireUserId(userId)
+            require(storyId.isNotBlank()) { "storyId must not be blank" }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            return StoryProgressResult.LoadError(e.message ?: "Invalid progress request.", e)
         }
+
+        when (val lookup = progressCache.lookupStory(userId, storyId)) {
+            is CachedStoryLookup.Hit -> return StoryProgressResult.Found(lookup.progress)
+            CachedStoryLookup.CompleteMiss -> return StoryProgressResult.NotFound
+            CachedStoryLookup.RequiresRemoteLookup -> Unit
+        }
+
         val path = "users/$userId/progress/$storyId"
         return try {
-            requireUserId()
-            require(storyId.isNotBlank()) { "storyId must not be blank" }
+            requireUserId(userId)
+            progressCache.recordRemoteFallbackAttempt()
             val snap = db.collection("users").document(userId)
                 .collection("progress").document(storyId)
                 .get()
                 .await()
-            val progress = if (snap.exists()) {
-                snap.toObject(
+            if (!snap.exists()) {
+                StoryProgressResult.NotFound
+            } else {
+                val progress = snap.toObject(
                     ReadingProgress::class.java,
                     DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-                )
-            } else {
-                null
+                ) ?: return StoryProgressResult.LoadError("Malformed progress record.")
+                progressCache.upsertIfUserCached(userId, progress)
+                StoryProgressResult.Found(progress)
             }
-            if (progress != null) {
-                synchronized(cacheLock) {
-                    val map = cachedProgressByUid[userId]
-                    if (map != null) {
-                        map[storyId] = progress
-                    }
-                }
-            }
-            progress
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.GET, path)
-            null
+            StoryProgressResult.LoadError(e.message ?: "Could not load reading progress.", e)
+        }
+    }
+
+    override suspend fun fetchStoryProgress(userId: String, storyId: String): ReadingProgress? {
+        return when (val result = fetchStoryProgressResult(userId, storyId)) {
+            is StoryProgressResult.Found -> result.progress
+            StoryProgressResult.NotFound -> null
+            is StoryProgressResult.LoadError -> throw (result.cause ?: IllegalStateException(result.message))
         }
     }
 
@@ -363,6 +544,16 @@ open class UserDataRepository(
                 .collection("progress").document(storyId)
                 .set(payload)
                 .await()
+            progressCache.upsertIfUserCached(
+                activeUid,
+                ReadingProgress(
+                    storyId = storyId,
+                    currentPage = safePage,
+                    positionMs = safePosition,
+                    durationMs = safeDuration,
+                    completed = completed
+                )
+            )
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -496,6 +687,7 @@ open class UserDataRepository(
     }
 
     companion object {
-        private const val MAX_USER_SUBCOLLECTION_DOCS = 200L
+        const val MAX_USER_SUBCOLLECTION_DOCS = 200L
+        const val MAX_USER_SUBCOLLECTION_DOCS_INT = 200
     }
 }
