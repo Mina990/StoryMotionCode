@@ -13,6 +13,13 @@ enum class IntegrityCoverage {
     UNHASHED_V1_LEGACY
 }
 
+/**
+ * Normalized asset role across manifest schema versions.
+ *
+ * [PAGE_AUDIO_CLIP] applies exclusively to legacy Schema v1 (`story.json`) manifests that use
+ * per-page `audio_clip` files. Schema v2 and v3 use unified top-level `narration` only and do
+ * not define or support `page_audio_clip`.
+ */
 enum class AssetRole {
     COVER,
     NARRATION,
@@ -46,6 +53,7 @@ data class NormalizedPage(
     val primaryImagePath: String,
     val secondaryImagePath: String?,
     val swapAtMs: Long?,
+    /** Non-null only for legacy Schema v1 manifests; always null for Schema v2 and v3. */
     val audioClipPath: String?,
     val words: List<NormalizedWord>
 )
@@ -283,7 +291,7 @@ object StoryManifestCompatParser {
         return when (detectedSchema) {
             1 -> parseLegacyV1(json, fallbackCatalogStory)
             2 -> parseV2(json)
-            3 -> parseV3(json)
+            3 -> parseV3(json, rootMap)
             else -> ManifestClassification.UnsupportedSchema(
                 schemaVersion = detectedSchema,
                 reason = "Unsupported manifest schemaVersion=$detectedSchema. Supported versions: 1, 2, 3."
@@ -606,7 +614,17 @@ object StoryManifestCompatParser {
         return ManifestClassification.ValidSchemaV2(normalized)
     }
 
-    private fun parseV3(json: String): ManifestClassification {
+    private fun parseV3(json: String, rootMap: Map<String, Any?>): ManifestClassification {
+        val rawPages = rootMap["pages"] as? List<*>
+        rawPages?.forEachIndexed { idx, rawPage ->
+            val pageMap = rawPage as? Map<*, *> ?: return@forEachIndexed
+            if (pageMap.containsKey("audioClip") || pageMap.containsKey("audio_clip")) {
+                return ManifestClassification.InvalidManifest(
+                    listOf("Schema v3 page ${idx + 1} must not define per-page audioClip/audio_clip (Schema v3 uses top-level narration only).")
+                )
+            }
+        }
+
         val parsed = try {
             v3Adapter.fromJson(json)
         } catch (e: Exception) {

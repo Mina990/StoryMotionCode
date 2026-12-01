@@ -10,11 +10,13 @@ import com.storymotion.app.model.CatalogValidation
 import com.storymotion.app.model.FavoriteRecord
 import com.storymotion.app.model.ReadingProgress
 import com.storymotion.app.model.StorySummary
+import com.storymotion.app.model.UserPreferences
 import com.storymotion.app.model.UserProfile
 import com.storymotion.app.ui.library.LibraryCatalogProcessor
 import com.storymotion.app.ui.library.LibraryStoryItem
 import com.storymotion.app.ui.library.LibraryViewModel
 import com.storymotion.app.ui.library.SortOption
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -113,58 +115,65 @@ class CatalogAndLibraryProcessorTest {
     }
 
     @Test
-    fun `strict CDN allowlist permits only exact StoryMotion raw githubusercontent repo`() {
+    fun `strict CDN allowlist permits only exact StoryMotion raw githubusercontent main stories paths`() {
+        // Approved v2/v3 versioned and v1 unversioned story asset paths on main branch
         assertTrue(
             CatalogValidation.isApprovedCdnUrl(
-                "https://raw.githubusercontent.com/Mina990/storymotion-cdn/main/stories/lighthouse_signal/v002/manifest.json"
+                "https://raw.githubusercontent.com/Mina990/storymotion-cdn/main/stories/lighthouse_signal/versions/v002/manifest.json"
             )
         )
-        assertFalse(
+        assertTrue(
             CatalogValidation.isApprovedCdnUrl(
-                "https://github.com/Mina990/storymotion-cdn/raw/main/stories/lighthouse_signal/v002/manifest.json"
+                "https://raw.githubusercontent.com/Mina990/storymotion-cdn/main/stories/lighthouse_signal/story.json"
             )
         )
-        assertFalse(
-            CatalogValidation.isApprovedCdnUrl(
-                "https://raw.githubusercontent.com/OtherUser/storymotion-cdn/main/manifest.json"
-            )
+        // Rejected hosts, branches, commits, PR refs, root files, traversal & encoded bypasses
+        val rejected = listOf(
+            "https://github.com/Mina990/storymotion-cdn/raw/main/stories/lighthouse_signal/v002/manifest.json",
+            "https://raw.githubusercontent.com.evil.com/Mina990/storymotion-cdn/main/stories/s1/manifest.json",
+            "https://raw.githubusercontent.com/OtherUser/storymotion-cdn/main/stories/s1/manifest.json",
+            "https://raw.githubusercontent.com/Mina990/other-repo/main/stories/s1/manifest.json",
+            "https://raw.githubusercontent.com/Mina990/storymotion-cdn/dev/stories/s1/manifest.json",
+            "https://raw.githubusercontent.com/Mina990/storymotion-cdn/refs/pull/42/head/stories/s1/manifest.json",
+            "https://raw.githubusercontent.com/Mina990/storymotion-cdn/0123456789abcdef/stories/s1/manifest.json",
+            "https://raw.githubusercontent.com/Mina990/storymotion-cdn/main/README.md",
+            "https://raw.githubusercontent.com/Mina990/storymotion-cdn/main/stories/s1/",
+            "https://user:pass@raw.githubusercontent.com/Mina990/storymotion-cdn/main/stories/s1/manifest.json",
+            "https://raw.githubusercontent.com/Mina990/storymotion-cdn/main/stories/s1/../evil/manifest.json",
+            "https://raw.githubusercontent.com/Mina990/storymotion-cdn/main/stories/s1/%2e%2e/evil/manifest.json",
+            "https://raw.githubusercontent.com/Mina990/storymotion-cdn/main/stories/s1/%252e%252e/manifest.json",
+            "https://raw.githubusercontent.com/Mina990/storymotion-cdn/main/stories/s1/./manifest.json",
+            "https://raw.githubusercontent.com/Mina990/storymotion-cdn/main/stories//s1/manifest.json",
+            "https://raw.githubusercontent.com/Mina990/storymotion-cdn/main/stories/s1/manifest.json?token=1",
+            "https://raw.githubusercontent.com/Mina990/storymotion-cdn/main/stories/s1/manifest.json#frag",
+            "http://raw.githubusercontent.com/Mina990/storymotion-cdn/main/stories/s1/manifest.json",
+            "https://raw.githubusercontent.com:8443/Mina990/storymotion-cdn/main/stories/s1/manifest.json"
         )
-        assertFalse(
-            CatalogValidation.isApprovedCdnUrl(
-                "https://raw.githubusercontent.com/Mina990/other-repo/main/manifest.json"
-            )
-        )
-        assertFalse(
-            CatalogValidation.isApprovedCdnUrl(
-                "https://user:pass@raw.githubusercontent.com/Mina990/storymotion-cdn/main/manifest.json"
-            )
-        )
-        assertFalse(
-            CatalogValidation.isApprovedCdnUrl(
-                "https://raw.githubusercontent.com/Mina990/storymotion-cdn/main/../evil/manifest.json"
-            )
-        )
-        assertFalse(
-            CatalogValidation.isApprovedCdnUrl(
-                "https://raw.githubusercontent.com/Mina990/storymotion-cdn/main//manifest.json"
-            )
-        )
-        assertFalse(
-            CatalogValidation.isApprovedCdnUrl(
-                "http://raw.githubusercontent.com/Mina990/storymotion-cdn/main/manifest.json"
-            )
-        )
-        assertFalse(
-            CatalogValidation.isApprovedCdnUrl(
-                "https://raw.githubusercontent.com:8443/Mina990/storymotion-cdn/main/manifest.json"
-            )
-        )
+        rejected.forEach { url ->
+            assertFalse("Expected URL to be rejected: $url", CatalogValidation.isApprovedCdnUrl(url))
+        }
+
         assertFalse(
             CatalogValidation.isApprovedCdnUrl("http://127.0.0.1:8080/manifest.json", allowLocalHttpForTests = false)
         )
         assertTrue(
             CatalogValidation.isApprovedCdnUrl("http://127.0.0.1:8080/manifest.json", allowLocalHttpForTests = true)
         )
+        assertFalse(
+            CatalogValidation.isApprovedCdnUrl("http://127.0.0.1:8080/s1/%2e%2e/manifest.json", allowLocalHttpForTests = true)
+        )
+    }
+
+    @Test
+    fun `userPreferences default schema map satisfies firestore rules schema contract`() {
+        val prefsMap = UserPreferences().toMap()
+        assertEquals(setOf("autoTurn", "narrationVolume", "sfxEnabled", "textScale"), prefsMap.keys)
+        assertEquals(true, prefsMap["autoTurn"])
+        assertEquals(true, prefsMap["sfxEnabled"])
+        val vol = prefsMap["narrationVolume"] as Double
+        val scale = prefsMap["textScale"] as Double
+        assertTrue(vol in 0.0..1.0)
+        assertTrue(scale in 0.8..2.0)
     }
 
     @Test
@@ -423,6 +432,64 @@ class CatalogAndLibraryProcessorTest {
             assertFalse(vm.uiState.value.offlineInterruptedNotice)
 
             collectJob.cancel()
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun `libraryViewModel uses one-time progress snapshot without attaching live progress listener or duplicating reads on navigation`() = runTest {
+        val testDispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(testDispatcher)
+        try {
+            var liveProgressCalls = 0
+            var snapshotProgressCalls = 0
+            var favoriteListenerCalls = 0
+            val story = CatalogRecord.ValidStory(validStory("prog_story"))
+            val spyCatalog = object : StoryCatalogSource {
+                override suspend fun fetchPublishedCatalogPage(pageSize: Int, startAfterCursor: Any?): Result<CatalogPage> =
+                    Result.success(CatalogPage(listOf(story), cursor = null, hasMoreServerPages = false))
+
+                override fun observePublishedStory(storyId: String): Flow<CatalogRecord?> = flowOf(story)
+            }
+            val spyUserData = object : UserDataSource {
+                override fun observeUserProfile(userId: String): Flow<UserProfile?> = flowOf(null)
+                override fun observeFavorites(userId: String): Flow<List<FavoriteRecord>> {
+                    favoriteListenerCalls++
+                    return flowOf(emptyList())
+                }
+                override fun observeProgress(userId: String): Flow<List<ReadingProgress>> {
+                    liveProgressCalls++
+                    return flowOf(emptyList())
+                }
+                override suspend fun fetchProgressSnapshot(userId: String): List<ReadingProgress> {
+                    snapshotProgressCalls++
+                    return listOf(ReadingProgress(storyId = "prog_story", currentPage = 2L, completed = true))
+                }
+                override suspend fun fetchStoryProgress(userId: String, storyId: String): ReadingProgress? = null
+                override suspend fun toggleFavorite(storyId: String, makeFavorite: Boolean): Result<Unit> =
+                    Result.success(Unit)
+            }
+
+            val vm = LibraryViewModel(
+                currentUserId = "uid_1",
+                storyRepositoryProvider = { spyCatalog },
+                userDataRepositoryProvider = { spyUserData },
+                connectivityChecker = FakeConnectivity(true),
+                ioDispatcher = testDispatcher,
+                defaultDispatcher = testDispatcher
+            )
+
+            // Collect once (simulating initial Library screen entry), leave for >5s (simulating Settings navigation), then re-collect
+            val firstVal = vm.uiState.first { !it.isLoading }
+            assertEquals(true, firstVal.visibleCatalogStories.single().progress?.completed)
+            advanceTimeBy(6_000L)
+            val secondVal = vm.uiState.first { !it.isLoading }
+            assertEquals(true, secondVal.visibleCatalogStories.single().progress?.completed)
+
+            assertEquals("Phase 4/5 Library must never attach real-time progress listener", 0, liveProgressCalls)
+            assertEquals("Progress snapshot must execute once per session in LibraryViewModel", 1, snapshotProgressCalls)
+            assertTrue(favoriteListenerCalls >= 1)
         } finally {
             Dispatchers.resetMain()
         }

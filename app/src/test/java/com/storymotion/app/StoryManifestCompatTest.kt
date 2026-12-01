@@ -227,4 +227,66 @@ class StoryManifestCompatTest {
         val traversalRes = StoryManifestCompatParser.parseAndClassify(traversalV1)
         assertTrue(traversalRes is ManifestClassification.InvalidAssetMetadata)
     }
+
+    @Test
+    fun `schema v3 never emits PAGE_AUDIO_CLIP and rejects per-page audioClip fields`() {
+        val validV3 = """
+            {
+              "schemaVersion": 3,
+              "storyId": "moon_lantern",
+              "version": 1,
+              "title": "Moon Lantern",
+              "language": "en",
+              "totalDurationMs": 2000,
+              "narration": {
+                "file": "narration.mp3",
+                "sha256": "$shaA",
+                "sizeBytes": 5000,
+                "mimeType": "audio/mpeg",
+                "role": "narration"
+              },
+              "cover": {
+                "file": "cover.webp",
+                "sha256": "$shaB",
+                "sizeBytes": 3000,
+                "mimeType": "image/webp",
+                "role": "cover",
+                "width": 700,
+                "height": 1000
+              },
+              "pages": [
+                {
+                  "pageNumber": 1,
+                  "startTimeMs": 0,
+                  "endTimeMs": 2000,
+                  "primaryImage": {
+                    "file": "images/page_001.webp",
+                    "sha256": "$shaC",
+                    "sizeBytes": 4000,
+                    "mimeType": "image/webp",
+                    "role": "page_primary_image"
+                  },
+                  "words": [{ "text": "Sail", "startMs": 0, "endMs": 800 }]
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val valid = StoryManifestCompatParser.parseAndClassify(validV3)
+        assertTrue(valid is ManifestClassification.ValidSchemaV3)
+        val normalized = valid.normalizedOrNull!!
+        assertTrue(normalized.pages.all { it.audioClipPath == null })
+        assertFalse(normalized.requiredAssets.any { it.role == AssetRole.PAGE_AUDIO_CLIP })
+
+        val rogueAudioClip = validV3.replace(
+            "\"words\": [{ \"text\": \"Sail\", \"startMs\": 0, \"endMs\": 800 }]",
+            "\"audioClip\": \"audio/page_001.mp3\", \"words\": [{ \"text\": \"Sail\", \"startMs\": 0, \"endMs\": 800 }]"
+        )
+        val rejectedField = StoryManifestCompatParser.parseAndClassify(rogueAudioClip)
+        assertTrue(rejectedField is ManifestClassification.InvalidManifest)
+
+        val rogueRole = validV3.replace("\"role\": \"narration\"", "\"role\": \"page_audio_clip\"")
+        val rejectedRole = StoryManifestCompatParser.parseAndClassify(rogueRole)
+        assertTrue(rejectedRole is ManifestClassification.InvalidAssetMetadata)
+    }
 }

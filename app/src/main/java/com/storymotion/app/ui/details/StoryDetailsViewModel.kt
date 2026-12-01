@@ -136,17 +136,16 @@ class StoryDetailsViewModel(
             emit(false)
         }
 
-    private val progressFlow = flow {
-        emitAll(
-            userDataRepositoryProvider().observeProgress(currentUserId)
-                .map { list -> list.firstOrNull { it.storyId == storyId } }
-        )
-    }
-        .flowOn(Dispatchers.IO)
-        .catch { error ->
-            if (error is CancellationException) throw error
-            emit(null)
+    private val progressFlow = retryTrigger.flatMapLatest {
+        flow {
+            emit(userDataRepositoryProvider().fetchStoryProgress(currentUserId, storyId))
         }
+            .flowOn(Dispatchers.IO)
+            .catch { error ->
+                if (error is CancellationException) throw error
+                emit(null)
+            }
+    }
 
     private data class UserStoryMeta(
         val isFavorite: Boolean,

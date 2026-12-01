@@ -28,10 +28,14 @@
     <string name="sort_title">Title</string>
     <string name="library_section_featured">Featured Story</string>
     <string name="library_section_top_rated">Top Rated</string>
+    <string name="library_section_top_rated_loaded">Top Rated (from loaded)</string>
     <string name="library_section_recently_added">Recently Added</string>
+    <string name="library_section_recently_added_loaded">Recently Added (from loaded)</string>
     <string name="library_section_all_stories">All Stories</string>
     <string name="library_section_loaded_stories_more">Loaded Stories (%1$d+)</string>
     <string name="library_section_filtered_results">Matching Stories</string>
+    <string name="library_section_filtered_results_loaded">Matching in Loaded (%1$d)</string>
+    <string name="library_loaded_scope_notice">Showing discovery shelves, search, categories, and sort across %1$d loaded stories. Load more below to include more of the catalog.</string>
     <string name="library_loading_message">Loading published stories from StoryMotion catalog…</string>
     <string name="library_loading_more">Loading more stories…</string>
     <string name="library_load_more_error">Unable to load more stories. Already loaded stories remain available.</string>
@@ -39,6 +43,7 @@
     <string name="catalog_empty_message">No published stories are available right now. Check back soon after new editions are published.</string>
     <string name="library_filtered_empty_title">No matching stories</string>
     <string name="library_filtered_empty_body">Try clearing your search or switching category filters.</string>
+    <string name="library_filtered_empty_loaded_body">No matches found in the %1$d loaded stories. Reset filters or load more stories from the catalog.</string>
     <string name="library_reset_filters">Reset filters</string>
     <string name="library_load_more">Load more stories</string>
     <string name="library_permission_error">Unable to read catalog due to Firebase permission settings. Please sign out and sign back in.</string>

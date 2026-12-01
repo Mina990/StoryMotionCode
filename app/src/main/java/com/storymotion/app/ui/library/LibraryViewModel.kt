@@ -63,6 +63,7 @@ class LibraryViewModel(
     private val pagingMutex = Mutex()
     private val catalogEpoch = AtomicInteger(0)
     private val catalogState = MutableStateFlow(PagedCatalogState())
+    private val progressMapState = MutableStateFlow<Map<String, ReadingProgress>>(emptyMap())
     private val offlineInterruptedNotice = MutableStateFlow(false)
 
     private val rawSearchQuery = MutableStateFlow("")
@@ -75,6 +76,7 @@ class LibraryViewModel(
 
     init {
         loadInitialPage()
+        loadProgressSnapshotOnce()
     }
 
     private val favoritesFlow = flow {
@@ -90,18 +92,20 @@ class LibraryViewModel(
             emit(emptyMap())
         }
 
-    private val progressFlow = flow {
-        emitAll(
-            userDataRepositoryProvider().observeProgress(currentUserId)
-                .map { list -> list.associateBy(ReadingProgress::storyId) }
-        )
-    }
-        .flowOn(ioDispatcher)
-        .catch { error ->
-            if (error is CancellationException) throw error
-            logWarning("Progress listener degraded", error)
-            emit(emptyMap())
+    private fun loadProgressSnapshotOnce() {
+        viewModelScope.launch {
+            runCatching {
+                withContext(ioDispatcher) {
+                    userDataRepositoryProvider().fetchProgressSnapshot(currentUserId)
+                }
+            }.onSuccess { list ->
+                progressMapState.value = list.associateBy(ReadingProgress::storyId)
+            }.onFailure { error ->
+                if (error is CancellationException) throw error
+                logWarning("One-time progress snapshot degraded", error)
+            }
         }
+    }
 
     private val filterInputsFlow = combine(
         debouncedSearchQuery,
@@ -124,7 +128,7 @@ class LibraryViewModel(
     val uiState: StateFlow<LibraryUiState> = combine(
         catalogState,
         favoritesFlow,
-        progressFlow,
+        progressMapState,
         statusInputsFlow,
         filterInputsFlow
     ) { paged, favorites, progressMap, statusPair, filters ->

@@ -13,6 +13,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -196,6 +197,17 @@ fun StoryMotionApp() {
                 else -> {
                     val user = currentUser!!
                     key(user.uid) {
+                        val appContext = context.applicationContext
+                        val sharedStoryRepository = remember(user.uid, appContext) {
+                            StoryRepository(appContext)
+                        }
+                        val sharedUserDataRepository = remember(user.uid, appContext) {
+                            UserDataRepository(appContext)
+                        }
+                        DisposableEffect(user.uid, sharedUserDataRepository) {
+                            onDispose { sharedUserDataRepository.close() }
+                        }
+
                         val navController = rememberNavController()
                         val libraryListState = rememberLazyListState()
 
@@ -203,13 +215,10 @@ fun StoryMotionApp() {
                             key = "library_${user.uid}",
                             factory = viewModelFactory {
                                 initializer {
-                                    val app = checkNotNull(this[APPLICATION_KEY])
-                                    val databaseId = app.getString(R.string.firestore_database_id)
-                                    val lazyDb by lazy { FirebaseFirestore.getInstance(databaseId) }
                                     LibraryViewModel(
                                         currentUserId = user.uid,
-                                        storyRepositoryProvider = { StoryRepository(lazyDb, Firebase.auth) },
-                                        userDataRepositoryProvider = { UserDataRepository(lazyDb, Firebase.auth) },
+                                        storyRepositoryProvider = { sharedStoryRepository },
+                                        userDataRepositoryProvider = { sharedUserDataRepository },
                                         connectivityChecker = connectivityObserver
                                     )
                                 }
@@ -246,14 +255,11 @@ fun StoryMotionApp() {
                                     key = "details_${user.uid}_$storyId",
                                     factory = viewModelFactory {
                                         initializer {
-                                            val app = checkNotNull(this[APPLICATION_KEY])
-                                            val databaseId = app.getString(R.string.firestore_database_id)
-                                            val lazyDb by lazy { FirebaseFirestore.getInstance(databaseId) }
                                             StoryDetailsViewModel(
                                                 storyId = storyId,
                                                 currentUserId = user.uid,
-                                                storyRepositoryProvider = { StoryRepository(lazyDb, Firebase.auth) },
-                                                userDataRepositoryProvider = { UserDataRepository(lazyDb, Firebase.auth) },
+                                                storyRepositoryProvider = { sharedStoryRepository },
+                                                userDataRepositoryProvider = { sharedUserDataRepository },
                                                 storySessionManager = sessionManager,
                                                 connectivityChecker = connectivityObserver
                                             )
@@ -296,16 +302,13 @@ fun StoryMotionApp() {
                                     key = "settings_${user.uid}",
                                     factory = viewModelFactory {
                                         initializer {
-                                            val app = checkNotNull(this[APPLICATION_KEY])
-                                            val databaseId = app.getString(R.string.firestore_database_id)
-                                            val lazyDb by lazy { FirebaseFirestore.getInstance(databaseId) }
                                             SettingsViewModel(
                                                 currentUserId = user.uid,
                                                 fallbackName = user.displayName.orEmpty(),
                                                 fallbackEmail = user.email.orEmpty(),
                                                 fallbackPhotoUrl = user.photoUrl?.toString(),
                                                 authRepository = AuthRepository { Firebase.auth },
-                                                userDataRepositoryProvider = { UserDataRepository(lazyDb, Firebase.auth) },
+                                                userDataRepositoryProvider = { sharedUserDataRepository },
                                                 preferencesDataStore = preferencesDataStore,
                                                 storySessionManager = sessionManager
                                             )

@@ -1,5 +1,6 @@
 package com.storymotion.app
 
+import com.storymotion.app.data.remote.CoilImageLoaderProvider
 import com.storymotion.app.data.remote.NetworkConnectivityChecker
 import com.storymotion.app.data.session.SessionPreparationError
 import com.storymotion.app.data.session.SessionPreparationState
@@ -425,6 +426,21 @@ class StorySessionManagerTest {
         manager.startOrAttachPreparation(assetRedir, "uid_1")
         val st2 = awaitTerminalOrReady(manager, "moon_asset_redir")
         assertTrue((st2 as? SessionPreparationState.Error)?.error is SessionPreparationError.InvalidManifestUrl)
+
+        val branchRedir = registerValidV3Bundle("/branch_redir", storyId = "moon_branch_redir")
+        routes["/branch_redir/manifest.json"] = RoutePayload(
+            status = 302,
+            bytes = ByteArray(0),
+            headers = mapOf("Location" to "https://raw.githubusercontent.com/Mina990/storymotion-cdn/dev/stories/moon_branch_redir/manifest.json")
+        )
+        manager.startOrAttachPreparation(branchRedir, "uid_1")
+        val st3 = awaitTerminalOrReady(manager, "moon_branch_redir")
+        assertTrue((st3 as? SessionPreparationState.Error)?.error is SessionPreparationError.InvalidManifestUrl)
+
+        val coilClient = CoilImageLoaderProvider.createNoDiskCacheOkHttpClient()
+        assertFalse(coilClient.followRedirects)
+        assertFalse(coilClient.followSslRedirects)
+        assertNull(coilClient.cache)
         assertEquals(0, sessionsDir.listFiles()?.size ?: 0)
     }
 

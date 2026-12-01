@@ -168,6 +168,17 @@ fun LibraryScreen(
                     }
                 }
 
+                if (!uiState.isLoading && uiState.error == null && uiState.hasMoreServerPages && uiState.totalCatalogCount > 0) {
+                    item(key = "loaded_scope_notice") {
+                        Text(
+                            text = stringResource(R.string.library_loaded_scope_notice, uiState.totalCatalogCount),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.testTag("library_loaded_scope_notice")
+                        )
+                    }
+                }
+
                 when {
                     uiState.isLoading -> {
                         item(key = "loading_state") {
@@ -203,7 +214,15 @@ fun LibraryScreen(
 
                             if (uiState.topRatedStories.isNotEmpty()) {
                                 item(key = "section_top_rated_header") {
-                                    SectionHeader(title = stringResource(R.string.library_section_top_rated))
+                                    SectionHeader(
+                                        title = stringResource(
+                                            if (uiState.hasMoreServerPages) {
+                                                R.string.library_section_top_rated_loaded
+                                            } else {
+                                                R.string.library_section_top_rated
+                                            }
+                                        )
+                                    )
                                 }
                                 item(key = "section_top_rated_shelf") {
                                     HorizontalDiscoveryShelf(
@@ -216,7 +235,15 @@ fun LibraryScreen(
 
                             if (uiState.recentlyAddedStories.isNotEmpty()) {
                                 item(key = "section_recent_header") {
-                                    SectionHeader(title = stringResource(R.string.library_section_recently_added))
+                                    SectionHeader(
+                                        title = stringResource(
+                                            if (uiState.hasMoreServerPages) {
+                                                R.string.library_section_recently_added_loaded
+                                            } else {
+                                                R.string.library_section_recently_added
+                                            }
+                                        )
+                                    )
                                 }
                                 item(key = "section_recent_shelf") {
                                     HorizontalDiscoveryShelf(
@@ -230,6 +257,8 @@ fun LibraryScreen(
 
                         item(key = "section_catalog_header") {
                             val headerTitle = when {
+                                uiState.isFilteringActive && uiState.hasMoreServerPages ->
+                                    stringResource(R.string.library_section_filtered_results_loaded, uiState.totalFilteredCount)
                                 uiState.isFilteringActive ->
                                     "${stringResource(R.string.library_section_filtered_results)} (${uiState.totalFilteredCount})"
                                 uiState.hasMoreServerPages ->
@@ -242,7 +271,12 @@ fun LibraryScreen(
 
                         if (uiState.visibleCatalogStories.isEmpty()) {
                             item(key = "filtered_empty_state") {
-                                FilteredEmptyCard(onReset = viewModel::resetFilters)
+                                FilteredEmptyCard(
+                                    loadedCount = uiState.totalCatalogCount,
+                                    hasMoreServerPages = uiState.hasMoreServerPages,
+                                    onReset = viewModel::resetFilters,
+                                    onLoadMore = viewModel::loadMore
+                                )
                             }
                         } else {
                             val chunked = uiState.visibleCatalogStories.chunked(columnCount)
@@ -779,7 +813,12 @@ private fun EmptyCatalogCard() {
 }
 
 @Composable
-private fun FilteredEmptyCard(onReset: () -> Unit) {
+private fun FilteredEmptyCard(
+    loadedCount: Int,
+    hasMoreServerPages: Boolean,
+    onReset: () -> Unit,
+    onLoadMore: () -> Unit
+) {
     Card(
         colors = CardDefaults.cardColors(containerColor = CardSurface),
         border = BorderStroke(1.dp, SubtleBorder),
@@ -799,22 +838,45 @@ private fun FilteredEmptyCard(onReset: () -> Unit) {
                 color = MaterialTheme.colorScheme.onSurface
             )
             Text(
-                text = stringResource(R.string.library_filtered_empty_body),
+                text = if (hasMoreServerPages) {
+                    stringResource(R.string.library_filtered_empty_loaded_body, loadedCount)
+                } else {
+                    stringResource(R.string.library_filtered_empty_body)
+                },
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             Spacer(modifier = Modifier.height(4.dp))
-            Button(
-                onClick = onReset,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = RoyalGold,
-                    contentColor = MaterialTheme.colorScheme.onPrimary
-                ),
-                modifier = Modifier
-                    .height(48.dp)
-                    .testTag("reset_filters_button")
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(stringResource(R.string.library_reset_filters))
+                Button(
+                    onClick = onReset,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = RoyalGold,
+                        contentColor = MaterialTheme.colorScheme.onPrimary
+                    ),
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("reset_filters_button")
+                ) {
+                    Text(stringResource(R.string.library_reset_filters))
+                }
+                if (hasMoreServerPages) {
+                    OutlinedButton(
+                        onClick = onLoadMore,
+                        border = BorderStroke(1.dp, SubtleBorder),
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("filtered_empty_load_more_button")
+                    ) {
+                        Text(
+                            text = stringResource(R.string.library_load_more),
+                            color = RoyalGold
+                        )
+                    }
+                }
             }
         }
     }

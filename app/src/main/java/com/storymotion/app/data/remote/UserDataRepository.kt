@@ -17,19 +17,32 @@ import com.storymotion.app.model.UserPreferences
 import com.storymotion.app.model.UserProfile
 import com.storymotion.app.model.UserRating
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
+import java.util.concurrent.ConcurrentHashMap
 
 interface UserDataSource {
     fun observeUserProfile(userId: String): Flow<UserProfile?>
     fun observeFavorites(userId: String): Flow<List<FavoriteRecord>>
     fun observeProgress(userId: String): Flow<List<ReadingProgress>>
+    suspend fun fetchProgressSnapshot(userId: String): List<ReadingProgress> =
+        observeProgress(userId).first()
+    suspend fun fetchStoryProgress(userId: String, storyId: String): ReadingProgress? =
+        observeProgress(userId).first().firstOrNull { it.storyId == storyId }
     suspend fun toggleFavorite(storyId: String, makeFavorite: Boolean): Result<Unit>
 }
 
@@ -44,6 +57,22 @@ open class UserDataRepository(
     )
 
     private val profileInitMutex = Mutex()
+    private val cacheLock = Any()
+    private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val sharedProfileResults = mutableMapOf<String, SharedFlow<Result<UserProfile?>>>()
+    private val sharedFavoriteResults = mutableMapOf<String, SharedFlow<Result<List<FavoriteRecord>>>>()
+    private val cachedProgressByUid = mutableMapOf<String, MutableMap<String, ReadingProgress>>()
+    private val progressFetchMutexByUid = ConcurrentHashMap<String, Mutex>()
+
+    fun close() {
+        repoScope.cancel()
+        synchronized(cacheLock) {
+            sharedProfileResults.clear()
+            sharedFavoriteResults.clear()
+            cachedProgressByUid.clear()
+        }
+        progressFetchMutexByUid.clear()
+    }
 
     private fun requireUserId(): String {
         return auth.currentUser?.uid
@@ -107,46 +136,152 @@ open class UserDataRepository(
         }
     }
 
-    override fun observeUserProfile(userId: String): Flow<UserProfile?> = flow {
-        val path = "users/$userId"
-        emitAll(
-            db.collection("users").document(userId)
-                .snapshots()
-                .map { snapshot ->
-                    snapshot.toObject(
-                        UserProfile::class.java,
-                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+    override fun observeUserProfile(userId: String): Flow<UserProfile?> =
+        getOrCreateSharedProfileFlow(userId).map { it.getOrThrow() }
+
+    private fun getOrCreateSharedProfileFlow(userId: String): SharedFlow<Result<UserProfile?>> =
+        synchronized(cacheLock) {
+            sharedProfileResults.getOrPut(userId) {
+                val path = "users/$userId"
+                db.collection("users").document(userId)
+                    .snapshots()
+                    .map { snapshot ->
+                        Result.success(
+                            snapshot.toObject(
+                                UserProfile::class.java,
+                                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                            )
+                        )
+                    }
+                    .catch { error ->
+                        unwrapAndLog(error, OperationType.GET, path, userId)
+                        emit(Result.failure(error))
+                    }
+                    .shareIn(
+                        scope = repoScope,
+                        started = SharingStarted.WhileSubscribed(stopTimeoutMillis = 5_000L, replayExpirationMillis = 0L),
+                        replay = 1
                     )
+            }
+        }
+
+    override fun observeFavorites(userId: String): Flow<List<FavoriteRecord>> =
+        getOrCreateSharedFavoritesFlow(userId).map { it.getOrThrow() }
+
+    private fun getOrCreateSharedFavoritesFlow(userId: String): SharedFlow<Result<List<FavoriteRecord>>> =
+        synchronized(cacheLock) {
+            sharedFavoriteResults.getOrPut(userId) {
+                val path = "users/$userId/favorites"
+                db.collection("users").document(userId).collection("favorites")
+                    .limit(MAX_USER_SUBCOLLECTION_DOCS)
+                    .snapshots()
+                    .map { snapshot ->
+                        Result.success(
+                            snapshot.toObjects(
+                                FavoriteRecord::class.java,
+                                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                            )
+                        )
+                    }
+                    .catch { error ->
+                        unwrapAndLog(error, OperationType.LIST, path, userId)
+                        emit(Result.failure(error))
+                    }
+                    .shareIn(
+                        scope = repoScope,
+                        started = SharingStarted.WhileSubscribed(stopTimeoutMillis = 5_000L, replayExpirationMillis = 0L),
+                        replay = 1
+                    )
+            }
+        }
+
+    /**
+     * One-time bounded session snapshot read for Phase 4/5 read-only Library progress indicators.
+     * Avoids keeping an active real-time progress listener open while Phase 6 reading writes are deferred.
+     */
+    override suspend fun fetchProgressSnapshot(userId: String): List<ReadingProgress> {
+        synchronized(cacheLock) {
+            cachedProgressByUid[userId]?.let { return it.values.toList() }
+        }
+        val mutex = progressFetchMutexByUid.computeIfAbsent(userId) { Mutex() }
+        return mutex.withLock {
+            synchronized(cacheLock) {
+                cachedProgressByUid[userId]?.let { return@withLock it.values.toList() }
+            }
+            val path = "users/$userId/progress"
+            try {
+                requireUserId()
+                val snapshot = db.collection("users").document(userId)
+                    .collection("progress")
+                    .limit(MAX_USER_SUBCOLLECTION_DOCS)
+                    .get()
+                    .await()
+                val list = snapshot.toObjects(
+                    ReadingProgress::class.java,
+                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                )
+                synchronized(cacheLock) {
+                    val map = linkedMapOf<String, ReadingProgress>()
+                    list.forEach { map[it.storyId] = it }
+                    cachedProgressByUid[userId] = map
                 }
-                .catch { error ->
-                    unwrapAndLog(error, OperationType.GET, path, userId)
-                    throw error
-                }
-        )
+                list
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                handleFirestoreError(e, OperationType.LIST, path)
+                emptyList()
+            }
+        }
     }
 
-    override fun observeFavorites(userId: String): Flow<List<FavoriteRecord>> = flow {
-        val path = "users/$userId/favorites"
-        emitAll(
-            db.collection("users").document(userId).collection("favorites")
-                .snapshots()
-                .map { snapshot ->
-                    snapshot.toObjects(
-                        FavoriteRecord::class.java,
-                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-                    )
+    /**
+     * Single-story progress lookup: serves from session memory cache when available (0 Firestore reads),
+     * or executes a direct single-document get (max 1 read) rather than listing the whole progress collection.
+     */
+    override suspend fun fetchStoryProgress(userId: String, storyId: String): ReadingProgress? {
+        synchronized(cacheLock) {
+            cachedProgressByUid[userId]?.let { return it[storyId] }
+        }
+        val path = "users/$userId/progress/$storyId"
+        return try {
+            requireUserId()
+            require(storyId.isNotBlank()) { "storyId must not be blank" }
+            val snap = db.collection("users").document(userId)
+                .collection("progress").document(storyId)
+                .get()
+                .await()
+            val progress = if (snap.exists()) {
+                snap.toObject(
+                    ReadingProgress::class.java,
+                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                )
+            } else {
+                null
+            }
+            if (progress != null) {
+                synchronized(cacheLock) {
+                    val map = cachedProgressByUid[userId]
+                    if (map != null) {
+                        map[storyId] = progress
+                    }
                 }
-                .catch { error ->
-                    unwrapAndLog(error, OperationType.LIST, path, userId)
-                    throw error
-                }
-        )
+            }
+            progress
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, path)
+            null
+        }
     }
 
+    // Reserved for Phase 6 live reader progress tracking.
     override fun observeProgress(userId: String): Flow<List<ReadingProgress>> = flow {
         val path = "users/$userId/progress"
         emitAll(
             db.collection("users").document(userId).collection("progress")
+                .limit(MAX_USER_SUBCOLLECTION_DOCS)
                 .snapshots()
                 .map { snapshot ->
                     snapshot.toObjects(
@@ -165,6 +300,7 @@ open class UserDataRepository(
         val path = "users/$userId/ratings"
         emitAll(
             db.collection("users").document(userId).collection("ratings")
+                .limit(MAX_USER_SUBCOLLECTION_DOCS)
                 .snapshots()
                 .map { snapshot ->
                     snapshot.toObjects(
@@ -357,5 +493,9 @@ open class UserDataRepository(
         if (exceptionToLog != null && auth.currentUser?.uid == expectedUid) {
             handleFirestoreError(exceptionToLog, operationType, path)
         }
+    }
+
+    companion object {
+        private const val MAX_USER_SUBCOLLECTION_DOCS = 200L
     }
 }

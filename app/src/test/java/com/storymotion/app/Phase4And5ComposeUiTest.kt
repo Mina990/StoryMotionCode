@@ -830,4 +830,106 @@ class Phase4And5ComposeUiTest {
         assertEquals(LayoutDirection.Rtl, capturedDirection)
         composeRule.onNodeWithText("قمر البحر").assertIsDisplayed()
     }
+
+    @Test
+    fun `storyDetails uses single-story progress lookup instead of full progress collection listener`() {
+        val sessionsDir = tempFolder.newFolder("details_single_prog")
+        val connectivity = FakeConnectivity(true)
+        val manager = StorySessionManager(
+            sessionsRootDir = sessionsDir,
+            legacyFilesRootDir = null,
+            okHttpClient = OkHttpClient(),
+            connectivityChecker = connectivity,
+            availableBytesProvider = { 512L * 1024L * 1024L },
+            allowLocalHttpForTests = true
+        )
+        val story = registerV3Story("/single_prog", "single_prog", "Lantern Bay", "Mystery")
+        val catalog = FakeStoryCatalog(listOf(story))
+        var observeProgressCalls = 0
+        var fetchStoryProgressCalls = 0
+        val spyUserData = object : UserDataSource {
+            override fun observeUserProfile(userId: String): Flow<UserProfile?> = flowOf(null)
+            override fun observeFavorites(userId: String): Flow<List<FavoriteRecord>> = flowOf(emptyList())
+            override fun observeProgress(userId: String): Flow<List<ReadingProgress>> {
+                observeProgressCalls++
+                return flowOf(emptyList())
+            }
+            override suspend fun fetchStoryProgress(userId: String, storyId: String): ReadingProgress? {
+                fetchStoryProgressCalls++
+                return ReadingProgress(storyId = storyId, currentPage = 1L, positionMs = 1500L, durationMs = 3000L, completed = false)
+            }
+            override suspend fun toggleFavorite(storyId: String, makeFavorite: Boolean): Result<Unit> = Result.success(Unit)
+        }
+
+        val vm = StoryDetailsViewModel(
+            storyId = "single_prog",
+            currentUserId = "uid_1",
+            storyRepositoryProvider = { catalog },
+            userDataRepositoryProvider = { spyUserData },
+            storySessionManager = manager,
+            connectivityChecker = connectivity
+        )
+        composeRule.setContent {
+            StoryMotionTheme {
+                StoryDetailsScreen(viewModel = vm, onBack = {}, onEnterReaderGate = {})
+            }
+        }
+        composeRule.waitUntil(5000L) {
+            composeRule.onAllNodesWithTag("start_reading_button").fetchSemanticsNodes().isNotEmpty()
+        }
+        assertEquals(0, observeProgressCalls)
+        assertTrue(fetchStoryProgressCalls >= 1)
+    }
+
+    @Test
+    fun `libraryScreen shows loaded scope disclosure when more pages exist and allows loadMore from filtered empty state`() {
+        val page1 = registerV3Story("/p1_s1", "p1_s1", "Sunrise Trail", "Adventure")
+        val page2 = registerV3Story("/p2_s2", "p2_s2", "Moonlit Owl", "Mystery")
+        val pagedCatalog = object : StoryCatalogSource {
+            override suspend fun fetchPublishedCatalogPage(pageSize: Int, startAfterCursor: Any?): Result<CatalogPage> =
+                if (startAfterCursor == null) {
+                    Result.success(CatalogPage(listOf(CatalogRecord.ValidStory(page1)), cursor = "p1", hasMoreServerPages = true))
+                } else {
+                    Result.success(CatalogPage(listOf(CatalogRecord.ValidStory(page2)), cursor = "p2", hasMoreServerPages = false))
+                }
+
+            override fun observePublishedStory(storyId: String): Flow<CatalogRecord?> = flowOf(null)
+        }
+        val vm = LibraryViewModel(
+            currentUserId = "uid_1",
+            storyRepositoryProvider = { pagedCatalog },
+            userDataRepositoryProvider = { FakeUserData() },
+            connectivityChecker = FakeConnectivity(true),
+            pageSize = 1
+        )
+
+        composeRule.setContent {
+            StoryMotionTheme {
+                LibraryScreen(
+                    viewModel = vm,
+                    listState = rememberLazyListState(),
+                    onStoryClick = {},
+                    onOpenSettings = {}
+                )
+            }
+        }
+
+        composeRule.waitUntil(5000L) {
+            composeRule.onAllNodesWithTag("library_loaded_scope_notice").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag("library_loaded_scope_notice").assertIsDisplayed()
+
+        // Search for page2 story before page 2 is loaded -> shows Load More button directly inside empty filter state
+        composeRule.onNodeWithTag("library_search_input").performTextInput("Moonlit")
+        composeRule.waitUntil(5000L) {
+            composeRule.onAllNodesWithTag("filtered_empty_load_more_button").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag("filtered_empty_load_more_button").performScrollTo().performClick()
+
+        composeRule.waitUntil(5000L) {
+            composeRule.onAllNodesWithTag("story_card_p2_s2").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag("story_card_p2_s2").assertIsDisplayed()
+        assertEquals(0, composeRule.onAllNodesWithTag("library_loaded_scope_notice").fetchSemanticsNodes().size)
+    }
 }

@@ -28,10 +28,14 @@
     <string name="sort_title">العنوان</string>
     <string name="library_section_featured">قصة مميزة</string>
     <string name="library_section_top_rated">الأعلى تقييماً</string>
+    <string name="library_section_top_rated_loaded">الأعلى تقييماً (من المحمّلة)</string>
     <string name="library_section_recently_added">المضافة حديثاً</string>
+    <string name="library_section_recently_added_loaded">المضافة حديثاً (من المحمّلة)</string>
     <string name="library_section_all_stories">جميع القصص</string>
     <string name="library_section_loaded_stories_more">القصص المحمّلة (%1$d+)</string>
     <string name="library_section_filtered_results">نتائج التصفية</string>
+    <string name="library_section_filtered_results_loaded">نتائج التصفية في المحمّلة (%1$d)</string>
+    <string name="library_loaded_scope_notice">تعرض قوائم الاكتشاف والبحث والتصنيفات والترتيب نطاق %1$d قصة محمّلة حالياً. حمّل المزيد بالأسفل لشمول بقية الكتالوج.</string>
     <string name="library_loading_message">جارٍ تحميل القصص المنشورة من كتالوج StoryMotion…</string>
     <string name="library_loading_more">جارٍ تحميل المزيد من القصص…</string>
     <string name="library_load_more_error">تعذر تحميل المزيد من القصص. القصص المحمّلة ما زالت متاحة.</string>
@@ -39,6 +43,7 @@
     <string name="catalog_empty_message">لا تتوفر قصص منشورة حالياً. يرجى المحاولة لاحقاً بعد نشر إصدارات جديدة.</string>
     <string name="library_filtered_empty_title">لا توجد قصص مطابقة</string>
     <string name="library_filtered_empty_body">جرّب مسح نص البحث أو تغيير التصنيف المحدد.</string>
+    <string name="library_filtered_empty_loaded_body">لا توجد نتائج مطابقة في %1$d قصة محمّلة حالياً. أعد ضبط الفلاتر أو حمّل المزيد من الكتالوج.</string>
     <string name="library_reset_filters">إعادة ضبط الفلاتر</string>
     <string name="library_load_more">تحميل المزيد من القصص</string>
     <string name="library_permission_error">تعذر قراءة الكتالوج بسبب صلاحيات Firebase. يرجى تسجيل الخروج وإعادة الدخول.</string>

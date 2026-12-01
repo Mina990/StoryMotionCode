@@ -65,13 +65,13 @@ object CatalogValidation {
         if (!isApprovedCdnUrl(summary.coverUrl, allowLocalHttpForTests)) {
             return CatalogRecord.InvalidRecord(
                 id,
-                "coverUrl must target approved StoryMotion CDN (raw.githubusercontent.com/Mina990/storymotion-cdn/)."
+                "coverUrl must target approved StoryMotion CDN (raw.githubusercontent.com/Mina990/storymotion-cdn/main/stories/)."
             )
         }
         if (!isApprovedCdnUrl(summary.manifestUrl, allowLocalHttpForTests)) {
             return CatalogRecord.InvalidRecord(
                 id,
-                "manifestUrl must target approved StoryMotion CDN (raw.githubusercontent.com/Mina990/storymotion-cdn/)."
+                "manifestUrl must target approved StoryMotion CDN (raw.githubusercontent.com/Mina990/storymotion-cdn/main/stories/)."
             )
         }
         if (summary.version < 1L) {
@@ -92,7 +92,12 @@ object CatalogValidation {
     }
 
     const val APPROVED_CDN_HOST = "raw.githubusercontent.com"
-    const val APPROVED_CDN_PATH_PREFIX = "/Mina990/storymotion-cdn/"
+    const val APPROVED_CDN_OWNER = "Mina990"
+    const val APPROVED_CDN_REPO = "storymotion-cdn"
+    const val APPROVED_CDN_BRANCH = "main"
+    const val APPROVED_CDN_STORIES_DIR = "stories"
+    const val APPROVED_CDN_PATH_PREFIX = "/$APPROVED_CDN_OWNER/$APPROVED_CDN_REPO/$APPROVED_CDN_BRANCH/$APPROVED_CDN_STORIES_DIR/"
+    private val SAFE_URL_SEGMENT_REGEX = Regex("^[a-zA-Z0-9._-]+$")
 
     fun isValidHttpsUrl(url: String, allowLocalHttpForTests: Boolean = false): Boolean =
         isApprovedCdnUrl(url, allowLocalHttpForTests)
@@ -100,7 +105,11 @@ object CatalogValidation {
     fun isApprovedCdnUrl(url: String, allowLocalHttpForTests: Boolean = false): Boolean {
         val trimmed = url.trim()
         if (trimmed.length < 8 || trimmed.length > MAX_HTTPS_URL_LENGTH) return false
-        if (trimmed.contains("..") || trimmed.contains("\\") || trimmed.any { it.isWhitespace() || it.isISOControl() }) {
+        if (trimmed.contains("..") ||
+            trimmed.contains("\\") ||
+            trimmed.contains('%') ||
+            trimmed.any { it.isWhitespace() || it.isISOControl() }
+        ) {
             return false
         }
         val uri = try {
@@ -108,18 +117,29 @@ object CatalogValidation {
         } catch (_: Exception) {
             return false
         }
-        if (uri.rawUserInfo != null) return false
+        if (uri.rawUserInfo != null || uri.rawQuery != null || uri.rawFragment != null) return false
         val scheme = uri.scheme?.lowercase(java.util.Locale.US) ?: return false
         val host = uri.host?.lowercase(java.util.Locale.US) ?: return false
         val path = uri.rawPath ?: return false
-        if (path.contains("..") || path.contains("//")) return false
+        if (!path.startsWith("/") || path.endsWith("/") || path.contains("..") || path.contains("//") || path.contains('%')) {
+            return false
+        }
+        val segments = path.removePrefix("/").split("/")
+        if (segments.isEmpty() || segments.any { it.isEmpty() || it == "." || it == ".." || !SAFE_URL_SEGMENT_REGEX.matches(it) }) {
+            return false
+        }
 
         if (allowLocalHttpForTests && scheme == "http" && (host == "127.0.0.1" || host == "localhost")) {
-            return path.startsWith("/")
+            return true
         }
         if (scheme != "https") return false
         if (host != APPROVED_CDN_HOST) return false
         if (uri.port != -1 && uri.port != 443) return false
-        return path.startsWith(APPROVED_CDN_PATH_PREFIX) && path.length > APPROVED_CDN_PATH_PREFIX.length
+        if (!path.startsWith(APPROVED_CDN_PATH_PREFIX)) return false
+        return segments.size >= 6 &&
+            segments[0] == APPROVED_CDN_OWNER &&
+            segments[1] == APPROVED_CDN_REPO &&
+            segments[2] == APPROVED_CDN_BRANCH &&
+            segments[3] == APPROVED_CDN_STORIES_DIR
     }
 }
