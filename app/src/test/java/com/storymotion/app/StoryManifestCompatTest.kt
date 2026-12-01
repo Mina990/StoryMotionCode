@@ -163,7 +163,7 @@ class StoryManifestCompatTest {
               ],
               "sfxEvents": [
                 {
-                  "eventId": "evt_wave",
+                  "eventId": "evt_WaveChime",
                   "id": "wave",
                   "file": "sfx/wave.wav",
                   "sha256": "$shaD",

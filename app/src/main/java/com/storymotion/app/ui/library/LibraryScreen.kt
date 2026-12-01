@@ -267,50 +267,52 @@ fun LibraryScreen(
                                 }
                             }
                         }
+                    }
+                }
 
-                        if (uiState.isLoadingMore) {
-                            item(key = "load_more_loading") {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(vertical = 8.dp)
-                                        .testTag("library_loading_more_indicator"),
-                                    horizontalArrangement = Arrangement.Center,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    CircularProgressIndicator(
-                                        color = RoyalGold,
-                                        strokeWidth = 2.dp,
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(10.dp))
-                                    Text(
-                                        text = stringResource(R.string.library_loading_more),
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
+                if (!uiState.isLoading && uiState.error == null) {
+                    if (uiState.isLoadingMore) {
+                        item(key = "load_more_loading") {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 8.dp)
+                                    .testTag("library_loading_more_indicator"),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                CircularProgressIndicator(
+                                    color = RoyalGold,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Text(
+                                    text = stringResource(R.string.library_loading_more),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
                             }
-                        } else if (uiState.loadMoreError != null) {
-                            item(key = "load_more_error") {
-                                LoadMoreErrorCard(onRetry = viewModel::retryLoadMore)
-                            }
-                        } else if (uiState.hasMoreServerPages) {
-                            item(key = "load_more_button") {
-                                OutlinedButton(
-                                    onClick = viewModel::loadMore,
-                                    border = BorderStroke(1.dp, SubtleBorder),
-                                    shape = RoundedCornerShape(14.dp),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(48.dp)
-                                        .testTag("load_more_stories_button")
-                                ) {
-                                    Text(
-                                        text = stringResource(R.string.library_load_more),
-                                        color = RoyalGold
-                                    )
-                                }
+                        }
+                    } else if (uiState.loadMoreError != null) {
+                        item(key = "load_more_error") {
+                            LoadMoreErrorCard(onRetry = viewModel::retryLoadMore)
+                        }
+                    } else if (uiState.hasMoreServerPages) {
+                        item(key = "load_more_button") {
+                            OutlinedButton(
+                                onClick = viewModel::loadMore,
+                                border = BorderStroke(1.dp, SubtleBorder),
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("load_more_stories_button")
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.library_load_more),
+                                    color = RoyalGold
+                                )
                             }
                         }
                     }

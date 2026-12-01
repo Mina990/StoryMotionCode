@@ -232,6 +232,7 @@ object StoryManifestCompatParser {
 
     private val SLUG_REGEX = Regex("^[a-z0-9]+(?:_[a-z0-9]+)*$")
     private val SFX_ID_REGEX = Regex("^[a-z0-9_\\-]+$")
+    private val EVENT_ID_REGEX = Regex("^[a-zA-Z0-9_\\-]+$")
     private val SHA256_REGEX = Regex("^[a-f0-9]{64}$")
     private val SAFE_REL_PATH_REGEX = Regex("^(?!\\/)(?!.*\\.\\.)[a-zA-Z0-9_\\-/]+\\.[a-zA-Z0-9]+$")
     private val AUDIO_EXT_REGEX = Regex(".*\\.(mp3|m4a|ogg|aac)$", RegexOption.IGNORE_CASE)
@@ -838,7 +839,7 @@ object StoryManifestCompatParser {
         parsed.sfxEvents?.let { events ->
             val seenIds = wordEventIds.toMutableSet()
             events.forEachIndexed { eIdx, evt ->
-                if (evt.eventId.isBlank() || evt.eventId.length > 96 || !SFX_ID_REGEX.matches(evt.eventId)) {
+                if (evt.eventId.isBlank() || evt.eventId.length > 96 || !EVENT_ID_REGEX.matches(evt.eventId)) {
                     manifestErrors += "sfxEvents[$eIdx] invalid eventId"
                 } else if (evt.eventId in wordEventIds) {
                     manifestErrors += "sfxEvents[$eIdx] collides with word-anchored SFX eventId"

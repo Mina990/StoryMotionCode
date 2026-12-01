@@ -130,7 +130,7 @@ class SettingsViewModel(
         if (isSigningOut.value) return
         isSigningOut.value = true
         viewModelScope.launch {
-            storySessionManager.onSignOutCleanup()
+            storySessionManager.onSignOutCleanup(currentUserId)
             preferencesDataStore.clear()
             authRepository.signOut(context)
             isSigningOut.value = false

@@ -39,7 +39,8 @@ class LibraryViewModel(
     private val userDataRepositoryProvider: () -> UserDataSource,
     connectivityChecker: NetworkConnectivityChecker,
     private val pageSize: Int = PAGE_SIZE,
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val defaultDispatcher: CoroutineDispatcher = Dispatchers.Default
 ) : ViewModel() {
 
     private data class PagedCatalogState(
@@ -85,7 +86,7 @@ class LibraryViewModel(
         .flowOn(ioDispatcher)
         .catch { error ->
             if (error is CancellationException) throw error
-            Log.w(TAG, "Favorites listener degraded", error)
+            logWarning("Favorites listener degraded", error)
             emit(emptyMap())
         }
 
@@ -98,7 +99,7 @@ class LibraryViewModel(
         .flowOn(ioDispatcher)
         .catch { error ->
             if (error is CancellationException) throw error
-            Log.w(TAG, "Progress listener degraded", error)
+            logWarning("Progress listener degraded", error)
             emit(emptyMap())
         }
 
@@ -210,7 +211,7 @@ class LibraryViewModel(
             }
         }
     }
-        .flowOn(Dispatchers.Default)
+        .flowOn(defaultDispatcher)
         .stateIn(
             scope = viewModelScope,
             started = SharingStarted.WhileSubscribed(5_000L),
@@ -303,8 +304,9 @@ class LibraryViewModel(
                     val firestoreError = generateSequence(error) { it.cause }
                         .filterIsInstance<FirebaseFirestoreException>()
                         .firstOrNull()
-                    if (firestoreError?.code == FirebaseFirestoreException.Code.NOT_FOUND ||
-                        firestoreError?.code == FirebaseFirestoreException.Code.INVALID_ARGUMENT
+                    if (firestoreError != null &&
+                        (firestoreError.code == FirebaseFirestoreException.Code.NOT_FOUND ||
+                            firestoreError.code == FirebaseFirestoreException.Code.INVALID_ARGUMENT)
                     ) {
                         // Cursor document missing/invalid: safely recover by refreshing from page 1
                         shouldReloadFromStart = true
@@ -370,12 +372,18 @@ class LibraryViewModel(
             .filterIsInstance<FirebaseFirestoreException>()
             .firstOrNull()
         val rootError = firestoreError ?: error
-        Log.w(TAG, "Failed loading catalog page", rootError)
-        return if (firestoreError?.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+        logWarning("Failed loading catalog page", rootError)
+        return if (firestoreError != null &&
+            firestoreError.code == FirebaseFirestoreException.Code.PERMISSION_DENIED
+        ) {
             LibraryError.PermissionDenied
         } else {
             LibraryError.Network(rootError.message ?: "Failed to load online catalog.")
         }
+    }
+
+    private fun logWarning(message: String, error: Throwable) {
+        runCatching { Log.w(TAG, message, error) }
     }
 
     companion object {

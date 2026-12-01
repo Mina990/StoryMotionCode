@@ -274,9 +274,26 @@ class StorySessionManager(
         }
     }
 
-    suspend fun onSignOutCleanup() {
+    suspend fun onSignOutCleanup(signedOutUid: String? = null) {
         withContext(NonCancellable + ioDispatcher) {
             requestMutex.withLock {
+                val activeOwnerUid = when (val s = _state.value) {
+                    is SessionPreparationState.Ready -> s.session.ownerUid
+                    is SessionPreparationState.Active -> s.session.ownerUid
+                    else -> lastAttemptedUid
+                }
+                if (signedOutUid != null && activeOwnerUid != null && activeOwnerUid != signedOutUid) {
+                    // Protect another user's active/pending session; clean only unreferenced dirs
+                    if (sessionsRootDir.exists() && sessionsRootDir.isDirectory) {
+                        sessionsRootDir.listFiles()?.forEach { child ->
+                            if (child.isDirectory && child.name !in activeRegistry) {
+                                deleteDirectoryVerified(child)
+                            }
+                        }
+                    }
+                    refreshCacheStatsInternal()
+                    return@withLock
+                }
                 cancelCurrentInternalLocked(clearReadySession = true)
                 activeRegistry.clear()
                 deleteDirectoryVerified(sessionsRootDir)

@@ -651,11 +651,15 @@ class StorySessionManagerTest {
         delay(80L)
         assertTrue(sessionsDir.listFiles()?.isEmpty() ?: true)
 
-        // Sign out during active download cancels HTTP transfer immediately and wipes all temp dirs
+        // Sign out by a DIFFERENT user must NOT destroy uid_1's active transfer/session
         fakeConn.flow.value = true
         manager.startOrAttachPreparation(midDropStory, "uid_1")
         delay(80L)
-        manager.onSignOutCleanup()
+        manager.onSignOutCleanup(signedOutUid = "uid_other")
+        assertTrue(manager.state.value !is SessionPreparationState.Idle)
+
+        // Sign out by owning user cancels HTTP transfer immediately and wipes all temp dirs
+        manager.onSignOutCleanup(signedOutUid = "uid_1")
         assertEquals(SessionPreparationState.Idle, manager.state.value)
         assertEquals(0L, manager.cacheStats.value.totalBytes)
         assertFalse(sessionsDir.exists())

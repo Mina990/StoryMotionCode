@@ -375,7 +375,8 @@ class CatalogAndLibraryProcessorTest {
                 userDataRepositoryProvider = { FakeUserDataSource() },
                 connectivityChecker = FakeConnectivity(true),
                 pageSize = 2,
-                ioDispatcher = testDispatcher
+                ioDispatcher = testDispatcher,
+                defaultDispatcher = testDispatcher
             )
 
             val collectJob = backgroundScope.launch { vm.uiState.collect {} }

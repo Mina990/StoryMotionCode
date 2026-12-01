@@ -175,8 +175,9 @@ fun StoryMotionApp() {
             lastSignedInUid = user.uid
             authViewModel.ensureProfileForUser(user)
         } else if (lastSignedInUid != null) {
+            val signedOutUid = lastSignedInUid
             lastSignedInUid = null
-            sessionManager.onSignOutCleanup()
+            sessionManager.onSignOutCleanup(signedOutUid)
         }
     }
 

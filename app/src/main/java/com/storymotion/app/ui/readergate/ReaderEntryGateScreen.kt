@@ -61,7 +61,9 @@ import com.storymotion.app.ui.theme.MidnightBottom
 import com.storymotion.app.ui.theme.MidnightTop
 import com.storymotion.app.ui.theme.RoyalGold
 import com.storymotion.app.ui.theme.SuccessGreen
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun ReaderEntryGateScreen(
@@ -85,10 +87,12 @@ fun ReaderEntryGateScreen(
         isClosing = true
         scope.launch {
             sessionManager.closeSession(sessionId, expectedOwnerUid = currentUserId.ifBlank { null })
-            if (offlineLost) {
-                onConnectivityLostToLibrary()
-            } else {
-                onCloseAndReturn()
+            withContext(Dispatchers.Main.immediate) {
+                if (offlineLost) {
+                    onConnectivityLostToLibrary()
+                } else {
+                    onCloseAndReturn()
+                }
             }
         }
     }
