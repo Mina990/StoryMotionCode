@@ -1,4 +1,5 @@
 import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
+import com.storymotion.build.ValidateFirebaseConfigTask
 
 plugins {
   alias(libs.plugins.android.application)
@@ -89,7 +90,61 @@ secrets {
   ignoreList.add("FIREBASE_APPCHECK_DEBUG_TOKEN")
 }
 
-googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.WARN }
+val requestedTaskNames = gradle.startParameter.taskNames.map { it.substringAfterLast(':').lowercase() }
+val runnableOrPackagingTaskRequested = requestedTaskNames.any { name ->
+  name.contains("assemble") ||
+    name.contains("package") ||
+    name.contains("bundle") ||
+    name.contains("install") ||
+    name.contains("googleservices") ||
+    name.contains("lint") ||
+    name == "build" ||
+    name == "check" ||
+    name.contains("connected")
+}
+val isUnitTestOnlyInvocation =
+  !runnableOrPackagingTaskRequested &&
+    requestedTaskNames.any { it == "test" || it.endsWith("unittest") }
+
+val allowMissingConfigForUnitTestsOnly =
+  providers.gradleProperty("storymotion.allowMissingGoogleServicesForUnitTests")
+    .map { it.equals("true", ignoreCase = true) }
+    .getOrElse(false) && isUnitTestOnlyInvocation
+
+googleServices {
+  missingGoogleServicesStrategy = if (allowMissingConfigForUnitTestsOnly) {
+    MissingGoogleServicesStrategy.WARN
+  } else {
+    MissingGoogleServicesStrategy.ERROR
+  }
+}
+
+val validateFirebaseConfig = tasks.register<ValidateFirebaseConfigTask>("validateFirebaseConfig") {
+  group = "verification"
+  description = "Validates app/google-services.json project_id and package_name without printing credentials."
+  val overridePath = providers.gradleProperty("storymotion.googleServicesConfigPath").orNull
+  val allowOverrideForValidationTask = requestedTaskNames == listOf("validatefirebaseconfig")
+  val targetFile = if (allowOverrideForValidationTask && !overridePath.isNullOrBlank()) {
+    layout.projectDirectory.file(overridePath)
+  } else {
+    layout.projectDirectory.file("google-services.json")
+  }
+  googleServicesFiles.from(targetFile)
+  expectedProjectId.set("storymotion-1d8cb")
+  expectedPackageName.set("com.storymotion.app")
+  allowMissingForUnitTestsOnly.set(allowMissingConfigForUnitTestsOnly)
+}
+
+tasks.configureEach {
+  if (
+    (name.startsWith("process") && name.endsWith("GoogleServices")) ||
+    name.startsWith("assemble") ||
+    name.startsWith("package") ||
+    name.startsWith("bundle")
+  ) {
+    dependsOn(validateFirebaseConfig)
+  }
+}
 
 // Some unused dependencies are commented out below instead of being removed.
 // This makes it easy to add them back in the future if needed.
