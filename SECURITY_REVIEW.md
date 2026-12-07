@@ -38,7 +38,7 @@
 - **Secrets, Gradle & CI Firebase Config Hygiene:**
   - `app/google-services.json`, `.env`, and keystores are gitignored and never committed. No API keys, GitHub PATs, or service accounts are embedded in Android code or Studio persistence (`admin.html` keeps GitHub PAT in memory only).
   - `app/build.gradle.kts` enforces `MissingGoogleServicesStrategy.ERROR` and `ValidateFirebaseConfigTask` (`validateFirebaseConfig`) on all runnable APK/bundle builds, verifying `project_id == "storymotion-1d8cb"`, `package_name == "com.storymotion.app"`, `mobilesdk_app_id`, `api_key`, and Web OAuth `client_type == 3` without printing secrets. Configuration-free unit tests are only permitted when `-Pstorymotion.allowMissingGoogleServicesForUnitTests=true` is passed to unit-test-only invocations with zero packaging tasks.
-  - `.github/workflows/ci.yml` provisions `app/google-services.json` ephemerally from protected GitHub Actions secret `GOOGLE_SERVICES_JSON` (or `GOOGLE_SERVICES_JSON_BASE64`) via `scripts/validate-firebase-config.mjs --provision-ci`, fails clearly if absent or mismatched, and deletes `app/google-services.json` in `if: always()`.
+  - `.github/workflows/ci.yml` provisions `app/google-services.json` ephemerally from protected GitHub Actions secret `GOOGLE_SERVICES_JSON` (or `GOOGLE_SERVICES_JSON_BASE64`) via `scripts/validate-firebase-config.mjs --provision-ci`, fails clearly if absent or mismatched, generates an ephemeral CI-only `debug.keystore` (`androiddebugkey` / `android`) strictly in the runner workspace without touching or uploading local/release keystores, and deletes both temporary files in `if: always()`.
 
 ---
 

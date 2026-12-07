@@ -40,6 +40,20 @@ jobs:
       - name: Make gradlew executable
         run: chmod +x gradlew
 
+      - name: Provision ephemeral CI-only debug keystore
+        run: |
+          if [ ! -f debug.keystore ]; then
+            keytool -genkeypair -noprompt \
+              -keystore debug.keystore \
+              -alias androiddebugkey \
+              -storepass android \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 365 \
+              -dname "CN=Android Debug,O=Android,C=US" >/dev/null 2>&1
+          fi
+
       - name: Assemble Debug APK (with fail-closed Firebase validation)
         run: ./gradlew :app:assembleDebug --stacktrace
 
@@ -52,9 +66,9 @@ jobs:
       - name: Run Android Lint
         run: ./gradlew :app:lintDebug --stacktrace
 
-      - name: Remove temporary Firebase configuration from runner workspace
+      - name: Remove temporary Firebase configuration and CI debug keystore
         if: always()
-        run: rm -f app/google-services.json
+        run: rm -f app/google-services.json debug.keystore
 
       - name: Upload Android unit test & lint reports
         if: always()
