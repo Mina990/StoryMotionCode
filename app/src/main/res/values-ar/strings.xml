@@ -51,6 +51,11 @@
     <string name="library_offline_banner">لا يوجد اتصال بالإنترنت. الاتصال مطلوب لتصفح القصص وفتحها.</string>
     <string name="library_session_offline_interrupted">انقطع الاتصال بالإنترنت، لذا تم إغلاق جلسة القصة المؤقتة بأمان. أعد الاتصال واضغط بدء القراءة من جديد.</string>
     <string name="library_quarantined_notice">تم استبعاد %1$d سجل غير مكتمل من الكتالوج للحماية.</string>
+    <string name="library_refresh_cd">تحديث القصص</string>
+    <string name="library_refresh_error">تعذر تحديث الكتالوج. يتم عرض القصص المحمّلة سابقاً.</string>
+    <string name="library_progress_error">تعذر تحميل مؤشرات تقدّم القراءة.</string>
+    <string name="library_favorites_error">تعذر مزامنة مؤشرات المفضلة.</string>
+    <string name="library_user_data_capped_notice">تُعرض شارات المكتبة بحد أقصى 200 سجل للكفاءة. افتح أي قصة لعرض حالة التقدّم والمفضلة الدقيقة.</string>
     <string name="rating_unrated">غير مُقيّمة</string>
     <string name="rating_format">%1$.1f/10</string>
     <string name="rating_count_format">(%1$d)</string>
@@ -77,7 +82,9 @@
     <string name="details_meta_duration">المدة</string>
     <string name="details_meta_version">الإصدار</string>
     <string name="details_progress_title">تقدّم القراءة</string>
+    <string name="details_progress_loading">جارٍ التحميل…</string>
     <string name="details_progress_not_started">لم تبدأ بعد</string>
+    <string name="details_progress_error">تعذر تحميل تقدّم القراءة.</string>
     <string name="details_favorite_error">تعذر تحديث المفضلة. تحقق من الاتصال وحاول مجدداً.</string>
 
     <!-- Phase 5 Preparation & Errors -->

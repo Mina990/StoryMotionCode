@@ -346,19 +346,62 @@ fun StoryDetailsScreen(
                                     label = stringResource(R.string.details_meta_version),
                                     value = stringResource(R.string.version_format, story.version)
                                 )
-                                val progressText = when {
-                                    state.progress == null -> stringResource(R.string.details_progress_not_started)
-                                    state.progress.completed -> stringResource(R.string.story_completed_badge)
-                                    else -> stringResource(
-                                        R.string.story_in_progress_badge,
-                                        state.progress.currentPage,
-                                        story.pageCount
-                                    )
+                                when (val pState = state.progressState) {
+                                    StoryDetailsProgressState.Loading -> {
+                                        MetadataRow(
+                                            label = stringResource(R.string.details_progress_title),
+                                            value = stringResource(R.string.details_progress_loading)
+                                        )
+                                    }
+                                    StoryDetailsProgressState.NotStarted -> {
+                                        MetadataRow(
+                                            label = stringResource(R.string.details_progress_title),
+                                            value = stringResource(R.string.details_progress_not_started)
+                                        )
+                                    }
+                                    is StoryDetailsProgressState.Loaded -> {
+                                        val progressText = if (pState.progress.completed) {
+                                            stringResource(R.string.story_completed_badge)
+                                        } else {
+                                            stringResource(
+                                                R.string.story_in_progress_badge,
+                                                pState.progress.currentPage,
+                                                story.pageCount
+                                            )
+                                        }
+                                        MetadataRow(
+                                            label = stringResource(R.string.details_progress_title),
+                                            value = progressText
+                                        )
+                                    }
+                                    is StoryDetailsProgressState.Error -> {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = stringResource(R.string.details_progress_title),
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                                Text(
+                                                    text = stringResource(R.string.details_progress_error),
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = MaterialTheme.colorScheme.error,
+                                                    modifier = Modifier.testTag("details_progress_error")
+                                                )
+                                            }
+                                            TextButton(
+                                                onClick = viewModel::retryProgress,
+                                                modifier = Modifier.testTag("details_progress_retry_button")
+                                            ) {
+                                                Text(stringResource(R.string.retry), color = RoyalGold)
+                                            }
+                                        }
+                                    }
                                 }
-                                MetadataRow(
-                                    label = stringResource(R.string.details_progress_title),
-                                    value = progressText
-                                )
                             }
                         }
 

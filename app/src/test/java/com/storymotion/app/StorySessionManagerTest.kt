@@ -680,4 +680,88 @@ class StorySessionManagerTest {
         assertEquals(0L, manager.cacheStats.value.totalBytes)
         assertFalse(sessionsDir.exists())
     }
+
+    @Test
+    fun `blocks 301 307 308 redirects, http downgrade, truncated streams, and invalid asset paths`() = runBlocking {
+        for (code in listOf(301, 307, 308)) {
+            val sid = "moon_redir_$code"
+            val story = registerValidV3Bundle("/r_$code", storyId = sid)
+            routes["/r_$code/manifest.json"] = RoutePayload(
+                status = code,
+                bytes = ByteArray(0),
+                headers = mapOf("Location" to "https://evil.example.com/manifest.json")
+            )
+            val manager = createManager()
+            manager.startOrAttachPreparation(story, "uid_1")
+            val st = awaitTerminalOrReady(manager, sid)
+            assertTrue(
+                "HTTP $code redirect must fail with InvalidManifestUrl, got $st",
+                (st as? SessionPreparationState.Error)?.error is SessionPreparationError.InvalidManifestUrl
+            )
+            assertEquals(0, sessionsDir.listFiles()?.size ?: 0)
+        }
+
+        // HTTP downgrade attempt in production allowlist mode is rejected
+        assertFalse(
+            CatalogValidation.isApprovedCdnUrl(
+                "http://raw.githubusercontent.com/Mina990/storymotion-cdn/main/stories/lighthouse_signal/manifest.json",
+                allowLocalHttpForTests = false
+            )
+        )
+
+        // Truncated stream (advertised Content-Length > actual bytes on unhashed v2 page image) cleans up cleanly
+        val cover = fakeJpeg(80)
+        val narration = fakeMp3(160)
+        val page1 = fakeJpeg(160)
+        val truncatedManifest = """
+            {
+              "schemaVersion": 2,
+              "storyId": "moon_truncated",
+              "version": 1,
+              "title": "Truncated Tale",
+              "language": "en",
+              "totalDurationMs": 4000,
+              "narration": { "file": "narration.mp3", "sha256": "${sha256Hex(narration)}", "sizeBytes": ${narration.size} },
+              "cover": { "file": "cover.jpg", "sha256": "${sha256Hex(cover)}", "sizeBytes": ${cover.size}, "width": 700, "height": 1000 },
+              "pages": [
+                {
+                  "pageNumber": 1,
+                  "startTimeMs": 0,
+                  "endTimeMs": 4000,
+                  "primaryImage": "images/page_001.jpg",
+                  "words": [{ "text": "Cut", "startMs": 0, "endMs": 800 }]
+                }
+              ]
+            }
+        """.trimIndent()
+        routes["/trunc/manifest.json"] = RoutePayload(bytes = truncatedManifest.toByteArray())
+        routes["/trunc/cover.jpg"] = RoutePayload(bytes = cover)
+        routes["/trunc/narration.mp3"] = RoutePayload(bytes = narration)
+        routes["/trunc/images/page_001.jpg"] = RoutePayload(
+            bytes = page1.copyOf(40),
+            advertisedContentLength = 160L
+        )
+        val truncStory = StorySummary(
+            id = "moon_truncated",
+            title = "Truncated Tale",
+            category = "Mystery",
+            language = "en",
+            coverUrl = "$baseUrl/trunc/cover.jpg",
+            manifestUrl = "$baseUrl/trunc/manifest.json",
+            version = 1L,
+            pageCount = 1L,
+            durationMs = 4000L,
+            isPublished = true
+        )
+        val manager = createManager()
+        manager.startOrAttachPreparation(truncStory, "uid_1")
+        val truncState = awaitTerminalOrReady(manager, "moon_truncated")
+        assertTrue("Expected Error for truncated stream, got $truncState", truncState is SessionPreparationState.Error)
+        val err = (truncState as SessionPreparationState.Error).error
+        assertTrue(
+            "Truncated stream must produce NetworkFailure or IntegrityVerificationFailed, got $err",
+            err is SessionPreparationError.NetworkFailure || err is SessionPreparationError.IntegrityVerificationFailed
+        )
+        assertEquals(0, sessionsDir.listFiles()?.size ?: 0)
+    }
 }

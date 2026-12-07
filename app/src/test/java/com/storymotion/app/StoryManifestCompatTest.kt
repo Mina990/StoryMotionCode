@@ -289,4 +289,59 @@ class StoryManifestCompatTest {
         val rejectedRole = StoryManifestCompatParser.parseAndClassify(rogueRole)
         assertTrue(rejectedRole is ManifestClassification.InvalidAssetMetadata)
     }
+
+    @Test
+    fun `parses multi-clip lighthouse_signal style v1 manifest with swap_at_ms and unified narrationAsset null`() {
+        val multiClipV1 = """
+            {
+              "pages": [
+                {
+                  "page_number": 1,
+                  "start_ms": 0,
+                  "end_ms": 3000,
+                  "audio_clip": "audio/page_001.mp3",
+                  "primary_image": "images/page_001_a.webp",
+                  "words": [{ "text": "Fog", "start_ms": 0, "end_ms": 600 }]
+                },
+                {
+                  "page_number": 2,
+                  "start_ms": 3000,
+                  "end_ms": 6500,
+                  "audio_clip": "audio/page_002.mp3",
+                  "primary_image": "images/page_002_a.webp",
+                  "secondary_image": "images/page_002_b.webp",
+                  "swap_at_ms": 4800,
+                  "words": [{ "text": "Lantern", "start_ms": 3000, "end_ms": 3900 }]
+                },
+                {
+                  "page_number": 3,
+                  "start_ms": 6500,
+                  "end_ms": 9200,
+                  "audio_clip": "audio/page_003.mp3",
+                  "primary_image": "images/page_003_a.webp",
+                  "words": [{ "text": "Harbor", "start_ms": 6500, "end_ms": 7400 }]
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val result = StoryManifestCompatParser.parseAndClassify(
+            multiClipV1,
+            StorySummary(id = "lighthouse_signal", title = "The Signal at Blackrock", version = 1L)
+        )
+        assertTrue(result is ManifestClassification.ValidLegacyV1)
+        val norm = result.normalizedOrNull!!
+        assertEquals(3, norm.pages.size)
+        assertEquals(null, norm.narrationAsset)
+        assertEquals(9200L, norm.totalDurationMs)
+        assertEquals(4800L, norm.pages[1].swapAtMs)
+        assertEquals(
+            listOf("audio/page_001.mp3", "audio/page_002.mp3", "audio/page_003.mp3"),
+            norm.pages.map { it.audioClipPath }
+        )
+        assertEquals(
+            3,
+            norm.requiredAssets.count { it.role == AssetRole.PAGE_AUDIO_CLIP }
+        )
+    }
 }

@@ -494,4 +494,188 @@ class CatalogAndLibraryProcessorTest {
             Dispatchers.resetMain()
         }
     }
+
+    @Test
+    fun `libraryViewModel refreshCatalog preserves loaded items and cursor on failure and recovers on retry`() = runTest {
+        val testDispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(testDispatcher)
+        try {
+            val s1 = CatalogRecord.ValidStory(validStory("r1", title = "Dawn Harbor", createdSec = 100L))
+            val s2 = CatalogRecord.ValidStory(validStory("r2", title = "Starlight Map", createdSec = 200L))
+            var phase = 0
+            val catalog = object : StoryCatalogSource {
+                override suspend fun fetchPublishedCatalogPage(pageSize: Int, startAfterCursor: Any?): Result<CatalogPage> =
+                    when (phase) {
+                        0 -> Result.success(CatalogPage(listOf(s1), cursor = "c1", hasMoreServerPages = true))
+                        1 -> Result.failure(RuntimeException("Temporary refresh outage"))
+                        else -> Result.success(CatalogPage(listOf(s1, s2), cursor = "c2", hasMoreServerPages = false))
+                    }
+
+                override fun observePublishedStory(storyId: String): Flow<CatalogRecord?> = flowOf(null)
+            }
+
+            val vm = LibraryViewModel(
+                currentUserId = "uid_1",
+                storyRepositoryProvider = { catalog },
+                userDataRepositoryProvider = { FakeUserDataSource() },
+                connectivityChecker = FakeConnectivity(true),
+                pageSize = 1,
+                ioDispatcher = testDispatcher,
+                defaultDispatcher = testDispatcher
+            )
+
+            val job = backgroundScope.launch { vm.uiState.collect {} }
+            advanceUntilIdle()
+            assertEquals(1, vm.uiState.value.totalCatalogCount)
+            assertTrue(vm.uiState.value.hasMoreServerPages)
+
+            // Fail during refresh: existing items & pagination state must stay intact while refreshError surfaces
+            phase = 1
+            vm.refreshCatalog()
+            advanceUntilIdle()
+            assertEquals(1, vm.uiState.value.totalCatalogCount)
+            assertTrue(vm.uiState.value.hasMoreServerPages)
+            assertNotNull(vm.uiState.value.refreshError)
+            assertNull(vm.uiState.value.error)
+
+            // Recover on subsequent refresh
+            phase = 2
+            vm.refreshCatalog()
+            advanceUntilIdle()
+            assertEquals(2, vm.uiState.value.totalCatalogCount)
+            assertNull(vm.uiState.value.refreshError)
+            assertFalse(vm.uiState.value.hasMoreServerPages)
+            job.cancel()
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun `libraryViewModel retryCatalog cancels active initial and loadMore requests and tracks telemetry`() = runTest {
+        val testDispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(testDispatcher)
+        try {
+            val s1 = CatalogRecord.ValidStory(validStory("c1", title = "Lantern One", createdSec = 100L))
+            val s2 = CatalogRecord.ValidStory(validStory("c2", title = "Lantern Two", createdSec = 200L))
+            val suspendedPage2 = CompletableDeferred<Unit>()
+            var initialCalls = 0
+            val catalog = object : StoryCatalogSource {
+                override suspend fun fetchPublishedCatalogPage(pageSize: Int, startAfterCursor: Any?): Result<CatalogPage> {
+                    if (startAfterCursor == null) {
+                        initialCalls++
+                        return Result.success(CatalogPage(listOf(s1), cursor = "cur_1", hasMoreServerPages = true))
+                    }
+                    suspendedPage2.await()
+                    return Result.success(CatalogPage(listOf(s2), cursor = null, hasMoreServerPages = false))
+                }
+
+                override fun observePublishedStory(storyId: String): Flow<CatalogRecord?> = flowOf(null)
+            }
+
+            val vm = LibraryViewModel(
+                currentUserId = "uid_1",
+                storyRepositoryProvider = { catalog },
+                userDataRepositoryProvider = { FakeUserDataSource() },
+                connectivityChecker = FakeConnectivity(true),
+                pageSize = 1,
+                ioDispatcher = testDispatcher,
+                defaultDispatcher = testDispatcher
+            )
+
+            val collectJob = backgroundScope.launch { vm.uiState.collect {} }
+            advanceUntilIdle()
+
+            // Start loadMore and leave it suspended in-flight
+            vm.loadMore()
+            advanceTimeBy(10L)
+            assertTrue(vm.uiState.value.isLoadingMore)
+
+            // retryCatalog must cancel the active loadMore request immediately and increment cancelledRequests
+            vm.retryCatalog()
+            assertTrue(vm.telemetrySnapshot.value.cancelledRequests >= 1)
+            advanceUntilIdle()
+
+            assertEquals(2, initialCalls)
+            assertEquals(1, vm.uiState.value.totalCatalogCount)
+            assertEquals(2, vm.telemetrySnapshot.value.initialRequests)
+            assertEquals(1, vm.telemetrySnapshot.value.loadMoreRequests)
+            collectJob.cancel()
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun `libraryViewModel distinguishes failed progress snapshot from empty and marks capped collections`() = runTest {
+        val testDispatcher = StandardTestDispatcher(testScheduler)
+        Dispatchers.setMain(testDispatcher)
+        try {
+            val story = CatalogRecord.ValidStory(validStory("s_cov"))
+            val catalog = object : StoryCatalogSource {
+                override suspend fun fetchPublishedCatalogPage(pageSize: Int, startAfterCursor: Any?): Result<CatalogPage> =
+                    Result.success(CatalogPage(listOf(story), cursor = null, hasMoreServerPages = false))
+
+                override fun observePublishedStory(storyId: String): Flow<CatalogRecord?> = flowOf(story)
+            }
+            var failSnapshot = true
+            val cappedUserData = object : UserDataSource {
+                override fun observeUserProfile(userId: String): Flow<UserProfile?> = flowOf(null)
+                override fun observeFavorites(userId: String): Flow<List<FavoriteRecord>> = flowOf(
+                    (1..200).map { FavoriteRecord(storyId = "fav_$it") }
+                )
+                override fun observeProgress(userId: String): Flow<List<ReadingProgress>> = flowOf(emptyList())
+                override suspend fun fetchProgressSnapshotResult(
+                    userId: String,
+                    forceRefresh: Boolean
+                ): Result<com.storymotion.app.data.remote.ProgressSnapshotResult> {
+                    return if (failSnapshot) {
+                        Result.failure(RuntimeException("Progress snapshot permission/network failure"))
+                    } else {
+                        Result.success(
+                            com.storymotion.app.data.remote.ProgressSnapshotResult(
+                                itemsByStoryId = mapOf(
+                                    "s_cov" to ReadingProgress(storyId = "s_cov", currentPage = 2L, completed = false)
+                                ),
+                                isComplete = false
+                            )
+                        )
+                    }
+                }
+                override suspend fun toggleFavorite(storyId: String, makeFavorite: Boolean): Result<Unit> =
+                    Result.success(Unit)
+            }
+
+            val vm = LibraryViewModel(
+                currentUserId = "uid_1",
+                storyRepositoryProvider = { catalog },
+                userDataRepositoryProvider = { cappedUserData },
+                connectivityChecker = FakeConnectivity(true),
+                ioDispatcher = testDispatcher,
+                defaultDispatcher = testDispatcher
+            )
+
+            val job = backgroundScope.launch { vm.uiState.collect {} }
+            advanceUntilIdle()
+
+            assertTrue(vm.uiState.value.progressSnapshotFailed)
+            assertTrue(vm.uiState.value.isFavoritesCapped)
+            assertEquals(1, vm.telemetrySnapshot.value.progressSnapshotFetches)
+            assertEquals(1, vm.telemetrySnapshot.value.progressSnapshotFailures)
+
+            // Retry progress snapshot -> recovers and surfaces capped disclosure
+            failSnapshot = false
+            vm.retryProgressSnapshot()
+            advanceUntilIdle()
+
+            assertFalse(vm.uiState.value.progressSnapshotFailed)
+            assertTrue(vm.uiState.value.isProgressCapped)
+            assertEquals(2L, vm.uiState.value.visibleCatalogStories.single().progress?.currentPage)
+            assertEquals(2, vm.telemetrySnapshot.value.progressSnapshotFetches)
+            assertEquals(1, vm.telemetrySnapshot.value.progressSnapshotFailures)
+            job.cancel()
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
 }

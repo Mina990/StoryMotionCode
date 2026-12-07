@@ -119,6 +119,8 @@ fun LibraryScreen(
                 item(key = "library_top_bar") {
                     LibraryTopBar(
                         favoritesOnly = uiState.favoritesOnly,
+                        isRefreshing = uiState.isRefreshing,
+                        onRefresh = viewModel::refreshCatalog,
                         onToggleFavorites = viewModel::onToggleFavoritesFilter,
                         onOpenSettings = onOpenSettings
                     )
@@ -134,6 +136,39 @@ fun LibraryScreen(
                     item(key = "offline_interrupted_notice") {
                         SessionOfflineInterruptedCard(
                             onDismiss = viewModel::dismissOfflineInterruptedNotice
+                        )
+                    }
+                }
+
+                if (uiState.refreshError != null) {
+                    item(key = "refresh_error_banner") {
+                        NonBlockingWarningRetryCard(
+                            message = stringResource(R.string.library_refresh_error),
+                            cardTestTag = "library_refresh_error_banner",
+                            retryButtonTestTag = "library_retry_refresh_button",
+                            onRetry = viewModel::refreshCatalog
+                        )
+                    }
+                }
+
+                if (uiState.progressSnapshotFailed) {
+                    item(key = "progress_error_banner") {
+                        NonBlockingWarningRetryCard(
+                            message = stringResource(R.string.library_progress_error),
+                            cardTestTag = "library_progress_error_banner",
+                            retryButtonTestTag = "library_retry_progress_button",
+                            onRetry = viewModel::retryProgressSnapshot
+                        )
+                    }
+                }
+
+                if (uiState.favoritesLoadFailed) {
+                    item(key = "favorites_error_banner") {
+                        NonBlockingWarningRetryCard(
+                            message = stringResource(R.string.library_favorites_error),
+                            cardTestTag = "library_favorites_error_banner",
+                            retryButtonTestTag = "library_retry_favorites_button",
+                            onRetry = viewModel::refreshCatalog
                         )
                     }
                 }
@@ -164,6 +199,17 @@ fun LibraryScreen(
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.testTag("quarantined_notice")
+                        )
+                    }
+                }
+
+                if (uiState.isProgressCapped || uiState.isFavoritesCapped) {
+                    item(key = "user_data_capped_notice") {
+                        Text(
+                            text = stringResource(R.string.library_user_data_capped_notice),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.testTag("library_user_data_capped_notice")
                         )
                     }
                 }
@@ -359,6 +405,8 @@ fun LibraryScreen(
 @Composable
 private fun LibraryTopBar(
     favoritesOnly: Boolean,
+    isRefreshing: Boolean,
+    onRefresh: () -> Unit,
     onToggleFavorites: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
@@ -393,6 +441,32 @@ private fun LibraryTopBar(
         }
 
         IconButton(
+            onClick = onRefresh,
+            enabled = !isRefreshing,
+            modifier = Modifier
+                .size(48.dp)
+                .clip(CircleShape)
+                .background(ElevatedSurface)
+                .testTag("library_refresh_button")
+        ) {
+            if (isRefreshing) {
+                CircularProgressIndicator(
+                    color = RoyalGold,
+                    strokeWidth = 2.dp,
+                    modifier = Modifier.size(20.dp)
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.Default.Refresh,
+                    contentDescription = stringResource(R.string.library_refresh_cd),
+                    tint = MaterialTheme.colorScheme.onSurface
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.width(8.dp))
+
+        IconButton(
             onClick = onToggleFavorites,
             modifier = Modifier
                 .size(48.dp)
@@ -422,6 +496,47 @@ private fun LibraryTopBar(
                 contentDescription = stringResource(R.string.cd_open_settings),
                 tint = MaterialTheme.colorScheme.onSurface
             )
+        }
+    }
+}
+
+@Composable
+private fun NonBlockingWarningRetryCard(
+    message: String,
+    cardTestTag: String,
+    retryButtonTestTag: String,
+    onRetry: () -> Unit
+) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = CardSurface),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.5f)),
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag(cardTestTag)
+    ) {
+        Row(
+            modifier = Modifier.padding(12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = Icons.Default.WarningAmber,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.error
+            )
+            Spacer(modifier = Modifier.width(10.dp))
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.weight(1f)
+            )
+            TextButton(
+                onClick = onRetry,
+                modifier = Modifier.testTag(retryButtonTestTag)
+            ) {
+                Text(stringResource(R.string.retry), color = RoyalGold)
+            }
         }
     }
 }

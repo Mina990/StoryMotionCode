@@ -63,7 +63,10 @@ interface UserDataSource {
     fun observeProgress(userId: String): Flow<List<ReadingProgress>>
     suspend fun fetchProgressSnapshot(userId: String): List<ReadingProgress> =
         observeProgress(userId).first()
-    suspend fun fetchProgressSnapshotResult(userId: String): Result<ProgressSnapshotResult> =
+    suspend fun fetchProgressSnapshotResult(
+        userId: String,
+        forceRefresh: Boolean = false
+    ): Result<ProgressSnapshotResult> =
         runCatching {
             val list = fetchProgressSnapshot(userId)
             ProgressSnapshotResult(
@@ -74,7 +77,11 @@ interface UserDataSource {
         }
     suspend fun fetchStoryProgress(userId: String, storyId: String): ReadingProgress? =
         observeProgress(userId).first().firstOrNull { it.storyId == storyId }
-    suspend fun fetchStoryProgressResult(userId: String, storyId: String): StoryProgressResult =
+    suspend fun fetchStoryProgressResult(
+        userId: String,
+        storyId: String,
+        forceRefresh: Boolean = false
+    ): StoryProgressResult =
         try {
             val found = fetchStoryProgress(userId, storyId)
             if (found != null) StoryProgressResult.Found(found) else StoryProgressResult.NotFound
@@ -161,6 +168,12 @@ internal class BoundedProgressSessionCache(
     fun upsertIfUserCached(userId: String, progress: ReadingProgress) {
         synchronized(lock) {
             byUid[userId]?.itemsByStoryId?.set(progress.storyId, progress)
+        }
+    }
+
+    fun evictStoryIfUserCached(userId: String, storyId: String) {
+        synchronized(lock) {
+            byUid[userId]?.itemsByStoryId?.remove(storyId)
         }
     }
 
@@ -296,6 +309,7 @@ open class UserDataRepository(
                     }
                     .catch { error ->
                         unwrapAndLog(error, OperationType.GET, path, userId)
+                        synchronized(cacheLock) { sharedProfileResults.remove(userId) }
                         emit(Result.failure(error))
                     }
                     .shareIn(
@@ -342,6 +356,7 @@ open class UserDataRepository(
                     }
                     .catch { error ->
                         unwrapAndLog(error, OperationType.LIST, path, userId)
+                        synchronized(cacheLock) { sharedFavoriteResults.remove(userId) }
                         emit(Result.failure(error))
                     }
                     .shareIn(
@@ -357,7 +372,10 @@ open class UserDataRepository(
      * Avoids keeping an active real-time progress listener open while Phase 6 reading writes are deferred,
      * and propagates read errors cleanly instead of impersonating an empty progress collection.
      */
-    override suspend fun fetchProgressSnapshotResult(userId: String): Result<ProgressSnapshotResult> {
+    override suspend fun fetchProgressSnapshotResult(
+        userId: String,
+        forceRefresh: Boolean
+    ): Result<ProgressSnapshotResult> {
         try {
             requireUserId(userId)
         } catch (e: CancellationException) {
@@ -366,11 +384,15 @@ open class UserDataRepository(
             return Result.failure(e)
         }
 
-        progressCache.getSnapshotIfPresent(userId)?.let { return Result.success(it) }
+        if (!forceRefresh) {
+            progressCache.getSnapshotIfPresent(userId)?.let { return Result.success(it) }
+        }
 
         val mutex = progressFetchMutexByUid.computeIfAbsent(userId) { Mutex() }
         return mutex.withLock {
-            progressCache.getSnapshotIfPresent(userId)?.let { return@withLock Result.success(it) }
+            if (!forceRefresh) {
+                progressCache.getSnapshotIfPresent(userId)?.let { return@withLock Result.success(it) }
+            }
             val path = "users/$userId/progress"
             try {
                 requireUserId(userId)
@@ -404,10 +426,15 @@ open class UserDataRepository(
 
     /**
      * Single-story progress lookup: serves from session memory cache when found or when the cached
-     * snapshot is complete (< 200 docs); otherwise executes a direct single-document get (max 1 read)
-     * and distinguishes [StoryProgressResult.NotFound] from [StoryProgressResult.LoadError].
+     * snapshot is complete (< 200 docs) unless [forceRefresh] is set; otherwise executes a direct
+     * single-document get (max 1 read) and distinguishes [StoryProgressResult.NotFound] from
+     * [StoryProgressResult.LoadError].
      */
-    override suspend fun fetchStoryProgressResult(userId: String, storyId: String): StoryProgressResult {
+    override suspend fun fetchStoryProgressResult(
+        userId: String,
+        storyId: String,
+        forceRefresh: Boolean
+    ): StoryProgressResult {
         try {
             requireUserId(userId)
             require(storyId.isNotBlank()) { "storyId must not be blank" }
@@ -417,10 +444,12 @@ open class UserDataRepository(
             return StoryProgressResult.LoadError(e.message ?: "Invalid progress request.", e)
         }
 
-        when (val lookup = progressCache.lookupStory(userId, storyId)) {
-            is CachedStoryLookup.Hit -> return StoryProgressResult.Found(lookup.progress)
-            CachedStoryLookup.CompleteMiss -> return StoryProgressResult.NotFound
-            CachedStoryLookup.RequiresRemoteLookup -> Unit
+        if (!forceRefresh) {
+            when (val lookup = progressCache.lookupStory(userId, storyId)) {
+                is CachedStoryLookup.Hit -> return StoryProgressResult.Found(lookup.progress)
+                CachedStoryLookup.CompleteMiss -> return StoryProgressResult.NotFound
+                CachedStoryLookup.RequiresRemoteLookup -> Unit
+            }
         }
 
         val path = "users/$userId/progress/$storyId"
@@ -432,6 +461,7 @@ open class UserDataRepository(
                 .get()
                 .await()
             if (!snap.exists()) {
+                progressCache.evictStoryIfUserCached(userId, storyId)
                 StoryProgressResult.NotFound
             } else {
                 val progress = snap.toObject(

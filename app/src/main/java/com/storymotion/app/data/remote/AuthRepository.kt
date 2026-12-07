@@ -1,5 +1,6 @@
 package com.storymotion.app.data.remote
 
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
 import android.util.Log
@@ -17,7 +18,6 @@ import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.GoogleAuthProvider
 import com.google.firebase.auth.auth
-import com.storymotion.app.R
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -54,12 +54,25 @@ class AuthRepository(
 
     fun currentUser(): FirebaseUser? = auth.currentUser
 
+    @SuppressLint("DiscouragedApi")
+    internal fun resolveWebClientId(context: Context): String? {
+        // google-services.json is gitignored; resolve dynamically so CI/clean checkouts compile cleanly
+        // when MissingGoogleServicesStrategy.WARN skips generating R.string.default_web_client_id.
+        val resId = context.resources.getIdentifier(
+            "default_web_client_id",
+            "string",
+            context.packageName
+        )
+        if (resId == 0) return null
+        return runCatching { context.getString(resId).trim() }
+            .getOrNull()
+            ?.takeIf { it.isNotEmpty() }
+    }
+
     suspend fun attemptAutoSignIn(context: Context): Boolean = withContext(Dispatchers.IO) {
         if (auth.currentUser != null) return@withContext true
         val appContext = context.applicationContext
-        val clientId = runCatching {
-            appContext.getString(R.string.default_web_client_id)
-        }.getOrNull() ?: return@withContext false
+        val clientId = resolveWebClientId(appContext) ?: return@withContext false
 
         val googleIdOption = GetGoogleIdOption.Builder()
             .setFilterByAuthorizedAccounts(true)
@@ -92,13 +105,10 @@ class AuthRepository(
     }
 
     suspend fun signInWithGoogle(activity: Activity): GoogleSignInResult {
-        val clientId = try {
-            activity.getString(R.string.default_web_client_id)
-        } catch (_: Exception) {
-            return GoogleSignInResult.Error(
+        val clientId = resolveWebClientId(activity)
+            ?: return GoogleSignInResult.Error(
                 "Google Sign-In configuration missing (default_web_client_id)."
             )
-        }
 
         val signInOption = GetSignInWithGoogleOption.Builder(serverClientId = clientId).build()
         val request = GetCredentialRequest.Builder()

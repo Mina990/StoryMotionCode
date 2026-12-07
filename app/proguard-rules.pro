@@ -1,21 +1,22 @@
-# Add project specific ProGuard rules here.
-# You can control the set of applied configuration files using the
-# proguardFiles setting in build.gradle.
-#
-# For more details, see
-#   http://developer.android.com/guide/developing/tools/proguard.html
+# StoryMotion ProGuard / R8 keep rules for Firestore DTOs, Moshi adapters, and crash diagnostics.
+# Note: isMinifyEnabled is currently false in app/build.gradle.kts; these rules ensure release
+# builds remain safe if R8 shrinking/minification is enabled before Play distribution.
 
-# If your project uses WebView with JS, uncomment the following
-# and specify the fully qualified class name to the JavaScript interface
-# class:
-#-keepclassmembers class fqcn.of.javascript.interface.for.webview {
-#   public *;
-#}
+-keepattributes SourceFile,LineNumberTable
+-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
 
-# Uncomment this to preserve the line number information for
-# debugging stack traces.
-#-keepattributes SourceFile,LineNumberTable
+# Preserve @Keep classes/members and all Firestore / Moshi model DTOs
+-keep @androidx.annotation.Keep class * { *; }
+-keep class com.storymotion.app.model.** { *; }
 
-# If you keep the line number information, uncomment this to
-# hide the original source file name.
-#-renamesourcefileattribute SourceFile
+# Moshi codegen adapters & KotlinJsonAdapterFactory metadata
+-keepclassmembers class * {
+    @com.squareup.moshi.FromJson <methods>;
+    @com.squareup.moshi.ToJson <methods>;
+}
+-keep class **JsonAdapter {
+    public <init>(com.squareup.moshi.Moshi);
+}
+-keepclassmembers class kotlin.Metadata {
+    public <methods>;
+}

@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.storymotion.app.data.remote.NetworkConnectivityChecker
 import com.storymotion.app.data.remote.StoryCatalogSource
+import com.storymotion.app.data.remote.UserDataRepository
 import com.storymotion.app.data.remote.UserDataSource
 import com.storymotion.app.model.CatalogRecord
 import com.storymotion.app.model.FavoriteRecord
@@ -14,13 +15,16 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
@@ -32,7 +36,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicInteger
 
-@OptIn(FlowPreview::class)
+@OptIn(FlowPreview::class, kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 class LibraryViewModel(
     private val currentUserId: String,
     private val storyRepositoryProvider: () -> StoryCatalogSource,
@@ -45,12 +49,31 @@ class LibraryViewModel(
 
     private data class PagedCatalogState(
         val isLoading: Boolean = true,
+        val isRefreshing: Boolean = false,
         val isLoadingMore: Boolean = false,
         val recordsById: LinkedHashMap<String, CatalogRecord> = linkedMapOf(),
         val nextCursor: Any? = null,
         val hasMoreServerPages: Boolean = false,
         val error: LibraryError? = null,
+        val refreshError: LibraryError? = null,
         val loadMoreError: LibraryError? = null
+    )
+
+    private data class ProgressSnapshotHolder(
+        val itemsByStoryId: Map<String, ReadingProgress> = emptyMap(),
+        val isComplete: Boolean = true,
+        val hasFailed: Boolean = false
+    )
+
+    private data class FavoritesSnapshotHolder(
+        val byStoryId: Map<String, FavoriteRecord> = emptyMap(),
+        val isCapped: Boolean = false,
+        val hasFailed: Boolean = false
+    )
+
+    private data class UserMetadataSnapshot(
+        val favorites: FavoritesSnapshotHolder,
+        val progress: ProgressSnapshotHolder
     )
 
     private data class FilterInputs(
@@ -62,9 +85,17 @@ class LibraryViewModel(
 
     private val pagingMutex = Mutex()
     private val catalogEpoch = AtomicInteger(0)
+    private var initialOrRefreshJob: Job? = null
+    private var loadMoreJob: Job? = null
+    private var progressJob: Job? = null
+
     private val catalogState = MutableStateFlow(PagedCatalogState())
-    private val progressMapState = MutableStateFlow<Map<String, ReadingProgress>>(emptyMap())
+    private val progressSnapshotState = MutableStateFlow(ProgressSnapshotHolder())
     private val offlineInterruptedNotice = MutableStateFlow(false)
+    private val favoritesRetryTrigger = MutableStateFlow(0)
+
+    private val _telemetrySnapshot = MutableStateFlow(LibraryTelemetrySnapshot())
+    val telemetrySnapshot: StateFlow<LibraryTelemetrySnapshot> = _telemetrySnapshot.asStateFlow()
 
     private val rawSearchQuery = MutableStateFlow("")
     private val debouncedSearchQuery = rawSearchQuery
@@ -75,36 +106,64 @@ class LibraryViewModel(
     private val sortOption = MutableStateFlow(SortOption.NEWEST)
 
     init {
-        loadInitialPage()
-        loadProgressSnapshotOnce()
+        loadCatalogFromStart(preserveExistingOnFailure = false)
+        loadProgressSnapshotOnce(forceRefresh = false)
     }
 
-    private val favoritesFlow = flow {
-        emitAll(
-            userDataRepositoryProvider().observeFavorites(currentUserId)
-                .map { list -> list.associateBy(FavoriteRecord::storyId) }
-        )
-    }
-        .flowOn(ioDispatcher)
-        .catch { error ->
-            if (error is CancellationException) throw error
-            logWarning("Favorites listener degraded", error)
-            emit(emptyMap())
+    private val favoritesFlow = favoritesRetryTrigger.flatMapLatest {
+        flow {
+            emitAll(
+                userDataRepositoryProvider().observeFavorites(currentUserId)
+                    .map { list ->
+                        FavoritesSnapshotHolder(
+                            byStoryId = list.associateBy(FavoriteRecord::storyId),
+                            isCapped = list.size >= UserDataRepository.MAX_USER_SUBCOLLECTION_DOCS_INT,
+                            hasFailed = false
+                        )
+                    }
+            )
         }
+            .flowOn(ioDispatcher)
+            .catch { error ->
+                if (error is CancellationException) throw error
+                logWarning("Favorites listener degraded", error)
+                emit(FavoritesSnapshotHolder(hasFailed = true))
+            }
+    }
 
-    private fun loadProgressSnapshotOnce() {
-        viewModelScope.launch {
-            runCatching {
-                withContext(ioDispatcher) {
-                    userDataRepositoryProvider().fetchProgressSnapshot(currentUserId)
-                }
-            }.onSuccess { list ->
-                progressMapState.value = list.associateBy(ReadingProgress::storyId)
+    private fun loadProgressSnapshotOnce(forceRefresh: Boolean) {
+        progressJob?.cancel()
+        progressJob = viewModelScope.launch {
+            _telemetrySnapshot.update {
+                it.copy(progressSnapshotFetches = it.progressSnapshotFetches + 1)
+            }
+            val result = withContext(ioDispatcher) {
+                userDataRepositoryProvider().fetchProgressSnapshotResult(
+                    userId = currentUserId,
+                    forceRefresh = forceRefresh
+                )
+            }
+            result.onSuccess { snapshot ->
+                progressSnapshotState.value = ProgressSnapshotHolder(
+                    itemsByStoryId = snapshot.itemsByStoryId,
+                    isComplete = snapshot.isComplete,
+                    hasFailed = false
+                )
             }.onFailure { error ->
                 if (error is CancellationException) throw error
-                logWarning("One-time progress snapshot degraded", error)
+                logWarning("One-time progress snapshot failed", error)
+                _telemetrySnapshot.update {
+                    it.copy(progressSnapshotFailures = it.progressSnapshotFailures + 1)
+                }
+                progressSnapshotState.update { prev ->
+                    prev.copy(hasFailed = true)
+                }
             }
         }
+    }
+
+    private val userMetadataFlow = combine(favoritesFlow, progressSnapshotState) { favs, prog ->
+        UserMetadataSnapshot(favorites = favs, progress = prog)
     }
 
     private val filterInputsFlow = combine(
@@ -127,16 +186,20 @@ class LibraryViewModel(
 
     val uiState: StateFlow<LibraryUiState> = combine(
         catalogState,
-        favoritesFlow,
-        progressMapState,
+        userMetadataFlow,
         statusInputsFlow,
         filterInputsFlow
-    ) { paged, favorites, progressMap, statusPair, filters ->
+    ) { paged, userMeta, statusPair, filters ->
         val (isOnline, offlineNotice) = statusPair
+        val favorites = userMeta.favorites.byStoryId
+        val progressMap = userMeta.progress.itemsByStoryId
         when {
             paged.isLoading && paged.recordsById.isEmpty() -> LibraryUiState(
                 isLoading = true,
+                isRefreshing = false,
                 isOnline = isOnline,
+                progressSnapshotFailed = userMeta.progress.hasFailed,
+                favoritesLoadFailed = userMeta.favorites.hasFailed,
                 offlineInterruptedNotice = offlineNotice,
                 searchQuery = filters.search,
                 selectedCategory = filters.category,
@@ -146,8 +209,11 @@ class LibraryViewModel(
 
             paged.error != null && paged.recordsById.isEmpty() -> LibraryUiState(
                 isLoading = false,
+                isRefreshing = false,
                 isOnline = isOnline,
                 error = paged.error,
+                progressSnapshotFailed = userMeta.progress.hasFailed,
+                favoritesLoadFailed = userMeta.favorites.hasFailed,
                 offlineInterruptedNotice = offlineNotice,
                 searchQuery = filters.search,
                 selectedCategory = filters.category,
@@ -192,10 +258,16 @@ class LibraryViewModel(
 
                 LibraryUiState(
                     isLoading = false,
+                    isRefreshing = paged.isRefreshing,
                     isLoadingMore = paged.isLoadingMore,
                     isOnline = isOnline,
                     error = null,
+                    refreshError = paged.refreshError,
                     loadMoreError = paged.loadMoreError,
+                    progressSnapshotFailed = userMeta.progress.hasFailed,
+                    isProgressCapped = !userMeta.progress.isComplete,
+                    isFavoritesCapped = userMeta.favorites.isCapped,
+                    favoritesLoadFailed = userMeta.favorites.hasFailed,
                     offlineInterruptedNotice = offlineNotice,
                     searchQuery = filters.search,
                     selectedCategory = effectiveCategory,
@@ -222,20 +294,54 @@ class LibraryViewModel(
             initialValue = LibraryUiState(isLoading = true)
         )
 
-    private fun loadInitialPage() {
+    private fun loadCatalogFromStart(preserveExistingOnFailure: Boolean) {
+        var cancelledCount = 0
+        if (initialOrRefreshJob?.isActive == true) {
+            initialOrRefreshJob?.cancel()
+            cancelledCount++
+        }
+        if (loadMoreJob?.isActive == true) {
+            loadMoreJob?.cancel()
+            cancelledCount++
+        }
+
         val epoch = catalogEpoch.incrementAndGet()
-        viewModelScope.launch {
+        _telemetrySnapshot.update {
+            it.copy(
+                initialRequests = if (preserveExistingOnFailure) it.initialRequests else it.initialRequests + 1,
+                refreshRequests = if (preserveExistingOnFailure) it.refreshRequests + 1 else it.refreshRequests,
+                cancelledRequests = it.cancelledRequests + cancelledCount
+            )
+        }
+
+        initialOrRefreshJob = viewModelScope.launch {
             pagingMutex.withLock {
                 if (epoch != catalogEpoch.get()) return@withLock
-                catalogState.value = PagedCatalogState(isLoading = true)
+                val cur = catalogState.value
+                catalogState.value = if (preserveExistingOnFailure && cur.recordsById.isNotEmpty()) {
+                    cur.copy(
+                        isLoading = false,
+                        isRefreshing = true,
+                        isLoadingMore = false,
+                        error = null,
+                        refreshError = null,
+                        loadMoreError = null
+                    )
+                } else {
+                    PagedCatalogState(isLoading = true)
+                }
             }
 
+            val startNs = System.nanoTime()
             val result = withContext(ioDispatcher) {
                 storyRepositoryProvider().fetchPublishedCatalogPage(pageSize = pageSize, startAfterCursor = null)
             }
+            val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
+            _telemetrySnapshot.update { it.copy(lastCatalogLatencyMs = elapsedMs) }
 
             pagingMutex.withLock {
                 if (epoch != catalogEpoch.get()) return@withLock
+                val cur = catalogState.value
                 result.onSuccess { page ->
                     val map = LinkedHashMap<String, CatalogRecord>()
                     page.records.forEach { rec ->
@@ -244,42 +350,65 @@ class LibraryViewModel(
                     val hasMore = page.hasMoreServerPages && page.records.isNotEmpty()
                     catalogState.value = PagedCatalogState(
                         isLoading = false,
+                        isRefreshing = false,
                         isLoadingMore = false,
                         recordsById = map,
                         nextCursor = page.cursor,
                         hasMoreServerPages = hasMore,
                         error = null,
+                        refreshError = null,
                         loadMoreError = null
                     )
                 }.onFailure { error ->
                     if (error is CancellationException) throw error
-                    catalogState.value = PagedCatalogState(
-                        isLoading = false,
-                        error = mapLibraryError(error)
-                    )
+                    _telemetrySnapshot.update { it.copy(failedRequests = it.failedRequests + 1) }
+                    val mapped = mapLibraryError(error)
+                    catalogState.value = if (preserveExistingOnFailure && cur.recordsById.isNotEmpty()) {
+                        cur.copy(
+                            isLoading = false,
+                            isRefreshing = false,
+                            isLoadingMore = false,
+                            refreshError = mapped
+                        )
+                    } else {
+                        PagedCatalogState(
+                            isLoading = false,
+                            isRefreshing = false,
+                            error = mapped
+                        )
+                    }
                 }
             }
         }
     }
 
     fun loadMore() {
-        viewModelScope.launch {
+        loadMoreJob = viewModelScope.launch {
             val requestParams = pagingMutex.withLock {
                 val cur = catalogState.value
-                if (cur.isLoading || cur.isLoadingMore || !cur.hasMoreServerPages) {
+                if (cur.isLoading || cur.isRefreshing || cur.isLoadingMore || !cur.hasMoreServerPages) {
+                    if (cur.isLoadingMore) {
+                        _telemetrySnapshot.update {
+                            it.copy(deduplicatedLoadMoreCalls = it.deduplicatedLoadMoreCalls + 1)
+                        }
+                    }
                     return@withLock null
                 }
                 catalogState.value = cur.copy(isLoadingMore = true, loadMoreError = null)
                 Triple(catalogEpoch.get(), cur.nextCursor, cur.recordsById.size)
             } ?: return@launch
 
+            _telemetrySnapshot.update { it.copy(loadMoreRequests = it.loadMoreRequests + 1) }
             val (epoch, cursor, previousSize) = requestParams
+            val startNs = System.nanoTime()
             val result = withContext(ioDispatcher) {
                 storyRepositoryProvider().fetchPublishedCatalogPage(
                     pageSize = pageSize,
                     startAfterCursor = cursor
                 )
             }
+            val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
+            _telemetrySnapshot.update { it.copy(lastCatalogLatencyMs = elapsedMs) }
 
             var shouldReloadFromStart = false
             pagingMutex.withLock {
@@ -305,6 +434,7 @@ class LibraryViewModel(
                     )
                 }.onFailure { error ->
                     if (error is CancellationException) throw error
+                    _telemetrySnapshot.update { it.copy(failedRequests = it.failedRequests + 1) }
                     val firestoreError = generateSequence(error) { it.cause }
                         .filterIsInstance<FirebaseFirestoreException>()
                         .firstOrNull()
@@ -323,7 +453,7 @@ class LibraryViewModel(
                 }
             }
             if (shouldReloadFromStart) {
-                loadInitialPage()
+                loadCatalogFromStart(preserveExistingOnFailure = false)
             }
         }
     }
@@ -333,7 +463,21 @@ class LibraryViewModel(
     }
 
     fun retryCatalog() {
-        loadInitialPage()
+        loadCatalogFromStart(preserveExistingOnFailure = false)
+        loadProgressSnapshotOnce(forceRefresh = true)
+        if (uiState.value.favoritesLoadFailed) {
+            favoritesRetryTrigger.update { it + 1 }
+        }
+    }
+
+    fun refreshCatalog() {
+        loadCatalogFromStart(preserveExistingOnFailure = true)
+        loadProgressSnapshotOnce(forceRefresh = true)
+        favoritesRetryTrigger.update { it + 1 }
+    }
+
+    fun retryProgressSnapshot() {
+        loadProgressSnapshotOnce(forceRefresh = true)
     }
 
     fun notifyOfflineSessionInterrupted() {

@@ -22,13 +22,30 @@ data class LibraryStoryItem(
     val progress: ReadingProgress?
 )
 
+data class LibraryTelemetrySnapshot(
+    val initialRequests: Int = 0,
+    val refreshRequests: Int = 0,
+    val loadMoreRequests: Int = 0,
+    val deduplicatedLoadMoreCalls: Int = 0,
+    val cancelledRequests: Int = 0,
+    val failedRequests: Int = 0,
+    val lastCatalogLatencyMs: Long = 0L,
+    val progressSnapshotFetches: Int = 0,
+    val progressSnapshotFailures: Int = 0
+)
+
 data class LibraryUiState(
     val isLoading: Boolean = true,
     val isRefreshing: Boolean = false,
     val isLoadingMore: Boolean = false,
     val isOnline: Boolean = true,
     val error: LibraryError? = null,
+    val refreshError: LibraryError? = null,
     val loadMoreError: LibraryError? = null,
+    val progressSnapshotFailed: Boolean = false,
+    val isProgressCapped: Boolean = false,
+    val isFavoritesCapped: Boolean = false,
+    val favoritesLoadFailed: Boolean = false,
     val offlineInterruptedNotice: Boolean = false,
     val searchQuery: String = "",
     val selectedCategory: String? = null,

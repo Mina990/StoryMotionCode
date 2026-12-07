@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.storymotion.app.data.remote.NetworkConnectivityChecker
 import com.storymotion.app.data.remote.StoryCatalogSource
+import com.storymotion.app.data.remote.StoryProgressResult
 import com.storymotion.app.data.remote.UserDataSource
 import com.storymotion.app.data.session.SessionPreparationState
 import com.storymotion.app.data.session.StorySessionManager
@@ -13,6 +14,7 @@ import com.storymotion.app.model.CatalogRecord
 import com.storymotion.app.model.ReadingProgress
 import com.storymotion.app.model.StorySummary
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.channels.Channel
@@ -32,13 +34,24 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+sealed interface StoryDetailsProgressState {
+    data object Loading : StoryDetailsProgressState
+    data object NotStarted : StoryDetailsProgressState
+    data class Loaded(val progress: ReadingProgress) : StoryDetailsProgressState
+    data class Error(val message: String) : StoryDetailsProgressState
+}
+
 sealed interface StoryDetailsLoadState {
     data object Loading : StoryDetailsLoadState
     data class Available(
         val summary: StorySummary,
         val isFavorite: Boolean,
+        val progressState: StoryDetailsProgressState = StoryDetailsProgressState.NotStarted,
+        val isFavoriteLoadError: Boolean = false
+    ) : StoryDetailsLoadState {
         val progress: ReadingProgress?
-    ) : StoryDetailsLoadState
+            get() = (progressState as? StoryDetailsProgressState.Loaded)?.progress
+    }
     data class Unavailable(val reason: String) : StoryDetailsLoadState
     data class Error(val message: String) : StoryDetailsLoadState
 }
@@ -58,10 +71,12 @@ class StoryDetailsViewModel(
     private val storyRepositoryProvider: () -> StoryCatalogSource,
     private val userDataRepositoryProvider: () -> UserDataSource,
     private val storySessionManager: StorySessionManager,
-    private val connectivityChecker: NetworkConnectivityChecker
+    private val connectivityChecker: NetworkConnectivityChecker,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) : ViewModel() {
 
     private val retryTrigger = MutableStateFlow(0)
+    private val progressRetryTrigger = MutableStateFlow(0)
     private val favoriteMutationPending = MutableStateFlow(false)
     private val favoriteError = MutableStateFlow<String?>(null)
 
@@ -76,6 +91,11 @@ class StoryDetailsViewModel(
         data class Found(val record: CatalogRecord?) : StoryLookup
         data class Failed(val message: String) : StoryLookup
     }
+
+    private data class FavoriteLookupState(
+        val isFavorite: Boolean = false,
+        val hasError: Boolean = false
+    )
 
     init {
         viewModelScope.launch {
@@ -112,7 +132,7 @@ class StoryDetailsViewModel(
                     }
             )
         }
-            .flowOn(Dispatchers.IO)
+            .flowOn(ioDispatcher)
             .catch { error ->
                 val firestoreError = generateSequence(error) { it.cause }
                     .filterIsInstance<FirebaseFirestoreException>()
@@ -124,32 +144,50 @@ class StoryDetailsViewModel(
             }
     }
 
-    private val favoritesFlow = flow {
-        emitAll(
-            userDataRepositoryProvider().observeFavorites(currentUserId)
-                .map { list -> list.any { it.storyId == storyId } }
-        )
-    }
-        .flowOn(Dispatchers.IO)
-        .catch { error ->
-            if (error is CancellationException) throw error
-            emit(false)
-        }
-
-    private val progressFlow = retryTrigger.flatMapLatest {
+    private val favoritesFlow = retryTrigger.flatMapLatest {
         flow {
-            emit(userDataRepositoryProvider().fetchStoryProgress(currentUserId, storyId))
+            emitAll(
+                userDataRepositoryProvider().observeStoryFavorite(currentUserId, storyId)
+                    .map { isFav -> FavoriteLookupState(isFavorite = isFav, hasError = false) }
+            )
         }
-            .flowOn(Dispatchers.IO)
+            .flowOn(ioDispatcher)
             .catch { error ->
                 if (error is CancellationException) throw error
-                emit(null)
+                Log.w(TAG, "Failed observing story favorite $storyId", error)
+                emit(FavoriteLookupState(isFavorite = false, hasError = true))
+            }
+    }
+
+    private val progressFlow = combine(retryTrigger, progressRetryTrigger) { storyRetry, progRetry ->
+        storyRetry to progRetry
+    }.flatMapLatest { (storyRetry, progRetry) ->
+        val forceRefresh = storyRetry > 0 || progRetry > 0
+        flow {
+            emit(StoryDetailsProgressState.Loading)
+            val result = withContext(ioDispatcher) {
+                userDataRepositoryProvider().fetchStoryProgressResult(
+                    userId = currentUserId,
+                    storyId = storyId,
+                    forceRefresh = forceRefresh
+                )
+            }
+            when (result) {
+                is StoryProgressResult.Found -> emit(StoryDetailsProgressState.Loaded(result.progress))
+                StoryProgressResult.NotFound -> emit(StoryDetailsProgressState.NotStarted)
+                is StoryProgressResult.LoadError -> emit(StoryDetailsProgressState.Error(result.message))
+            }
+        }
+            .catch { error ->
+                if (error is CancellationException) throw error
+                Log.w(TAG, "Failed fetching progress for $storyId", error)
+                emit(StoryDetailsProgressState.Error(error.message ?: "Could not load reading progress."))
             }
     }
 
     private data class UserStoryMeta(
-        val isFavorite: Boolean,
-        val progress: ReadingProgress?,
+        val favoriteLookup: FavoriteLookupState,
+        val progressState: StoryDetailsProgressState,
         val isFavUpdating: Boolean,
         val favError: String?
     )
@@ -159,8 +197,8 @@ class StoryDetailsViewModel(
         progressFlow,
         favoriteMutationPending,
         favoriteError
-    ) { isFav, prog, updating, favErr ->
-        UserStoryMeta(isFav, prog, updating, favErr)
+    ) { favLookup, progState, updating, favErr ->
+        UserStoryMeta(favLookup, progState, updating, favErr)
     }
 
     val uiState: StateFlow<StoryDetailsUiState> = combine(
@@ -177,8 +215,9 @@ class StoryDetailsViewModel(
                 is CatalogRecord.InvalidRecord -> StoryDetailsLoadState.Unavailable(rec.reason)
                 is CatalogRecord.ValidStory -> StoryDetailsLoadState.Available(
                     summary = rec.summary,
-                    isFavorite = meta.isFavorite,
-                    progress = meta.progress
+                    isFavorite = meta.favoriteLookup.isFavorite,
+                    progressState = meta.progressState,
+                    isFavoriteLoadError = meta.favoriteLookup.hasError
                 )
             }
         }
@@ -210,7 +249,12 @@ class StoryDetailsViewModel(
     )
 
     fun retryLoad() {
+        userDataRepositoryProvider().invalidateProgressCache(currentUserId)
         retryTrigger.update { it + 1 }
+    }
+
+    fun retryProgress() {
+        progressRetryTrigger.update { it + 1 }
     }
 
     fun toggleFavorite() {

@@ -932,4 +932,130 @@ class Phase4And5ComposeUiTest {
         composeRule.onNodeWithTag("story_card_p2_s2").assertIsDisplayed()
         assertEquals(0, composeRule.onAllNodesWithTag("library_loaded_scope_notice").fetchSemanticsNodes().size)
     }
+
+    @Test
+    fun `storyDetails shows explicit progress error and retry recovers without faking not started`() {
+        val sessionsDir = tempFolder.newFolder("details_prog_err")
+        val connectivity = FakeConnectivity(true)
+        val manager = StorySessionManager(
+            sessionsRootDir = sessionsDir,
+            legacyFilesRootDir = null,
+            okHttpClient = OkHttpClient(),
+            connectivityChecker = connectivity,
+            availableBytesProvider = { 512L * 1024L * 1024L },
+            allowLocalHttpForTests = true
+        )
+        val story = registerV3Story("/prog_err", "prog_err", "Lantern Mist", "Mystery")
+        val catalog = FakeStoryCatalog(listOf(story))
+        var shouldFail = true
+        val flakyUserData = object : UserDataSource {
+            override fun observeUserProfile(userId: String): Flow<UserProfile?> = flowOf(null)
+            override fun observeFavorites(userId: String): Flow<List<FavoriteRecord>> = flowOf(emptyList())
+            override fun observeProgress(userId: String): Flow<List<ReadingProgress>> = flowOf(emptyList())
+            override suspend fun fetchStoryProgress(userId: String, storyId: String): ReadingProgress? {
+                if (shouldFail) throw RuntimeException("Simulated progress lookup outage")
+                return ReadingProgress(storyId = storyId, currentPage = 1L, positionMs = 1500L, durationMs = 3000L, completed = false)
+            }
+            override suspend fun toggleFavorite(storyId: String, makeFavorite: Boolean): Result<Unit> = Result.success(Unit)
+        }
+        val vm = StoryDetailsViewModel(
+            storyId = "prog_err",
+            currentUserId = "uid_1",
+            storyRepositoryProvider = { catalog },
+            userDataRepositoryProvider = { flakyUserData },
+            storySessionManager = manager,
+            connectivityChecker = connectivity
+        )
+        composeRule.setContent {
+            StoryMotionTheme {
+                StoryDetailsScreen(viewModel = vm, onBack = {}, onEnterReaderGate = {})
+            }
+        }
+
+        composeRule.waitUntil(5000L) {
+            composeRule.onAllNodesWithTag("details_progress_error").fetchSemanticsNodes().isNotEmpty()
+        }
+        assertEquals(0, composeRule.onAllNodesWithText("Not started yet", substring = true).fetchSemanticsNodes().size)
+
+        shouldFail = false
+        composeRule.onNodeWithTag("details_progress_retry_button").performScrollTo().performClick()
+        composeRule.waitUntil(5000L) {
+            composeRule.onAllNodesWithTag("details_progress_error").fetchSemanticsNodes().isEmpty()
+        }
+    }
+
+    @Test
+    fun `libraryScreen shows progress error banner, capped notice, and refresh button triggers reload`() {
+        val initial = registerV3Story("/lib_init", "lib_init", "First Light", "Adventure")
+        val refreshed = registerV3Story("/lib_ref", "lib_ref", "Second Light", "Adventure")
+        var fetchPhase = 0
+        val catalog = object : StoryCatalogSource {
+            override suspend fun fetchPublishedCatalogPage(pageSize: Int, startAfterCursor: Any?): Result<CatalogPage> =
+                if (fetchPhase == 0) {
+                    Result.success(CatalogPage(listOf(CatalogRecord.ValidStory(initial)), cursor = null, hasMoreServerPages = false))
+                } else {
+                    Result.success(CatalogPage(listOf(CatalogRecord.ValidStory(initial), CatalogRecord.ValidStory(refreshed)), cursor = null, hasMoreServerPages = false))
+                }
+
+            override fun observePublishedStory(storyId: String): Flow<CatalogRecord?> = flowOf(null)
+        }
+        var failProgress = true
+        val userData = object : UserDataSource {
+            override fun observeUserProfile(userId: String): Flow<UserProfile?> = flowOf(null)
+            override fun observeFavorites(userId: String): Flow<List<FavoriteRecord>> = flowOf(
+                (1..200).map { FavoriteRecord(storyId = "fav_$it") }
+            )
+            override fun observeProgress(userId: String): Flow<List<ReadingProgress>> = flowOf(emptyList())
+            override suspend fun fetchProgressSnapshotResult(
+                userId: String,
+                forceRefresh: Boolean
+            ): Result<com.storymotion.app.data.remote.ProgressSnapshotResult> =
+                if (failProgress) {
+                    Result.failure(RuntimeException("Snapshot temporarily unavailable"))
+                } else {
+                    Result.success(
+                        com.storymotion.app.data.remote.ProgressSnapshotResult(emptyMap(), isComplete = true)
+                    )
+                }
+            override suspend fun toggleFavorite(storyId: String, makeFavorite: Boolean): Result<Unit> = Result.success(Unit)
+        }
+        val vm = LibraryViewModel(
+            currentUserId = "uid_1",
+            storyRepositoryProvider = { catalog },
+            userDataRepositoryProvider = { userData },
+            connectivityChecker = FakeConnectivity(true)
+        )
+
+        composeRule.setContent {
+            StoryMotionTheme {
+                LibraryScreen(
+                    viewModel = vm,
+                    listState = rememberLazyListState(),
+                    onStoryClick = {},
+                    onOpenSettings = {}
+                )
+            }
+        }
+
+        composeRule.waitUntil(5000L) {
+            composeRule.onAllNodesWithTag("library_progress_error_banner").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag("library_user_data_capped_notice").assertIsDisplayed()
+
+        failProgress = false
+        composeRule.onNodeWithTag("library_retry_progress_button").performClick()
+        composeRule.waitUntil(5000L) {
+            composeRule.onAllNodesWithTag("library_progress_error_banner").fetchSemanticsNodes().isEmpty()
+        }
+
+        fetchPhase = 1
+        composeRule.onNodeWithTag("library_refresh_button").performScrollTo().performClick()
+        composeRule.waitUntil(5000L) {
+            ShadowLooper.idleMainLooper()
+            vm.uiState.value.totalCatalogCount == 2 && !vm.uiState.value.isRefreshing
+        }
+        assertEquals(1, vm.telemetrySnapshot.value.refreshRequests)
+        composeRule.onNodeWithTag("library_list").performScrollToNode(hasTestTag("story_card_lib_ref"))
+        composeRule.onNodeWithTag("story_card_lib_ref").assertIsDisplayed()
+    }
 }
