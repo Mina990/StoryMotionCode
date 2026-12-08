@@ -1,0 +1,342 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const WORKFLOW_PATH = path.resolve(__dirname, "..", ".github", "workflows", "ci.yml");
+
+function parseScalar(raw) {
+  const trimmed = raw.trim();
+  if (trimmed === "true") return true;
+  if (trimmed === "false") return false;
+  if (trimmed === "null") return null;
+  if (/^-?\d+$/.test(trimmed)) return Number(trimmed);
+  if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+    const inner = trimmed.slice(1, -1).trim();
+    if (!inner) return [];
+    return inner.split(",").map((item) => parseScalar(item));
+  }
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
+}
+
+function stripInlineComment(line) {
+  let quote = null;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (quote) {
+      if (ch === quote && line[i - 1] !== "\\") quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "#" && (i === 0 || /\s/.test(line[i - 1]))) {
+      return line.slice(0, i);
+    }
+  }
+  return line;
+}
+
+function parseWorkflowYaml(yamlText) {
+  const rawLines = yamlText.split(/\r?\n/);
+  const lines = [];
+  for (const raw of rawLines) {
+    const noComment = stripInlineComment(raw);
+    if (!noComment.trim()) continue;
+    const indent = noComment.match(/^ */)[0].length;
+    lines.push({ indent, text: noComment.trimEnd() });
+  }
+
+  let index = 0;
+
+  function parseBlockScalar(parentIndent, style) {
+    const chunks = [];
+    let baseIndent = null;
+    while (index < lines.length) {
+      const entry = lines[index];
+      if (entry.indent <= parentIndent) break;
+      if (baseIndent === null) baseIndent = entry.indent;
+      chunks.push(entry.text.slice(baseIndent));
+      index += 1;
+    }
+    return style.startsWith(">") ? chunks.join(" ") : chunks.join("\n");
+  }
+
+  function parseNode(expectedIndent) {
+    if (index >= lines.length) return {};
+    const first = lines[index];
+    if (first.indent < expectedIndent) return {};
+    if (first.text.trimStart().startsWith("- ")) {
+      return parseSequence(first.indent);
+    }
+    return parseMapping(first.indent);
+  }
+
+  function parseSequence(seqIndent) {
+    const arr = [];
+    while (index < lines.length) {
+      const entry = lines[index];
+      if (entry.indent < seqIndent) break;
+      if (entry.indent > seqIndent || !entry.text.trimStart().startsWith("- ")) break;
+
+      const afterDash = entry.text.slice(seqIndent + 2);
+      const itemContentIndent = seqIndent + 2;
+      index += 1;
+
+      if (!afterDash.trim()) {
+        arr.push(parseNode(itemContentIndent));
+        continue;
+      }
+
+      const colonIdx = afterDash.indexOf(":");
+      if (colonIdx !== -1 && (colonIdx === afterDash.length - 1 || afterDash[colonIdx + 1] === " ")) {
+        const key = afterDash.slice(0, colonIdx).trim();
+        const rest = afterDash.slice(colonIdx + 1).trim();
+        const obj = {};
+        if (!rest) {
+          obj[key] = parseNode(itemContentIndent + 1);
+        } else if (rest === "|" || rest === "|-" || rest === ">" || rest === ">-") {
+          obj[key] = parseBlockScalar(itemContentIndent, rest);
+        } else {
+          obj[key] = parseScalar(rest);
+        }
+        while (index < lines.length && lines[index].indent === itemContentIndent) {
+          const sibling = lines[index].text.trimStart();
+          if (sibling.startsWith("- ")) break;
+          Object.assign(obj, parseMapping(itemContentIndent));
+        }
+        arr.push(obj);
+      } else {
+        arr.push(parseScalar(afterDash));
+      }
+    }
+    return arr;
+  }
+
+  function parseMapping(mapIndent) {
+    const obj = {};
+    while (index < lines.length) {
+      const entry = lines[index];
+      if (entry.indent < mapIndent) break;
+      if (entry.indent > mapIndent) {
+        throw new Error(`Unexpected indentation near: ${entry.text}`);
+      }
+      const trimmed = entry.text.trimStart();
+      if (trimmed.startsWith("- ")) break;
+      const colonIdx = trimmed.indexOf(":");
+      if (colonIdx === -1) {
+        throw new Error(`Expected key:value near: ${entry.text}`);
+      }
+      const key = trimmed.slice(0, colonIdx).trim();
+      const rest = trimmed.slice(colonIdx + 1).trim();
+      index += 1;
+
+      if (!rest) {
+        if (index < lines.length && lines[index].indent > mapIndent) {
+          obj[key] = parseNode(lines[index].indent);
+        } else {
+          obj[key] = null;
+        }
+      } else if (rest === "|" || rest === "|-" || rest === ">" || rest === ">-") {
+        obj[key] = parseBlockScalar(mapIndent, rest);
+      } else {
+        obj[key] = parseScalar(rest);
+      }
+    }
+    return obj;
+  }
+
+  return parseMapping(0);
+}
+
+function evaluateJobIf(expr, ctx) {
+  if (!expr) return true;
+  let jsExpr = String(expr)
+    .replace(/github\.event_name/g, JSON.stringify(ctx.event_name))
+    .replace(/github\.ref/g, JSON.stringify(ctx.ref));
+  // Strict safety check: allow only literals, parens, &&, ||, ==, !=, spaces.
+  if (!/^[\s()&|=!'"A-Za-z0-9_./-]+$/.test(jsExpr)) {
+    throw new Error(`Unsupported workflow expression: ${expr}`);
+  }
+  return Boolean(Function(`"use strict"; return (${jsExpr});`)());
+}
+
+test("ci.yml enforces strict least-privilege permissions, zero pull_request_target, and branch triggers", () => {
+  const yamlText = fs.readFileSync(WORKFLOW_PATH, "utf8");
+  const workflow = parseWorkflowYaml(yamlText);
+
+  assert.deepEqual(workflow.permissions, { contents: "read" });
+  assert.equal("pull_request_target" in workflow.on, false);
+  assert.deepEqual(workflow.on.push.branches, ["main"]);
+  assert.equal("pull_request" in workflow.on, true);
+  assert.equal("workflow_dispatch" in workflow.on, true);
+});
+
+test("ci.yml event and ref matrix strictly isolates untrusted PRs and non-main refs from protected Firebase secrets", () => {
+  const workflow = parseWorkflowYaml(fs.readFileSync(WORKFLOW_PATH, "utf8"));
+  const { jobs } = workflow;
+
+  assert.ok(jobs["android-pr-checks"]);
+  assert.ok(jobs["workflow-dispatch-ref-guard"]);
+  assert.ok(jobs.android);
+
+  const scenarios = [
+    {
+      name: "fork pull_request",
+      ctx: { event_name: "pull_request", ref: "refs/pull/15/merge" },
+      expectPrChecks: true,
+      expectDispatchGuard: false,
+      expectProtectedAndroid: false,
+    },
+    {
+      name: "same-repo branch pull_request",
+      ctx: { event_name: "pull_request", ref: "refs/pull/16/merge" },
+      expectPrChecks: true,
+      expectDispatchGuard: false,
+      expectProtectedAndroid: false,
+    },
+    {
+      name: "non-main push",
+      ctx: { event_name: "push", ref: "refs/heads/feature/security-test" },
+      expectPrChecks: false,
+      expectDispatchGuard: false,
+      expectProtectedAndroid: false,
+    },
+    {
+      name: "non-main workflow_dispatch",
+      ctx: { event_name: "workflow_dispatch", ref: "refs/heads/feature/security-test" },
+      expectPrChecks: false,
+      expectDispatchGuard: true,
+      expectProtectedAndroid: false,
+    },
+    {
+      name: "main push",
+      ctx: { event_name: "push", ref: "refs/heads/main" },
+      expectPrChecks: false,
+      expectDispatchGuard: false,
+      expectProtectedAndroid: true,
+    },
+    {
+      name: "main workflow_dispatch",
+      ctx: { event_name: "workflow_dispatch", ref: "refs/heads/main" },
+      expectPrChecks: false,
+      expectDispatchGuard: false,
+      expectProtectedAndroid: true,
+    },
+  ];
+
+  for (const scenario of scenarios) {
+    assert.equal(
+      evaluateJobIf(jobs["android-pr-checks"].if, scenario.ctx),
+      scenario.expectPrChecks,
+      `android-pr-checks mismatch for ${scenario.name}`
+    );
+    assert.equal(
+      evaluateJobIf(jobs["workflow-dispatch-ref-guard"].if, scenario.ctx),
+      scenario.expectDispatchGuard,
+      `workflow-dispatch-ref-guard mismatch for ${scenario.name}`
+    );
+    assert.equal(
+      evaluateJobIf(jobs.android.if, scenario.ctx),
+      scenario.expectProtectedAndroid,
+      `android mismatch for ${scenario.name}`
+    );
+  }
+});
+
+test("secret-free PR and auxiliary jobs contain zero environments or Firebase secret references", () => {
+  const workflow = parseWorkflowYaml(fs.readFileSync(WORKFLOW_PATH, "utf8"));
+
+  for (const jobName of ["android-pr-checks", "workflow-dispatch-ref-guard", "schema", "firestore-emulator"]) {
+    const job = workflow.jobs[jobName];
+    assert.ok(job, `Missing job ${jobName}`);
+    assert.equal(job.environment, undefined, `Job ${jobName} must not attach any environment`);
+    const serialized = JSON.stringify(job);
+    assert.equal(/GOOGLE_SERVICES_JSON/.test(serialized), false, `Job ${jobName} references Firebase secrets`);
+    assert.equal(/EXPECTED_GOOGLE_SERVICES_SHA256/.test(serialized), false, `Job ${jobName} references SHA var`);
+    assert.equal(/ci-firebase-config/.test(serialized), false, `Job ${jobName} references protected environment`);
+  }
+
+  const prSerialized = JSON.stringify(workflow.jobs["android-pr-checks"]);
+  assert.match(prSerialized, /:app:assembleDebug/);
+  assert.match(prSerialized, /Missing app\/google-services\.json/);
+  assert.match(prSerialized, /npm run test:gradle-guard/);
+  assert.match(
+    prSerialized,
+    /:app:testDebugUnitTest -Pstorymotion\.allowMissingGoogleServicesForUnitTests=true/
+  );
+});
+
+test("protected android job enforces ci-firebase-config, runtime ref guard, SHA-256 enforcement, Release pre-checks without signing secrets, and always cleanup", () => {
+  const workflow = parseWorkflowYaml(fs.readFileSync(WORKFLOW_PATH, "utf8"));
+  const androidJob = workflow.jobs.android;
+
+  assert.equal(androidJob.environment, "ci-firebase-config");
+  assert.ok(Array.isArray(androidJob.steps));
+
+  const runtimeGuardStep = androidJob.steps.find(
+    (s) => typeof s.run === "string" && s.run.includes("GITHUB_REF") && s.run.includes("refs/heads/main")
+  );
+  assert.ok(runtimeGuardStep, "Missing explicit runtime GITHUB_REF/GITHUB_EVENT_NAME guard step");
+
+  const provisionFirebaseStep = androidJob.steps.find(
+    (s) =>
+      typeof s.run === "string" &&
+      s.run.includes("scripts/validate-firebase-config.mjs --provision-ci app/google-services.json --require-expected-sha256")
+  );
+  assert.ok(provisionFirebaseStep, "Missing mandatory --require-expected-sha256 Firebase provision step");
+  assert.equal(
+    provisionFirebaseStep.env?.GOOGLE_SERVICES_JSON,
+    "${{ secrets.GOOGLE_SERVICES_JSON }}"
+  );
+  assert.equal(
+    provisionFirebaseStep.env?.GOOGLE_SERVICES_JSON_BASE64,
+    "${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}"
+  );
+  assert.equal(
+    provisionFirebaseStep.env?.EXPECTED_GOOGLE_SERVICES_SHA256,
+    "${{ vars.EXPECTED_GOOGLE_SERVICES_SHA256 }}"
+  );
+
+  const keystoreStep = androidJob.steps.find(
+    (s) =>
+      typeof s.run === "string" &&
+      s.run.includes("scripts/provision-ci-debug-keystore.mjs --provision-ci debug.keystore")
+  );
+  assert.ok(keystoreStep, "Missing ephemeral CI debug keystore provision step");
+
+  const releaseStep = androidJob.steps.find(
+    (s) => typeof s.run === "string" && s.run.includes(":app:processReleaseGoogleServices")
+  );
+  assert.ok(releaseStep, "Missing Release signing-secret-free verification step");
+  for (const task of [
+    ":app:processReleaseGoogleServices",
+    ":app:compileReleaseKotlin",
+    ":app:compileReleaseJavaWithJavac",
+    ":app:dexBuilderRelease",
+    ":app:mergeExtDexRelease",
+    ":app:mergeDexRelease",
+    ":app:bundleReleaseResources",
+    ":app:lintVitalRelease",
+  ]) {
+    assert.ok(releaseStep.run.includes(task), `Missing Release verification task ${task}`);
+  }
+  // Ensure signed Release APK/AAB packaging is not invoked without upload keystore secrets.
+  assert.equal(/assembleRelease|bundleRelease(?![A-Za-z])|packageRelease/.test(releaseStep.run), false);
+
+  const cleanupStep = androidJob.steps.find(
+    (s) =>
+      typeof s.run === "string" &&
+      s.run.includes("scripts/validate-firebase-config.mjs --cleanup-ci app/google-services.json") &&
+      s.run.includes("scripts/provision-ci-debug-keystore.mjs --cleanup-ci debug.keystore")
+  );
+  assert.ok(cleanupStep, "Missing cleanup step");
+  assert.equal(cleanupStep.if, "always()");
+});

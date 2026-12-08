@@ -5,10 +5,11 @@
   "description": "Reproducible StoryMotion Schema v2 manifest validation and Firestore Security Rules test suite.",
   "scripts": {
     "test:schema": "node --test schema/validate-story-bundle.test.mjs",
-    "test:ci": "node --test scripts/validate-firebase-config.test.mjs",
+    "test:ci": "node --test scripts/validate-firebase-config.test.mjs scripts/provision-ci-debug-keystore.test.mjs scripts/validate-ci-workflow-security.test.mjs",
+    "test:gradle-guard": "node --test scripts/validate-gradle-firebase-tasks.test.mjs",
     "test:rules": "node scripts/run-with-emulator-env.mjs firestore.test.js",
     "test:studio": "node scripts/run-with-emulator-env.mjs studio/admin-studio.test.mjs",
-    "test:all": "npm run test:schema && npm run test:ci && npm run test:rules && npm run test:studio"
+    "test:all": "npm run test:schema && npm run test:ci && npm run test:gradle-guard && npm run test:rules && npm run test:studio"
   },
   "devDependencies": {
     "@firebase/rules-unit-testing": "^5.0.1"

@@ -1,0 +1,285 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, "..");
+
+function resolveGradleCommand(projectDir) {
+  const gradlewPath = path.join(projectDir, "gradlew");
+  const distDir = path.join(os.homedir(), ".gradle", "wrapper", "dists");
+  const hasWrapperCache = fs.existsSync(distDir) && fs.readdirSync(distDir).length > 0;
+  if (fs.existsSync(gradlewPath) && (process.env.CI === "true" || hasWrapperCache)) {
+    return gradlewPath;
+  }
+  return "gradle";
+}
+
+function makeValidFirebaseConfig({ extraClients = [] } = {}) {
+  return {
+    project_info: {
+      project_id: "storymotion-1d8cb",
+      project_number: "100000000000",
+    },
+    client: [
+      {
+        client_info: {
+          mobilesdk_app_id: "1:100000000000:android:0000000000000000",
+          android_client_info: {
+            package_name: "com.storymotion.app",
+          },
+        },
+        oauth_client: [
+          {
+            client_id: "100000000000-testplaceholder.apps.googleusercontent.com",
+            client_type: 3,
+          },
+        ],
+        api_key: [{ current_key: "test-placeholder-api-key-only" }],
+      },
+      ...extraClients,
+    ],
+    configuration_version: "1",
+  };
+}
+
+function createIsolatedGradleWorkspace() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sm-gradle-guard-"));
+  for (const rel of [
+    "settings.gradle.kts",
+    "build.gradle.kts",
+    "gradle.properties",
+    "gradlew",
+    ".env.example",
+  ]) {
+    const src = path.join(REPO_ROOT, rel);
+    if (fs.existsSync(src)) {
+      fs.copyFileSync(src, path.join(dir, rel));
+    }
+  }
+  if (fs.existsSync(path.join(dir, "gradlew"))) {
+    fs.chmodSync(path.join(dir, "gradlew"), 0o755);
+  }
+  fs.cpSync(path.join(REPO_ROOT, "gradle"), path.join(dir, "gradle"), { recursive: true });
+  fs.cpSync(path.join(REPO_ROOT, "buildSrc"), path.join(dir, "buildSrc"), { recursive: true });
+
+  const appDir = path.join(dir, "app");
+  fs.mkdirSync(appDir, { recursive: true });
+  fs.copyFileSync(path.join(REPO_ROOT, "app", "build.gradle.kts"), path.join(appDir, "build.gradle.kts"));
+  if (fs.existsSync(path.join(REPO_ROOT, "app", "proguard-rules.pro"))) {
+    fs.copyFileSync(
+      path.join(REPO_ROOT, "app", "proguard-rules.pro"),
+      path.join(appDir, "proguard-rules.pro")
+    );
+  }
+
+  const mainDir = path.join(appDir, "src", "main");
+  fs.mkdirSync(mainDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(mainDir, "AndroidManifest.xml"),
+    '<manifest xmlns:android="http://schemas.android.com/apk/res/android">\n  <application />\n</manifest>\n',
+    "utf8"
+  );
+
+  const testSrcDir = path.join(appDir, "src", "test", "java", "com", "storymotion", "app");
+  fs.mkdirSync(testSrcDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(testSrcDir, "GuardSmokeTest.kt"),
+    [
+      "package com.storymotion.app",
+      "",
+      "import org.junit.Assert.assertTrue",
+      "import org.junit.Test",
+      "",
+      "class GuardSmokeTest {",
+      "  @Test",
+      "  fun smokePasses() {",
+      "    assertTrue(true)",
+      "  }",
+      "}",
+      "",
+    ].join("\n"),
+    "utf8"
+  );
+
+  return dir;
+}
+
+function runGradle(projectDir, args) {
+  const cmd = resolveGradleCommand(projectDir);
+  const res = spawnSync(cmd, ["--project-dir", projectDir, ...args], {
+    cwd: projectDir,
+    encoding: "utf8",
+    timeout: 180000,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  return {
+    status: res.status ?? 1,
+    stdout: res.stdout || "",
+    stderr: res.stderr || "",
+    output: `${res.stdout || ""}\n${res.stderr || ""}`,
+  };
+}
+
+function assertFailsClosed(projectDir, args, expectedPattern) {
+  const res = runGradle(projectDir, args);
+  assert.notEqual(res.status, 0, `Expected failure for gradle ${args.join(" ")}, got 0.\n${res.output}`);
+  if (expectedPattern) {
+    assert.match(
+      res.output,
+      expectedPattern,
+      `Output mismatch for gradle ${args.join(" ")}:\n${res.output}`
+    );
+  }
+  return res;
+}
+
+test("Gradle Firebase guard enforces exact unit-test allowlist, Configuration Cache reuse, and variant/config hardening", { timeout: 600000 }, () => {
+  const workspace = createIsolatedGradleWorkspace();
+  try {
+    // 1. Default fail-closed Debug APK assembly without app/google-services.json
+    assertFailsClosed(workspace, [":app:assembleDebug", "--no-configuration-cache"], /Missing app\/google-services\.json/);
+
+    // 2. Unit-test bypass succeeds with Configuration Cache disabled, then stores & reuses CC entry safely
+    const ccDisabled = runGradle(workspace, [
+      ":app:testDebugUnitTest",
+      "--tests",
+      "com.storymotion.app.GuardSmokeTest",
+      "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true",
+      "--no-configuration-cache",
+    ]);
+    assert.equal(ccDisabled.status, 0, ccDisabled.output);
+
+    const ccFirst = runGradle(workspace, [
+      ":app:testDebugUnitTest",
+      "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true",
+      "--configuration-cache",
+    ]);
+    assert.equal(ccFirst.status, 0, ccFirst.output);
+
+    const ccSecond = runGradle(workspace, [
+      ":app:testDebugUnitTest",
+      "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true",
+      "--configuration-cache",
+    ]);
+    assert.equal(ccSecond.status, 0, ccSecond.output);
+    assert.match(ccSecond.output, /Configuration cache entry reused\./);
+
+    // 3. Even with CC warm and property=true, all disallowed CLI forms fail closed
+    const rejectedCommands = [
+      ["aD", "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true", "--configuration-cache"],
+      ["tDUT", "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true"],
+      ["testDebugUnitTest", "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true"],
+      ["test", "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true"],
+      [":test", "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true"],
+      [":other:test", "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true"],
+      [":app:testDebugUnitTest", "aD", "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true"],
+      ["aD", ":app:testDebugUnitTest", "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true"],
+      [":app:testDebugUnitTest", ":app:assembleDebug", "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true"],
+      [":app:testDebugUnitTest", ":app:compileDebugKotlin", "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true"],
+      [":app:testDebugUnitTest", "--tests", "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true"],
+      [":app:testDebugUnitTest", "--tests", "-x", "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true"],
+    ];
+    for (const cmdArgs of rejectedCommands) {
+      assertFailsClosed(workspace, cmdArgs);
+    }
+
+    // 4. storymotion.googleServicesConfigPath works ONLY for :app:validateFirebaseConfig, never for :app:assembleDebug
+    const altConfigPath = path.join(workspace, "app", "test-only-config.json");
+    fs.writeFileSync(altConfigPath, JSON.stringify(makeValidFirebaseConfig()), "utf8");
+    const validateOk = runGradle(workspace, [
+      ":app:validateFirebaseConfig",
+      "-Pstorymotion.googleServicesConfigPath=test-only-config.json",
+    ]);
+    assert.equal(validateOk.status, 0, validateOk.output);
+
+    assertFailsClosed(
+      workspace,
+      [":app:assembleDebug", "-Pstorymotion.googleServicesConfigPath=test-only-config.json"],
+      /Missing app\/google-services\.json/
+    );
+
+    // 5. Reject duplicate Android clients in config
+    const dupConfigPath = path.join(workspace, "app", "dup-config.json");
+    const validSample = makeValidFirebaseConfig();
+    fs.writeFileSync(
+      dupConfigPath,
+      JSON.stringify(makeValidFirebaseConfig({ extraClients: [validSample.client[0]] })),
+      "utf8"
+    );
+    assertFailsClosed(
+      workspace,
+      [":app:validateFirebaseConfig", "-Pstorymotion.googleServicesConfigPath=dup-config.json"],
+      /duplicate Android client entries \(2\)/
+    );
+
+    // 6. Reject variant-specific overrides under app/src/**/google-services.json (even when unit-test bypass is set)
+    for (const variantRel of [
+      path.join("app", "src", "debug", "google-services.json"),
+      path.join("app", "src", "release", "google-services.json"),
+      path.join("app", "src", "freeDebug", "google-services.json"),
+    ]) {
+      const variantFile = path.join(workspace, variantRel);
+      fs.mkdirSync(path.dirname(variantFile), { recursive: true });
+      fs.writeFileSync(variantFile, JSON.stringify(makeValidFirebaseConfig()), "utf8");
+      try {
+        assertFailsClosed(
+          workspace,
+          [
+            ":app:testDebugUnitTest",
+            "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true",
+          ],
+          /Variant-specific Firebase overrides are prohibited/
+        );
+      } finally {
+        fs.rmSync(variantFile, { force: true });
+      }
+    }
+
+    // 7. With temporary synthetic test config + temp debug keystore inside tmpdir, Release signing-secret-free verification succeeds
+    const canonicalConfig = path.join(workspace, "app", "google-services.json");
+    fs.writeFileSync(canonicalConfig, JSON.stringify(makeValidFirebaseConfig()), "utf8");
+    const tempKeystore = path.join(workspace, "debug.keystore");
+    execFileSync(
+      "keytool",
+      [
+        "-genkeypair",
+        "-noprompt",
+        "-keystore",
+        tempKeystore,
+        "-alias",
+        "androiddebugkey",
+        "-storepass",
+        "android",
+        "-keypass",
+        "android",
+        "-keyalg",
+        "RSA",
+        "-keysize",
+        "2048",
+        "-validity",
+        "30",
+        "-dname",
+        "CN=Test,O=Test,C=US",
+      ],
+      { stdio: "ignore" }
+    );
+    const releaseCheck = runGradle(workspace, [
+      ":app:processReleaseGoogleServices",
+      ":app:compileReleaseKotlin",
+      ":app:compileReleaseJavaWithJavac",
+      ":app:dexBuilderRelease",
+      ":app:mergeExtDexRelease",
+      ":app:mergeDexRelease",
+      ":app:bundleReleaseResources",
+      ":app:lintVitalRelease",
+    ]);
+    assert.equal(releaseCheck.status, 0, releaseCheck.output);
+  } finally {
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});

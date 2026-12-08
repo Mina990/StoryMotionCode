@@ -90,21 +90,33 @@ secrets {
   ignoreList.add("FIREBASE_APPCHECK_DEBUG_TOKEN")
 }
 
-val requestedTaskNames = gradle.startParameter.taskNames.map { it.substringAfterLast(':').lowercase() }
-val runnableOrPackagingTaskRequested = requestedTaskNames.any { name ->
-  name.contains("assemble") ||
-    name.contains("package") ||
-    name.contains("bundle") ||
-    name.contains("install") ||
-    name.contains("googleservices") ||
-    name.contains("lint") ||
-    name == "build" ||
-    name == "check" ||
-    name.contains("connected")
+val rawTaskTokens = gradle.startParameter.taskNames
+
+fun isStrictAppUnitTestInvocation(tokens: List<String>): Boolean {
+  if (tokens.isEmpty()) return false
+  var idx = 0
+  var lastWasPermittedUnitTest = false
+  while (idx < tokens.size) {
+    val token = tokens[idx]
+    if (token == ":app:testDebugUnitTest") {
+      lastWasPermittedUnitTest = true
+      idx += 1
+    } else if (
+      token == "--tests" &&
+      lastWasPermittedUnitTest &&
+      idx + 1 < tokens.size &&
+      tokens[idx + 1].isNotBlank() &&
+      !tokens[idx + 1].startsWith("-")
+    ) {
+      idx += 2
+    } else {
+      return false
+    }
+  }
+  return true
 }
-val isUnitTestOnlyInvocation =
-  !runnableOrPackagingTaskRequested &&
-    requestedTaskNames.any { it == "test" || it.endsWith("unittest") }
+
+val isUnitTestOnlyInvocation = isStrictAppUnitTestInvocation(rawTaskTokens)
 
 val allowMissingConfigForUnitTestsOnly =
   providers.gradleProperty("storymotion.allowMissingGoogleServicesForUnitTests")
@@ -121,18 +133,66 @@ googleServices {
 
 val validateFirebaseConfig = tasks.register<ValidateFirebaseConfigTask>("validateFirebaseConfig") {
   group = "verification"
-  description = "Validates app/google-services.json project_id and package_name without printing credentials."
+  description = "Validates canonical app/google-services.json without printing credentials and rejects variant overrides."
   val overridePath = providers.gradleProperty("storymotion.googleServicesConfigPath").orNull
-  val allowOverrideForValidationTask = requestedTaskNames == listOf("validatefirebaseconfig")
+  val allowOverrideForValidationTask =
+    rawTaskTokens == listOf(":app:validateFirebaseConfig") ||
+      rawTaskTokens == listOf("validateFirebaseConfig")
   val targetFile = if (allowOverrideForValidationTask && !overridePath.isNullOrBlank()) {
     layout.projectDirectory.file(overridePath)
   } else {
     layout.projectDirectory.file("google-services.json")
   }
+  appProjectDir.set(layout.projectDirectory)
   googleServicesFiles.from(targetFile)
+  forbiddenVariantFiles.from(
+    layout.projectDirectory.dir("src").asFileTree.matching {
+      include("**/google-services.json")
+    }
+  )
   expectedProjectId.set("storymotion-1d8cb")
   expectedPackageName.set("com.storymotion.app")
   allowMissingForUnitTestsOnly.set(allowMissingConfigForUnitTestsOnly)
+}
+
+fun isDisallowedUnderUnitTestException(taskName: String): Boolean {
+  return taskName == "build" ||
+    taskName == "check" ||
+    taskName == "packageDebug" ||
+    taskName == "packageDebugAndroidTest" ||
+    taskName.startsWith("assemble") ||
+    taskName.startsWith("packageRelease") ||
+    taskName.startsWith("packageDebugBundle") ||
+    taskName.startsWith("packageDebugUniversalApk") ||
+    taskName.startsWith("bundle") && !taskName.startsWith("bundleDebugClassesTo") ||
+    taskName.startsWith("install") ||
+    taskName.startsWith("uninstall") ||
+    taskName.startsWith("connected") ||
+    taskName.startsWith("lint") ||
+    taskName.startsWith("validateSigning") ||
+    taskName.startsWith("sign") ||
+    taskName.startsWith("dexBuilder") ||
+    taskName.startsWith("mergeDex") ||
+    taskName.startsWith("mergeExtDex") ||
+    taskName.contains("AndroidTest") ||
+    taskName.contains("Release")
+}
+
+// Supplemental cache-miss safeguard only: when Configuration Cache is reused, whenReady is not invoked;
+// primary enforcement relies on the exact CLI allowlist keyed into Configuration Cache entries.
+gradle.taskGraph.whenReady {
+  if (allowMissingConfigForUnitTestsOnly) {
+    val disallowed = allTasks
+      .filter { it.project.path == ":app" && isDisallowedUnderUnitTestException(it.name) }
+      .map { it.path }
+    if (disallowed.isNotEmpty()) {
+      validateFirebaseConfig.configure { allowMissingForUnitTestsOnly.set(false) }
+      throw GradleException(
+        "Unit-test-only Firebase bypass is restricted strictly to :app:testDebugUnitTest; disallowed tasks scheduled: " +
+          disallowed.joinToString(", ")
+      )
+    }
+  }
 }
 
 tasks.configureEach {
@@ -140,7 +200,9 @@ tasks.configureEach {
     (name.startsWith("process") && name.endsWith("GoogleServices")) ||
     name.startsWith("assemble") ||
     name.startsWith("package") ||
-    name.startsWith("bundle")
+    name.startsWith("bundle") ||
+    name.startsWith("lint") ||
+    name.startsWith("install")
   ) {
     dependsOn(validateFirebaseConfig)
   }

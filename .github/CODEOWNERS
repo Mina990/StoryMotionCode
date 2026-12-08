@@ -1,0 +1,17 @@
+# Declarative code ownership for security-sensitive StoryMotion CI, build, and rules files.
+# Note: StoryMotionCode currently has a single maintainer (@Mina990); do NOT enable mandatory
+# independent approvals or Code Owner approval gates that would deadlock self-reviewed merges.
+
+/.github/workflows/                   @Mina990
+/.github/CODEOWNERS                   @Mina990
+/app/build.gradle.kts                 @Mina990
+/buildSrc/                            @Mina990
+/gradle.properties                    @Mina990
+/package.json                         @Mina990
+/scripts/validate-firebase-config.mjs @Mina990
+/scripts/validate-firebase-config.test.mjs @Mina990
+/scripts/provision-ci-debug-keystore.mjs @Mina990
+/scripts/provision-ci-debug-keystore.test.mjs @Mina990
+/scripts/validate-gradle-firebase-tasks.test.mjs @Mina990
+/scripts/validate-ci-workflow-security.test.mjs @Mina990
+/firestore.rules                      @Mina990
