@@ -159,9 +159,84 @@ function isStudioOwnedAuthUser(user, record) {
   if (!user || !record) return false;
   if (user.localId !== record.uid) return false;
   if ((user.email || "") !== (record.email || "")) return false;
+  if (record.displayName && user.displayName !== record.displayName) return false;
   if (typeof user.createdAt !== "string" || user.createdAt.length === 0) return false;
   if (user.createdAt !== record.createdAt) return false;
   return parseStudioAuthAttrs(user.customAttributes).__smTestRunId === record.runId;
+}
+
+function verifyStudioRollbackOwnership(user, { uid, email, password, attemptDisplayName, runId }) {
+  if (!user || user.localId !== uid) {
+    return { owned: false, reason: "localId mismatch" };
+  }
+  if ((user.email || "") !== (email || "")) {
+    return { owned: false, reason: "email mismatch" };
+  }
+  if (typeof user.displayName !== "string" || user.displayName !== attemptDisplayName) {
+    return { owned: false, reason: "attempt displayName ownership marker mismatch" };
+  }
+  if (typeof user.passwordHash !== "string" || !user.passwordHash.endsWith(`:password=${password}`)) {
+    return { owned: false, reason: "attempt password ownership proof mismatch" };
+  }
+  if (user.customAttributes !== undefined && user.customAttributes !== null && String(user.customAttributes).trim() !== "") {
+    const attrs = parseStudioAuthAttrs(user.customAttributes);
+    if (attrs.__smTestRunId !== runId) {
+      return { owned: false, reason: "customAttributes.__smTestRunId mismatch" };
+    }
+  }
+  return { owned: true };
+}
+
+async function rollbackStudioFailedAuthSetup({
+  projectId,
+  uid,
+  email,
+  password,
+  attemptDisplayName,
+  setupErr,
+  fetchImpl = fetch
+}) {
+  const setupMsg = setupErr instanceof Error ? setupErr.message : String(setupErr);
+  let lookup;
+  try {
+    lookup = await studioAuthAdminCall(projectId, "accounts:lookup", { localId: [uid] }, { fetchImpl });
+  } catch (lookupErr) {
+    const lookupMsg = lookupErr instanceof Error ? lookupErr.message : String(lookupErr);
+    throw new Error(
+      `AUTH ROLLBACK GUARD: Aborted rollback deletion of uid='${uid}' without deleting potential orphan because ownership lookup failed (${lookupMsg}); original setup error: ${setupMsg}`,
+      { cause: setupErr }
+    );
+  }
+
+  const users = lookup?.users || [];
+  if (users.length === 0) {
+    throw setupErr;
+  }
+
+  const ownership = verifyStudioRollbackOwnership(users[0], {
+    uid,
+    email,
+    password,
+    attemptDisplayName,
+    runId: STUDIO_RUN_ID
+  });
+  if (!ownership.owned) {
+    throw new Error(
+      `AUTH ROLLBACK GUARD: Preserved unowned/orphaned Auth account uid='${uid}' without deletion (${ownership.reason}); original setup error: ${setupMsg}`,
+      { cause: setupErr }
+    );
+  }
+
+  try {
+    await studioAuthAdminCall(projectId, "accounts:delete", { localId: uid }, { allowNotFound: true, fetchImpl });
+  } catch (deleteErr) {
+    const deleteMsg = deleteErr instanceof Error ? deleteErr.message : String(deleteErr);
+    throw new Error(
+      `AUTH ROLLBACK GUARD: Verified ownership of uid='${uid}' during rollback cleanup, but accounts:delete failed (${deleteMsg}); orphaned account remains; original setup error: ${setupMsg}`,
+      { cause: setupErr }
+    );
+  }
+  throw setupErr;
 }
 
 async function studioAuthAdminCall(
@@ -290,15 +365,20 @@ async function fetchAuthEmulatorIdToken({ projectId, uid, email, emailVerified =
       }
     }
 
-    const password = `StudioEmulatorPass!_${uid}`;
+    const attemptNonce = `${STUDIO_RUN_ID}:${crypto.randomUUID()}`;
+    const attemptDisplayName = `__sm_attempt:${attemptNonce}`;
+    const password = `StudioEmulatorPass!_${attemptNonce}_${uid}`;
     let createdInEmulator = false;
     try {
-      await studioAuthAdminCall(
+      const createRes = await studioAuthAdminCall(
         projectId,
         "accounts",
-        { localId: uid, email, password, emailVerified },
+        { localId: uid, email, password, displayName: attemptDisplayName, emailVerified },
         { fetchImpl }
       );
+      if (createRes?.localId !== uid) {
+        throw new Error(`Studio Auth Emulator 'accounts' returned unexpected localId '${createRes?.localId}' for '${uid}'.`);
+      }
       createdInEmulator = true;
 
       await studioAuthAdminCall(
@@ -315,17 +395,27 @@ async function fetchAuthEmulatorIdToken({ projectId, uid, email, emailVerified =
       const liveCreated = (verifyLookup.users || [])[0];
       assert.ok(liveCreated && liveCreated.localId === uid, `Studio Auth Emulator failed to return created account '${uid}'`);
       assert.ok(typeof liveCreated.createdAt === "string" && liveCreated.createdAt.length > 0, "Expected createdAt on Studio Auth account");
+      assert.equal(liveCreated.displayName, attemptDisplayName);
       assert.equal(parseStudioAuthAttrs(liveCreated.customAttributes).__smTestRunId, STUDIO_RUN_ID);
 
       studioCreatedAccounts.set(uid, {
         uid,
         email: liveCreated.email || email || "",
+        displayName: liveCreated.displayName,
         createdAt: liveCreated.createdAt,
         runId: STUDIO_RUN_ID
       });
     } catch (setupErr) {
       if (createdInEmulator) {
-        await studioAuthAdminCall(projectId, "accounts:delete", { localId: uid }, { allowNotFound: true }).catch(() => {});
+        await rollbackStudioFailedAuthSetup({
+          projectId,
+          uid,
+          email,
+          password,
+          attemptDisplayName,
+          setupErr,
+          fetchImpl
+        });
       }
       throw setupErr;
     }
@@ -2375,7 +2465,7 @@ test("18. Studio hardening: named DB URL guard, redirect rejection, Auth Bearer 
     await new Promise((resolve) => targetServer.close(resolve));
   }
 
-  // 18c. Scoped Auth cleanup verifies live ownership marker + createdAt, preserves foreign/replaced accounts, and handles failed setup cleanly
+  // 18c. Scoped Auth cleanup & partial-setup rollback are ownership-verified and fail closed
   const foreignUid = `studio_foreign_${Date.now()}`;
   const foreignEmail = `studio.foreign.${Date.now()}@example.com`;
   const suiteUid = `studio_owned_${Date.now()}`;
@@ -2389,14 +2479,21 @@ test("18. Studio hardening: named DB URL guard, redirect rejection, Auth Bearer 
   });
 
   try {
+    // 1. accounts + accounts:update succeed -> normal ownership tracking & cleanup work
     await fetchAuthEmulatorIdToken({ projectId: "storymotion-1d8cb", uid: suiteUid, email: suiteEmail });
     assert.equal(studioCreatedAccounts.has(suiteUid), true);
+    const tracked = studioCreatedAccounts.get(suiteUid);
+    assert.ok(tracked.displayName.startsWith(`__sm_attempt:${STUDIO_RUN_ID}:`));
     await cleanupStudioAuthAccounts("storymotion-1d8cb");
     assert.equal(studioCreatedAccounts.has(suiteUid), false);
+
+    const suiteAfterCleanup = await studioAuthAdminCall("storymotion-1d8cb", "accounts:lookup", { localId: [suiteUid] });
+    assert.equal((suiteAfterCleanup.users || []).length, 0);
 
     const foreignLookup = await studioAuthAdminCall("storymotion-1d8cb", "accounts:lookup", { localId: [foreignUid] });
     assert.equal((foreignLookup.users || []).length, 1, "Foreign account must survive Studio cleanup");
 
+    // 2. Foreign account with same UID or email -> never deleted
     await assert.rejects(
       () => fetchAuthEmulatorIdToken({ projectId: "storymotion-1d8cb", uid: foreignUid, email: "x@example.com" }),
       /AUTH TEST GUARD/
@@ -2405,16 +2502,50 @@ test("18. Studio hardening: named DB URL guard, redirect rejection, Auth Bearer 
       () => fetchAuthEmulatorIdToken({ projectId: "storymotion-1d8cb", uid: `other_${Date.now()}`, email: foreignEmail }),
       /AUTH TEST GUARD/
     );
+    const foreignAfterGuards = await studioAuthAdminCall("storymotion-1d8cb", "accounts:lookup", { localId: [foreignUid] });
+    assert.equal((foreignAfterGuards.users || []).length, 1);
 
-    // Mid-setup failure after accounts creation must NOT register UID in studioCreatedAccounts
+    // 3. accounts fails before account exists -> 0 delete requests, account absent
+    const preFailUid = `studio_pre_fail_${Date.now()}`;
+    let preFailDeletes = 0;
+    await assert.rejects(
+      () => fetchAuthEmulatorIdToken({
+        projectId: "storymotion-1d8cb",
+        uid: preFailUid,
+        email: `studio.prefail.${Date.now()}@example.com`,
+        fetchImpl: async (url, opts) => {
+          const u = String(url);
+          if (u.endsWith("/accounts")) {
+            return new Response(JSON.stringify({ error: { message: "SIMULATED_STUDIO_CREATE_FAIL" } }), { status: 500 });
+          }
+          if (u.includes("accounts:delete")) preFailDeletes += 1;
+          return fetch(url, opts);
+        }
+      }),
+      /SIMULATED_STUDIO_CREATE_FAIL/
+    );
+    assert.equal(preFailDeletes, 0);
+    assert.equal(studioCreatedAccounts.has(preFailUid), false);
+    const preFailLookup = await studioAuthAdminCall("storymotion-1d8cb", "accounts:lookup", { localId: [preFailUid] });
+    assert.equal((preFailLookup.users || []).length, 0);
+
+    // 4. accounts succeeds, accounts:update fails -> rollback verifies ownership proof, deletes proven account, surfaces original failure
     const failUid = `studio_fail_${Date.now()}`;
+    const rollbackOps = [];
+    let sawCreate = false;
     await assert.rejects(
       () => fetchAuthEmulatorIdToken({
         projectId: "storymotion-1d8cb",
         uid: failUid,
         email: `studio.fail.${Date.now()}@example.com`,
         fetchImpl: async (url, opts) => {
-          if (String(url).includes("accounts:update")) {
+          const u = String(url);
+          if (u.endsWith("/accounts")) sawCreate = true;
+          if (sawCreate) {
+            if (u.includes("accounts:lookup")) rollbackOps.push("lookup");
+            if (u.includes("accounts:delete")) rollbackOps.push("delete");
+          }
+          if (u.includes("accounts:update")) {
             return new Response(JSON.stringify({ error: { message: "SIMULATED_STUDIO_UPDATE_FAIL" } }), { status: 500 });
           }
           return fetch(url, opts);
@@ -2423,8 +2554,116 @@ test("18. Studio hardening: named DB URL guard, redirect rejection, Auth Bearer 
       /SIMULATED_STUDIO_UPDATE_FAIL/
     );
     assert.equal(studioCreatedAccounts.has(failUid), false);
+    assert.deepEqual(rollbackOps, ["lookup", "delete"]);
+    const afterFailLookup = await studioAuthAdminCall("storymotion-1d8cb", "accounts:lookup", { localId: [failUid] });
+    assert.equal((afterFailLookup.users || []).length, 0);
 
-    // Externally replaced account at a previously owned UID must NOT be deleted by cleanup
+    // 5. accounts succeeds, account externally replaced with same UID before rollback -> replacement survives, 0 deletes, combined error surfaces
+    const replacedUid = `studio_rb_replace_${Date.now()}`;
+    const replacedEmail = `studio.rb.replace.${Date.now()}@example.com`;
+    let replacedDeletes = 0;
+    try {
+      await assert.rejects(
+        () => fetchAuthEmulatorIdToken({
+          projectId: "storymotion-1d8cb",
+          uid: replacedUid,
+          email: replacedEmail,
+          fetchImpl: async (url, opts) => {
+            const u = String(url);
+            if (u.includes("accounts:delete")) replacedDeletes += 1;
+            if (u.includes("accounts:update")) {
+              await studioAuthAdminCall("storymotion-1d8cb", "accounts:delete", { localId: replacedUid });
+              await studioAuthAdminCall("storymotion-1d8cb", "accounts", {
+                localId: replacedUid,
+                email: replacedEmail,
+                displayName: "ExternalStudioReplacement",
+                password: "ForeignStudioReplace!99",
+                emailVerified: true
+              });
+              return new Response(JSON.stringify({ error: { message: "SIMULATED_STUDIO_UPDATE_AFTER_REPLACE" } }), { status: 500 });
+            }
+            return fetch(url, opts);
+          }
+        }),
+        (err) => {
+          assert.match(err.message, /AUTH ROLLBACK GUARD: Preserved unowned\/orphaned Auth account/);
+          assert.match(err.message, /SIMULATED_STUDIO_UPDATE_AFTER_REPLACE/);
+          assert.match(err.cause?.message || "", /SIMULATED_STUDIO_UPDATE_AFTER_REPLACE/);
+          return true;
+        }
+      );
+      assert.equal(replacedDeletes, 0);
+      const replacedLive = await studioAuthAdminCall("storymotion-1d8cb", "accounts:lookup", { localId: [replacedUid] });
+      assert.equal((replacedLive.users || []).length, 1);
+      assert.equal(replacedLive.users[0].displayName, "ExternalStudioReplacement");
+    } finally {
+      await studioAuthAdminCall("storymotion-1d8cb", "accounts:delete", { localId: replacedUid }, { allowNotFound: true });
+    }
+
+    // 6. accounts succeeds, rollback accounts:lookup fails -> fail closed: 0 deletes, account survives, combined error surfaces
+    const lookupFailUid = `studio_rb_lookup_fail_${Date.now()}`;
+    const lookupFailEmail = `studio.rb.lookup.${Date.now()}@example.com`;
+    let lookupFailDeletes = 0;
+    let createDone = false;
+    try {
+      await assert.rejects(
+        () => fetchAuthEmulatorIdToken({
+          projectId: "storymotion-1d8cb",
+          uid: lookupFailUid,
+          email: lookupFailEmail,
+          fetchImpl: async (url, opts) => {
+            const u = String(url);
+            if (u.includes("accounts:delete")) lookupFailDeletes += 1;
+            if (createDone && u.includes("accounts:lookup")) {
+              return new Response(JSON.stringify({ error: { message: "SIMULATED_STUDIO_LOOKUP_FAIL" } }), { status: 500 });
+            }
+            if (u.includes("accounts:update")) {
+              return new Response(JSON.stringify({ error: { message: "SIMULATED_STUDIO_SETUP_UPDATE_FAIL" } }), { status: 500 });
+            }
+            const res = await fetch(url, opts);
+            if (u.endsWith("/accounts") && res.ok) createDone = true;
+            return res;
+          }
+        }),
+        (err) => {
+          assert.match(err.message, /AUTH ROLLBACK GUARD: Aborted rollback deletion/);
+          assert.match(err.message, /SIMULATED_STUDIO_LOOKUP_FAIL/);
+          assert.match(err.message, /SIMULATED_STUDIO_SETUP_UPDATE_FAIL/);
+          assert.match(err.cause?.message || "", /SIMULATED_STUDIO_SETUP_UPDATE_FAIL/);
+          return true;
+        }
+      );
+      assert.equal(lookupFailDeletes, 0);
+      const orphanLive = await studioAuthAdminCall("storymotion-1d8cb", "accounts:lookup", { localId: [lookupFailUid] });
+      assert.equal((orphanLive.users || []).length, 1);
+    } finally {
+      await studioAuthAdminCall("storymotion-1d8cb", "accounts:delete", { localId: lookupFailUid }, { allowNotFound: true });
+    }
+
+    // 7. accounts succeeds, account deleted externally before rollback (users: []) -> 0 deletes, original error surfaces cleanly
+    const vanishedUid = `studio_rb_vanished_${Date.now()}`;
+    const vanishedEmail = `studio.rb.vanished.${Date.now()}@example.com`;
+    let vanishedDeletes = 0;
+    await assert.rejects(
+      () => fetchAuthEmulatorIdToken({
+        projectId: "storymotion-1d8cb",
+        uid: vanishedUid,
+        email: vanishedEmail,
+        fetchImpl: async (url, opts) => {
+          const u = String(url);
+          if (u.includes("accounts:delete")) vanishedDeletes += 1;
+          if (u.includes("accounts:update")) {
+            await studioAuthAdminCall("storymotion-1d8cb", "accounts:delete", { localId: vanishedUid });
+            return new Response(JSON.stringify({ error: { message: "SIMULATED_STUDIO_UPDATE_VANISHED" } }), { status: 500 });
+          }
+          return fetch(url, opts);
+        }
+      }),
+      /SIMULATED_STUDIO_UPDATE_VANISHED/
+    );
+    assert.equal(vanishedDeletes, 0);
+
+    // 8. Externally replaced account at a previously owned UID must NOT be deleted by cleanup
     const hijackUid = `studio_hijack_${Date.now()}`;
     const hijackEmail = `studio.hijack.${Date.now()}@example.com`;
     await fetchAuthEmulatorIdToken({ projectId: "storymotion-1d8cb", uid: hijackUid, email: hijackEmail });

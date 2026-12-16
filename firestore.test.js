@@ -224,10 +224,77 @@ function isSuiteOwnedAuthUser(user, record) {
   if (!user || !record) return false;
   if (user.localId !== record.uid) return false;
   if ((user.email || "") !== (record.email || "")) return false;
+  if (record.displayName && user.displayName !== record.displayName) return false;
   if (typeof user.createdAt !== "string" || user.createdAt.length === 0) return false;
   if (user.createdAt !== record.createdAt) return false;
   const attrs = parseAuthCustomAttrs(user.customAttributes);
   return attrs.__smTestRunId === record.runId;
+}
+
+function verifyRollbackAuthOwnership(user, { uid, email, password, attemptDisplayName, runId }) {
+  if (!user || user.localId !== uid) {
+    return { owned: false, reason: "localId mismatch" };
+  }
+  if ((user.email || "") !== (email || "")) {
+    return { owned: false, reason: "email mismatch" };
+  }
+  if (typeof user.displayName !== "string" || user.displayName !== attemptDisplayName) {
+    return { owned: false, reason: "attempt displayName ownership marker mismatch" };
+  }
+  if (typeof user.passwordHash !== "string" || !user.passwordHash.endsWith(`:password=${password}`)) {
+    return { owned: false, reason: "attempt password ownership proof mismatch" };
+  }
+  if (user.customAttributes !== undefined && user.customAttributes !== null && String(user.customAttributes).trim() !== "") {
+    const attrs = parseAuthCustomAttrs(user.customAttributes);
+    if (attrs.__smTestRunId !== runId) {
+      return { owned: false, reason: "customAttributes.__smTestRunId mismatch" };
+    }
+  }
+  return { owned: true };
+}
+
+async function rollbackFailedAuthSetup({ uid, email, password, attemptDisplayName, setupErr, fetchImpl = fetch }) {
+  const setupMsg = setupErr instanceof Error ? setupErr.message : String(setupErr);
+  let lookup;
+  try {
+    lookup = await authEmulatorAdminCall("accounts:lookup", { localId: [uid] }, { fetchImpl });
+  } catch (lookupErr) {
+    const lookupMsg = lookupErr instanceof Error ? lookupErr.message : String(lookupErr);
+    throw new Error(
+      `AUTH ROLLBACK GUARD: Aborted rollback deletion of uid='${uid}' without deleting potential orphan because ownership lookup failed (${lookupMsg}); original setup error: ${setupMsg}`,
+      { cause: setupErr }
+    );
+  }
+
+  const users = lookup?.users || [];
+  if (users.length === 0) {
+    throw setupErr;
+  }
+
+  const ownership = verifyRollbackAuthOwnership(users[0], {
+    uid,
+    email,
+    password,
+    attemptDisplayName,
+    runId: SUITE_RUN_ID,
+  });
+  if (!ownership.owned) {
+    throw new Error(
+      `AUTH ROLLBACK GUARD: Preserved unowned/orphaned Auth account uid='${uid}' without deletion (${ownership.reason}); original setup error: ${setupMsg}`,
+      { cause: setupErr }
+    );
+  }
+
+  try {
+    await authEmulatorAdminCall("accounts:delete", { localId: uid }, { allowNotFound: true, fetchImpl });
+  } catch (deleteErr) {
+    const deleteMsg = deleteErr instanceof Error ? deleteErr.message : String(deleteErr);
+    throw new Error(
+      `AUTH ROLLBACK GUARD: Verified ownership of uid='${uid}' during rollback cleanup, but accounts:delete failed (${deleteMsg}); orphaned account remains; original setup error: ${setupMsg}`,
+      { cause: setupErr }
+    );
+  }
+  throw setupErr;
 }
 
 async function authEmulatorAdminCall(
@@ -331,19 +398,25 @@ async function mintAuthEmulatorIdToken({ uid, email, emailVerified = true, custo
       }
     }
 
-    const password = `EmulatorPass!_${uid}`;
+    const attemptNonce = `${SUITE_RUN_ID}:${crypto.randomUUID()}`;
+    const attemptDisplayName = `__sm_attempt:${attemptNonce}`;
+    const password = `EmulatorPass!_${attemptNonce}_${uid}`;
     let createdInEmulator = false;
     try {
-      await authEmulatorAdminCall(
+      const createRes = await authEmulatorAdminCall(
         "accounts",
         {
           localId: uid,
           email,
           password,
+          displayName: attemptDisplayName,
           emailVerified,
         },
         { fetchImpl }
       );
+      if (createRes?.localId !== uid) {
+        throw new Error(`Auth Emulator 'accounts' returned unexpected localId '${createRes?.localId}' for '${uid}'.`);
+      }
       createdInEmulator = true;
 
       const mergedClaims = {
@@ -363,17 +436,26 @@ async function mintAuthEmulatorIdToken({ uid, email, emailVerified = true, custo
       const liveCreated = (verifyLookup.users || [])[0];
       assert.ok(liveCreated && liveCreated.localId === uid, `Auth Emulator failed to return created account '${uid}'`);
       assert.ok(typeof liveCreated.createdAt === "string" && liveCreated.createdAt.length > 0, "Expected createdAt on Auth Emulator account");
+      assert.equal(liveCreated.displayName, attemptDisplayName);
       assert.equal(parseAuthCustomAttrs(liveCreated.customAttributes).__smTestRunId, SUITE_RUN_ID);
 
       createdTestAccounts.set(uid, {
         uid,
         email: liveCreated.email || email || "",
+        displayName: liveCreated.displayName,
         createdAt: liveCreated.createdAt,
         runId: SUITE_RUN_ID,
       });
     } catch (setupErr) {
       if (createdInEmulator) {
-        await authEmulatorAdminCall("accounts:delete", { localId: uid }, { allowNotFound: true }).catch(() => {});
+        await rollbackFailedAuthSetup({
+          uid,
+          email,
+          password,
+          attemptDisplayName,
+          setupErr,
+          fetchImpl,
+        });
       }
       throw setupErr;
     }
@@ -1421,7 +1503,7 @@ test("Hardening verification: loopback emulator host validation & pre-network te
   }
 });
 
-test("Hardening verification: Auth Emulator cleanup is scoped to suite-owned UIDs, checks live ownership marker, and fails safely on unexpected accounts", async () => {
+test("Hardening verification: Auth Emulator cleanup & partial-setup rollback are ownership-verified and fail closed", async () => {
   const foreignUid = `foreign_preexisting_${Date.now()}`;
   const foreignEmail = `foreign.${Date.now()}@example.com`;
   const suiteUid = `suite_owned_${Date.now()}`;
@@ -1436,9 +1518,11 @@ test("Hardening verification: Auth Emulator cleanup is scoped to suite-owned UID
   });
 
   try {
-    // 1. Mint a suite-owned account and run cleanupTrackedAuthAccounts(): suite account removed, foreign account preserved
+    // 1. accounts succeeds + accounts:update succeeds -> normal ownership tracking + live cleanup verification (Case 2 & Case 8)
     await mintAuthEmulatorIdToken({ uid: suiteUid, email: suiteEmail, emailVerified: true });
     assert.equal(createdTestAccounts.has(suiteUid), true);
+    const trackedRecord = createdTestAccounts.get(suiteUid);
+    assert.ok(trackedRecord.displayName.startsWith(`__sm_attempt:${SUITE_RUN_ID}:`));
     await cleanupTrackedAuthAccounts();
     assert.equal(createdTestAccounts.has(suiteUid), false);
 
@@ -1448,7 +1532,7 @@ test("Hardening verification: Auth Emulator cleanup is scoped to suite-owned UID
     const foreignAfterCleanup = await authEmulatorAdminCall("accounts:lookup", { localId: [foreignUid] });
     assert.equal((foreignAfterCleanup.users || []).length, 1, "Unowned Auth Emulator account must NOT be deleted");
 
-    // 2. Attempting to mint with an unexpected pre-existing UID must fail safely without deleting it
+    // 2. Foreign account with same UID or email is never deleted (Case 7)
     await assert.rejects(
       () => mintAuthEmulatorIdToken({ uid: foreignUid, email: "other@example.com", emailVerified: true }),
       /AUTH TEST GUARD: Refusing to delete or overwrite pre-existing Auth Emulator account/
@@ -1456,7 +1540,6 @@ test("Hardening verification: Auth Emulator cleanup is scoped to suite-owned UID
     const stillExistsByUid = await authEmulatorAdminCall("accounts:lookup", { localId: [foreignUid] });
     assert.equal((stillExistsByUid.users || []).length, 1);
 
-    // 3. Attempting to mint a different UID with a foreign account's email must fail safely instead of deleting by email
     await assert.rejects(
       () => mintAuthEmulatorIdToken({ uid: `colliding_${Date.now()}`, email: foreignEmail, emailVerified: true }),
       /AUTH TEST GUARD: Refusing to delete pre-existing Auth Emulator account.*holding email/
@@ -1464,16 +1547,51 @@ test("Hardening verification: Auth Emulator cleanup is scoped to suite-owned UID
     const stillExistsByEmail = await authEmulatorAdminCall("accounts:lookup", { localId: [foreignUid] });
     assert.equal((stillExistsByEmail.users || []).length, 1);
 
-    // 4. Mid-setup failure after accounts creation must NOT register UID in createdTestAccounts
+    // 3. accounts fails before account exists -> 0 delete requests, account absent (Case 1)
+    const preFailUid = `pre_create_fail_${Date.now()}`;
+    const preFailEmail = `pre.fail.${Date.now()}@example.com`;
+    let preFailDeletes = 0;
+    await assert.rejects(
+      () =>
+        mintAuthEmulatorIdToken({
+          uid: preFailUid,
+          email: preFailEmail,
+          fetchImpl: async (url, opts) => {
+            const u = String(url);
+            if (u.endsWith("/accounts")) {
+              return new Response(JSON.stringify({ error: { message: "SIMULATED_CREATE_FAILURE" } }), { status: 500 });
+            }
+            if (u.includes("accounts:delete")) preFailDeletes += 1;
+            return fetch(url, opts);
+          },
+        }),
+      /SIMULATED_CREATE_FAILURE/
+    );
+    assert.equal(preFailDeletes, 0, "Failed accounts creation must dispatch 0 accounts:delete calls");
+    assert.equal(createdTestAccounts.has(preFailUid), false);
+    const preFailLookup = await authEmulatorAdminCall("accounts:lookup", { localId: [preFailUid] });
+    assert.equal((preFailLookup.users || []).length, 0);
+
+    // 4. accounts succeeds, accounts:update fails -> rollback runs lookup, verifies ownership proof, deletes proven account, surfaces original failure (Case 3)
     const failUid = `mid_setup_fail_${Date.now()}`;
     const failEmail = `mid.fail.${Date.now()}@example.com`;
+    const rollbackOps = [];
+    let sawAccountsCreate = false;
     await assert.rejects(
       () =>
         mintAuthEmulatorIdToken({
           uid: failUid,
           email: failEmail,
           fetchImpl: async (url, opts) => {
-            if (String(url).includes("accounts:update")) {
+            const u = String(url);
+            if (u.endsWith("/accounts")) {
+              sawAccountsCreate = true;
+            }
+            if (sawAccountsCreate) {
+              if (u.includes("accounts:lookup")) rollbackOps.push("lookup");
+              if (u.includes("accounts:delete")) rollbackOps.push("delete");
+            }
+            if (u.includes("accounts:update")) {
               return new Response(JSON.stringify({ error: { message: "SIMULATED_UPDATE_FAILURE" } }), { status: 500 });
             }
             return fetch(url, opts);
@@ -1481,9 +1599,127 @@ test("Hardening verification: Auth Emulator cleanup is scoped to suite-owned UID
         }),
       /SIMULATED_UPDATE_FAILURE/
     );
-    assert.equal(createdTestAccounts.has(failUid), false, "Failed account creation must never register UID as owned");
+    assert.equal(createdTestAccounts.has(failUid), false, "Failed account setup must never register UID as owned");
+    assert.deepEqual(rollbackOps, ["lookup", "delete"], "Rollback must verify ownership via accounts:lookup before accounts:delete");
+    const afterRollbackLookup = await authEmulatorAdminCall("accounts:lookup", { localId: [failUid] });
+    assert.equal((afterRollbackLookup.users || []).length, 0, "Ownership-verified rollback account must be deleted");
 
-    // 5. If a tracked account is replaced externally (different createdAt / missing ownership marker), cleanup must refuse deletion
+    // 5. accounts succeeds, account externally replaced with same UID before rollback -> replacement survives, 0 deletes, combined error surfaces (Case 4)
+    const replacedUid = `rollback_replaced_${Date.now()}`;
+    const replacedEmail = `rollback.replaced.${Date.now()}@example.com`;
+    let replacedDeletes = 0;
+    try {
+      await assert.rejects(
+        () =>
+          mintAuthEmulatorIdToken({
+            uid: replacedUid,
+            email: replacedEmail,
+            fetchImpl: async (url, opts) => {
+              const u = String(url);
+              if (u.includes("accounts:delete")) {
+                replacedDeletes += 1;
+              }
+              if (u.includes("accounts:update")) {
+                // Simulate external deletion & replacement with same UID/email but foreign credentials before update
+                await authEmulatorAdminCall("accounts:delete", { localId: replacedUid });
+                await authEmulatorAdminCall("accounts", {
+                  localId: replacedUid,
+                  email: replacedEmail,
+                  displayName: "ExternalReplacementUser",
+                  password: "ForeignReplacementPass!99",
+                  emailVerified: true,
+                });
+                return new Response(JSON.stringify({ error: { message: "SIMULATED_UPDATE_AFTER_REPLACE" } }), { status: 500 });
+              }
+              return fetch(url, opts);
+            },
+          }),
+        (err) => {
+          assert.match(err.message, /AUTH ROLLBACK GUARD: Preserved unowned\/orphaned Auth account/);
+          assert.match(err.message, /SIMULATED_UPDATE_AFTER_REPLACE/);
+          assert.match(err.cause?.message || "", /SIMULATED_UPDATE_AFTER_REPLACE/);
+          return true;
+        }
+      );
+      assert.equal(replacedDeletes, 0, "Rollback must NEVER delete an externally replaced account");
+      assert.equal(createdTestAccounts.has(replacedUid), false);
+      const replacedLive = await authEmulatorAdminCall("accounts:lookup", { localId: [replacedUid] });
+      assert.equal((replacedLive.users || []).length, 1, "External replacement account must survive rollback");
+      assert.equal(replacedLive.users[0].displayName, "ExternalReplacementUser");
+    } finally {
+      await authEmulatorAdminCall("accounts:delete", { localId: replacedUid }, { allowNotFound: true });
+    }
+
+    // 6. accounts succeeds, rollback accounts:lookup fails -> fail closed: 0 deletes, account survives, combined error surfaces (Case 5)
+    const lookupFailUid = `rollback_lookup_fail_${Date.now()}`;
+    const lookupFailEmail = `rollback.lookup.fail.${Date.now()}@example.com`;
+    let lookupFailDeletes = 0;
+    let createCompleted = false;
+    try {
+      await assert.rejects(
+        () =>
+          mintAuthEmulatorIdToken({
+            uid: lookupFailUid,
+            email: lookupFailEmail,
+            fetchImpl: async (url, opts) => {
+              const u = String(url);
+              if (u.includes("accounts:delete")) {
+                lookupFailDeletes += 1;
+              }
+              if (createCompleted && u.includes("accounts:lookup")) {
+                return new Response(JSON.stringify({ error: { message: "SIMULATED_ROLLBACK_LOOKUP_FAIL" } }), { status: 500 });
+              }
+              if (u.includes("accounts:update")) {
+                return new Response(JSON.stringify({ error: { message: "SIMULATED_SETUP_UPDATE_FAIL" } }), { status: 500 });
+              }
+              const res = await fetch(url, opts);
+              if (u.endsWith("/accounts") && res.ok) {
+                createCompleted = true;
+              }
+              return res;
+            },
+          }),
+        (err) => {
+          assert.match(err.message, /AUTH ROLLBACK GUARD: Aborted rollback deletion/);
+          assert.match(err.message, /SIMULATED_ROLLBACK_LOOKUP_FAIL/);
+          assert.match(err.message, /SIMULATED_SETUP_UPDATE_FAIL/);
+          assert.match(err.cause?.message || "", /SIMULATED_SETUP_UPDATE_FAIL/);
+          return true;
+        }
+      );
+      assert.equal(lookupFailDeletes, 0, "Rollback must fail closed (0 deletes) when accounts:lookup fails");
+      const orphanLive = await authEmulatorAdminCall("accounts:lookup", { localId: [lookupFailUid] });
+      assert.equal((orphanLive.users || []).length, 1, "Account must survive fail-closed rollback when lookup fails");
+    } finally {
+      await authEmulatorAdminCall("accounts:delete", { localId: lookupFailUid }, { allowNotFound: true });
+    }
+
+    // 7. accounts succeeds, account deleted externally before rollback (users: []) -> 0 deletes, original error surfaces cleanly (Case 6)
+    const vanishedUid = `rollback_vanished_${Date.now()}`;
+    const vanishedEmail = `rollback.vanished.${Date.now()}@example.com`;
+    let vanishedDeletes = 0;
+    await assert.rejects(
+      () =>
+        mintAuthEmulatorIdToken({
+          uid: vanishedUid,
+          email: vanishedEmail,
+          fetchImpl: async (url, opts) => {
+            const u = String(url);
+            if (u.includes("accounts:delete")) {
+              vanishedDeletes += 1;
+            }
+            if (u.includes("accounts:update")) {
+              await authEmulatorAdminCall("accounts:delete", { localId: vanishedUid });
+              return new Response(JSON.stringify({ error: { message: "SIMULATED_UPDATE_ON_VANISHED" } }), { status: 500 });
+            }
+            return fetch(url, opts);
+          },
+        }),
+      /SIMULATED_UPDATE_ON_VANISHED/
+    );
+    assert.equal(vanishedDeletes, 0, "Rollback must issue 0 deletes when account no longer exists on lookup");
+
+    // 8. If a tracked account is replaced externally (different createdAt / missing ownership marker), cleanup must refuse deletion (Case 8)
     const hijackUid = `hijack_guard_${Date.now()}`;
     const hijackEmail = `hijack.${Date.now()}@example.com`;
     await mintAuthEmulatorIdToken({ uid: hijackUid, email: hijackEmail, emailVerified: true });

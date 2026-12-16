@@ -198,11 +198,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup JDK 21 (required by Firebase Emulator)
+      - name: Setup JDK 25 (required by firebase-tools@16.0.0 & Firestore Emulator)
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "21"
+          java-version: "25"
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
@@ -210,11 +210,10 @@ jobs:
           node-version: "22"
           cache: npm
 
-      - name: Install Node dependencies & pinned Firebase CLI (JDK 21 compatible)
+      - name: Install Node dependencies & pinned Firebase CLI (JDK 25 compatible)
         run: |
           npm ci
-          # firebase-tools@16.0.0 dropped Java < 25; pin exact v15 release verified with Temurin 21 + Node 22.
-          npm install -g firebase-tools@15.39.0
+          npm install -g firebase-tools@16.0.0
 
       - name: Verify Java, Node, and Firebase CLI runtime compatibility
         run: |
@@ -223,13 +222,13 @@ jobs:
           node -v
           FIREBASE_VERSION="$(firebase --version)"
           echo "Detected firebase-tools version: ${FIREBASE_VERSION}"
-          if [ "${FIREBASE_VERSION}" != "15.39.0" ]; then
-            echo "ERROR: Expected firebase-tools 15.39.0, got '${FIREBASE_VERSION}'." >&2
+          if [ "${FIREBASE_VERSION}" != "16.0.0" ]; then
+            echo "ERROR: Expected firebase-tools 16.0.0, got '${FIREBASE_VERSION}'." >&2
             exit 1
           fi
           JAVA_MAJOR="$(java -version 2>&1 | sed -n 's/.*version "\([0-9][0-9]*\).*/\1/p' | head -n 1)"
-          if [ -z "${JAVA_MAJOR}" ] || [ "${JAVA_MAJOR}" -lt 21 ]; then
-            echo "ERROR: firebase-tools@15.39.0 requires Java >= 21, got '${JAVA_MAJOR:-unknown}'." >&2
+          if [ -z "${JAVA_MAJOR}" ] || [ "${JAVA_MAJOR}" -lt 25 ]; then
+            echo "ERROR: firebase-tools@16.0.0 requires Java >= 25, got '${JAVA_MAJOR:-unknown}'." >&2
             exit 1
           fi
 

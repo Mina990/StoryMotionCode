@@ -341,30 +341,48 @@ test("protected android job enforces ci-firebase-config, runtime ref guard, SHA-
   assert.equal(cleanupStep.if, "always()");
 });
 
-test("firestore-emulator job pins exact Firebase CLI version compatible with JDK 21 and verifies runtime versions before emulator startup", () => {
+test("firestore-emulator job pins firebase-tools@16.0.0 with JDK 25 and Node 22 while Android jobs remain on JDK 21", () => {
   const workflow = parseWorkflowYaml(fs.readFileSync(WORKFLOW_PATH, "utf8"));
+
+  // Ensure Android build and PR jobs stay strictly isolated on JDK 21
+  for (const androidJobName of ["android-pr-checks", "android"]) {
+    const androidJob = workflow.jobs[androidJobName];
+    assert.ok(androidJob, `Missing job ${androidJobName}`);
+    const androidJavaStep = androidJob.steps.find((s) => s.uses && s.uses.startsWith("actions/setup-java@"));
+    assert.equal(androidJavaStep?.with?.["java-version"], "21", `${androidJobName} must remain on JDK 21`);
+  }
+
   const emuJob = workflow.jobs["firestore-emulator"];
   assert.ok(emuJob, "Missing firestore-emulator job");
 
   const javaStep = emuJob.steps.find((s) => s.uses && s.uses.startsWith("actions/setup-java@"));
-  assert.equal(javaStep?.with?.["java-version"], "21");
+  assert.equal(javaStep?.with?.["java-version"], "25");
+  assert.equal(javaStep?.with?.distribution, "temurin");
+
+  const nodeStep = emuJob.steps.find((s) => s.uses && s.uses.startsWith("actions/setup-node@"));
+  assert.equal(nodeStep?.with?.["node-version"], "22");
 
   const serialized = JSON.stringify(emuJob);
-  assert.match(serialized, /npm install -g firebase-tools@15\.39\.0\b/);
+  assert.match(serialized, /npm install -g firebase-tools@16\.0\.0\b/);
   assert.doesNotMatch(serialized, /npm install -g firebase-tools(?!@\d+\.\d+\.\d+)/);
 
   const preflightStep = emuJob.steps.find(
     (s) =>
       typeof s.run === "string" &&
       s.run.includes("firebase --version") &&
-      s.run.includes("java -version")
+      s.run.includes("java -version") &&
+      s.run.includes("node -v")
   );
   assert.ok(preflightStep, "Missing runtime version preflight step before emulator execution");
+  assert.match(preflightStep.run, /16\.0\.0/);
+  assert.match(preflightStep.run, /-lt 25/);
 
   const execStep = emuJob.steps.find(
     (s) =>
       typeof s.run === "string" &&
       s.run.includes("firebase emulators:exec") &&
+      s.run.includes("--only auth,firestore") &&
+      s.run.includes("--project storymotion-1d8cb") &&
       s.run.includes("npm run test:rules && npm run test:studio")
   );
   assert.ok(execStep, "Missing firebase emulators:exec step running test:rules and test:studio");
