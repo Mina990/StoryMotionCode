@@ -12,8 +12,41 @@ import path from "node:path";
 import http from "node:http";
 import crypto from "node:crypto";
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test, beforeEach, afterEach, after } from "node:test";
+import hostValidator from "../scripts/emulator-host.cjs";
 import { validateManifestV2 as canonicalValidateManifestV2, validateManifestV3 as canonicalValidateManifestV3, validateManifest as canonicalValidateManifest } from "../schema/validate-story-bundle.mjs";
+
+const { validateEmulatorHost, assertLoopbackHttpUrl } = hostValidator;
+
+// Fail-closed emulator host validation before any network request can be issued.
+const validatedFirestoreHost = validateEmulatorHost(process.env.FIRESTORE_EMULATOR_HOST, {
+  name: "FIRESTORE_EMULATOR_HOST",
+  defaultHost: "127.0.0.1:8085"
+});
+const validatedAuthHost = validateEmulatorHost(process.env.FIREBASE_AUTH_EMULATOR_HOST, {
+  name: "FIREBASE_AUTH_EMULATOR_HOST",
+  defaultHost: "127.0.0.1:9099"
+});
+
+const VALIDATED_FIRESTORE_HOST = validatedFirestoreHost.hostPort;
+const VALIDATED_FIRESTORE_ORIGIN = validatedFirestoreHost.origin;
+const VALIDATED_AUTH_ORIGIN = validatedAuthHost.origin;
+const STUDIO_DEFAULT_DB_PATTERN = /\/databases\/(?:\(default\)|%28default%29)(?:\/|$)/i;
+
+function assertStudioNamedDbUrl(url, namedDb = "ai-studio-android-storymot-65b8753a-4916-4fea-ac52-592a6599b2c3") {
+  const validated = assertLoopbackHttpUrl(url, {
+    expectedOrigin: VALIDATED_FIRESTORE_ORIGIN,
+    label: "Studio Firestore Emulator request"
+  });
+  if (STUDIO_DEFAULT_DB_PATTERN.test(validated)) {
+    throw new Error(`SECURITY GUARD: Refusing (default) database request in Studio test: ${validated}`);
+  }
+  const expectedSegment = `/databases/${encodeURIComponent(namedDb)}/`;
+  if (!validated.includes(expectedSegment)) {
+    throw new Error(`SECURITY GUARD: Studio Firestore request missing exact named database '${namedDb}': ${validated}`);
+  }
+  return validated;
+}
 
 const ADMIN_HTML_PATH = path.resolve("./admin.html");
 const adminHtml = fs.readFileSync(ADMIN_HTML_PATH, "utf8");
@@ -101,9 +134,67 @@ async function loadStudioCoreFromAdminHtml() {
 
 let studioAuthQueue = Promise.resolve();
 const studioTokenCache = new Map();
+const studioCreatedAccountUids = new Set();
+
+async function studioAuthAdminCall(
+  projectId,
+  endpoint,
+  body,
+  { allowNotFound = false, targetOrigin = VALIDATED_AUTH_ORIGIN, fetchImpl = fetch } = {}
+) {
+  const url = assertLoopbackHttpUrl(
+    `${targetOrigin}/identitytoolkit.googleapis.com/v1/projects/${projectId}/${endpoint}`,
+    { expectedOrigin: VALIDATED_AUTH_ORIGIN, label: "Studio Auth Emulator admin call" }
+  );
+  const res = await fetchImpl(url, {
+    method: "POST",
+    headers: { "Authorization": "Bearer owner", "Content-Type": "application/json" },
+    body: JSON.stringify(body)
+  });
+  const text = await res.text();
+  if (!res.ok) {
+    if (allowNotFound && (text.includes("USER_NOT_FOUND") || text.includes("EMAIL_NOT_FOUND"))) {
+      return {};
+    }
+    throw new Error(`Studio Auth Emulator '${endpoint}' failed (${res.status}): ${text}`);
+  }
+  return text ? JSON.parse(text) : {};
+}
+
+async function cleanupStudioAuthAccounts(projectId = "storymotion-1d8cb") {
+  const uids = [...studioCreatedAccountUids];
+  const failures = [];
+  for (const uid of uids) {
+    try {
+      await studioAuthAdminCall(projectId, "accounts:delete", { localId: uid }, { allowNotFound: true });
+      studioCreatedAccountUids.delete(uid);
+      for (const key of [...studioTokenCache.keys()]) {
+        if (key.split("|")[1] === uid) {
+          studioTokenCache.delete(key);
+        }
+      }
+    } catch (err) {
+      failures.push(`${uid}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  if (failures.length > 0) {
+    throw new Error(`Failed to clean up Studio Auth Emulator accounts: ${failures.join("; ")}`);
+  }
+}
+
+beforeEach(async () => {
+  await cleanupStudioAuthAccounts();
+});
+
+afterEach(async () => {
+  await cleanupStudioAuthAccounts();
+});
+
+after(async () => {
+  await cleanupStudioAuthAccounts();
+});
 
 async function fetchAuthEmulatorIdToken({ projectId, uid, email, emailVerified = true }) {
-  const authHost = process.env.FIREBASE_AUTH_EMULATOR_HOST || "127.0.0.1:9099";
   const cacheKey = `${projectId}|${uid}|${email}|${Boolean(emailVerified)}`;
   if (studioTokenCache.has(cacheKey)) {
     return studioTokenCache.get(cacheKey);
@@ -113,32 +204,31 @@ async function fetchAuthEmulatorIdToken({ projectId, uid, email, emailVerified =
     if (studioTokenCache.has(cacheKey)) {
       return studioTokenCache.get(cacheKey);
     }
-    const adminCall = async (endpoint, body, allowNotFound = false) => {
-      const res = await fetch(
-        `http://${authHost}/identitytoolkit.googleapis.com/v1/projects/${projectId}/${endpoint}`,
-        {
-          method: "POST",
-          headers: { "Authorization": "Bearer owner", "Content-Type": "application/json" },
-          body: JSON.stringify(body)
-        }
-      );
-      const text = await res.text();
-      if (!res.ok) {
-        if (allowNotFound && (text.includes("USER_NOT_FOUND") || text.includes("EMAIL_NOT_FOUND"))) {
-          return {};
-        }
-        throw new Error(`Studio Auth Emulator '${endpoint}' failed (${res.status}): ${text}`);
-      }
-      return text ? JSON.parse(text) : {};
-    };
 
-    await adminCall("accounts:delete", { localId: uid }, true);
+    const byUid = await studioAuthAdminCall(projectId, "accounts:lookup", { localId: [uid] });
+    for (const existingUser of byUid.users || []) {
+      if (!studioCreatedAccountUids.has(existingUser.localId)) {
+        throw new Error(
+          `AUTH TEST GUARD: Refusing to delete or overwrite pre-existing Auth Emulator account uid='${existingUser.localId}' not created by this suite.`
+        );
+      }
+      await studioAuthAdminCall(projectId, "accounts:delete", { localId: existingUser.localId });
+      studioCreatedAccountUids.delete(existingUser.localId);
+    }
+
     if (email) {
-      const lookup = await adminCall("accounts:lookup", { email: [email] });
+      const lookup = await studioAuthAdminCall(projectId, "accounts:lookup", { email: [email] });
       for (const u of lookup.users || []) {
-        await adminCall("accounts:delete", { localId: u.localId }, true);
+        if (!studioCreatedAccountUids.has(u.localId)) {
+          throw new Error(
+            `AUTH TEST GUARD: Refusing to delete pre-existing Auth Emulator account uid='${u.localId}' holding email '${email}' not created by this suite.`
+          );
+        }
+        await studioAuthAdminCall(projectId, "accounts:delete", { localId: u.localId });
+        studioCreatedAccountUids.delete(u.localId);
       }
     }
+
     // Invalidate cached tokens for any colliding uid or email
     for (const key of [...studioTokenCache.keys()]) {
       const [kProj, kUid, kEmail] = key.split("|");
@@ -148,16 +238,18 @@ async function fetchAuthEmulatorIdToken({ projectId, uid, email, emailVerified =
     }
 
     const password = `StudioEmulatorPass!_${uid}`;
-    await adminCall("accounts", { localId: uid, email, password, emailVerified });
+    await studioAuthAdminCall(projectId, "accounts", { localId: uid, email, password, emailVerified });
+    studioCreatedAccountUids.add(uid);
 
-    const signRes = await fetch(
-      `http://${authHost}/identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=fake-emulator-api-key`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email, password, returnSecureToken: true })
-      }
+    const signInUrl = assertLoopbackHttpUrl(
+      `${VALIDATED_AUTH_ORIGIN}/identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=fake-emulator-api-key`,
+      { expectedOrigin: VALIDATED_AUTH_ORIGIN, label: "Studio Auth Emulator signIn" }
     );
+    const signRes = await fetch(signInUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email, password, returnSecureToken: true })
+    });
     const signJson = await signRes.json();
     assert.equal(signRes.status, 200, `Auth Emulator signIn failed for ${uid}: ${JSON.stringify(signJson)}`);
     assert.ok(signJson.idToken, "Expected Firebase Auth Emulator ID token");
@@ -429,14 +521,26 @@ function buildValidBundleFactory({
   };
 }
 
-async function clearAndSeedNamedDb({ emulatorHost, projectId, namedDb, adminUid, adminEmail }) {
-  const emulatorBase = `http://${emulatorHost}/emulator/v1/projects/${projectId}/databases/${encodeURIComponent(namedDb)}/documents`;
-  const clearRes = await fetch(emulatorBase, { method: "DELETE" });
+async function clearAndSeedNamedDb({
+  emulatorOrigin = VALIDATED_FIRESTORE_ORIGIN,
+  projectId,
+  namedDb,
+  adminUid,
+  adminEmail,
+  fetchImpl = fetch
+}) {
+  const emulatorBase = assertStudioNamedDbUrl(
+    `${emulatorOrigin}/emulator/v1/projects/${projectId}/databases/${encodeURIComponent(namedDb)}/documents`
+  );
+  const clearRes = await fetchImpl(emulatorBase, { method: "DELETE" });
   assert.ok(clearRes.ok, `Emulator clear failed on named DB ${namedDb}: ${clearRes.status}`);
 
-  const docBase = `http://${emulatorHost}/v1/projects/${projectId}/databases/${encodeURIComponent(namedDb)}/documents`;
+  const docBase = assertStudioNamedDbUrl(
+    `${emulatorOrigin}/v1/projects/${projectId}/databases/${encodeURIComponent(namedDb)}/documents`
+  );
   if (adminUid && adminEmail) {
-    const seedRes = await fetch(`${docBase}/admins?documentId=${encodeURIComponent(adminUid)}`, {
+    const seedUrl = assertStudioNamedDbUrl(`${docBase}/admins?documentId=${encodeURIComponent(adminUid)}`);
+    const seedRes = await fetchImpl(seedUrl, {
       method: "POST",
       headers: { "Authorization": "Bearer owner", "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -491,8 +595,8 @@ test("1. Static security, UI contract & module syntax audit of /admin.html", asy
 
 test("2. Publisher preflight (verifyAdminAccessCore) enforces fixed UID + verified email + ID token claims (optional /admins diagnostic)", async () => {
   const core = await loadStudioCoreFromAdminHtml();
-  const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST || "127.0.0.1:8085";
-  const apiOrigin = `http://${emulatorHost}`;
+  const emulatorHost = VALIDATED_FIRESTORE_HOST;
+  const apiOrigin = VALIDATED_FIRESTORE_ORIGIN;
   const projectId = core.EXPECTED_PROJECT_ID;
   const namedDb = core.NAMED_DATABASE_ID;
   const uid = core.AUTHORIZED_PUBLISHER_UID;
@@ -550,8 +654,8 @@ test("2. Publisher preflight (verifyAdminAccessCore) enforces fixed UID + verifi
 
 test("3. Word timing quality & publication gate blocks estimated timings and allows imported/approved", async () => {
   const core = await loadStudioCoreFromAdminHtml();
-  const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST || "127.0.0.1:8085";
-  const apiOrigin = `http://${emulatorHost}`;
+  const emulatorHost = VALIDATED_FIRESTORE_HOST;
+  const apiOrigin = VALIDATED_FIRESTORE_ORIGIN;
   const gh = await createMockGitHubServer();
 
   try {
@@ -643,8 +747,8 @@ test("3. Word timing quality & publication gate blocks estimated timings and all
 
 test("4. End-to-end publishStoryCore Create (v001) + Republish (v002) with blob reuse & Schema v2 validation", async () => {
   const core = await loadStudioCoreFromAdminHtml();
-  const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST || "127.0.0.1:8085";
-  const apiOrigin = `http://${emulatorHost}`;
+  const emulatorHost = VALIDATED_FIRESTORE_HOST;
+  const apiOrigin = VALIDATED_FIRESTORE_ORIGIN;
   const gh = await createMockGitHubServer();
 
   try {
@@ -749,8 +853,8 @@ test("4. End-to-end publishStoryCore Create (v001) + Republish (v002) with blob 
 
 test("5. Simulated GitHub-succeeds / Firestore-fails recovery & idempotent lost-response reconciliation", async () => {
   const core = await loadStudioCoreFromAdminHtml();
-  const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST || "127.0.0.1:8085";
-  const apiOrigin = `http://${emulatorHost}`;
+  const emulatorHost = VALIDATED_FIRESTORE_HOST;
+  const apiOrigin = VALIDATED_FIRESTORE_ORIGIN;
   const gh = await createMockGitHubServer();
 
   try {
@@ -832,8 +936,8 @@ test("5. Simulated GitHub-succeeds / Firestore-fails recovery & idempotent lost-
 
 test("6. Legacy migration retry safety (delete succeeded, create failed) & non-zero rating protection", async () => {
   const core = await loadStudioCoreFromAdminHtml();
-  const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST || "127.0.0.1:8085";
-  const apiOrigin = `http://${emulatorHost}`;
+  const emulatorHost = VALIDATED_FIRESTORE_HOST;
+  const apiOrigin = VALIDATED_FIRESTORE_ORIGIN;
   const gh = await createMockGitHubServer();
 
   try {
@@ -967,8 +1071,8 @@ test("6. Legacy migration retry safety (delete succeeded, create failed) & non-z
 
 test("7. Immutable version collision protection on GitHub (no silent vNNN overwrite)", async () => {
   const core = await loadStudioCoreFromAdminHtml();
-  const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST || "127.0.0.1:8085";
-  const apiOrigin = `http://${emulatorHost}`;
+  const emulatorHost = VALIDATED_FIRESTORE_HOST;
+  const apiOrigin = VALIDATED_FIRESTORE_ORIGIN;
   const gh = await createMockGitHubServer();
 
   try {
@@ -1070,8 +1174,8 @@ test("7. Immutable version collision protection on GitHub (no silent vNNN overwr
 
 test("8. Preserve existing custom SFX across edits & abort cleanly if unrecoverable", async () => {
   const core = await loadStudioCoreFromAdminHtml();
-  const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST || "127.0.0.1:8085";
-  const apiOrigin = `http://${emulatorHost}`;
+  const emulatorHost = VALIDATED_FIRESTORE_HOST;
+  const apiOrigin = VALIDATED_FIRESTORE_ORIGIN;
   const gh = await createMockGitHubServer();
 
   try {
@@ -1226,8 +1330,8 @@ test("8. Preserve existing custom SFX across edits & abort cleanly if unrecovera
 
 test("9. Paginated catalog loading (loadCatalogStoriesCore) via runQuery returns published + drafts and classifies 3 tiers", async () => {
   const core = await loadStudioCoreFromAdminHtml();
-  const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST || "127.0.0.1:8085";
-  const apiOrigin = `http://${emulatorHost}`;
+  const emulatorHost = VALIDATED_FIRESTORE_HOST;
+  const apiOrigin = VALIDATED_FIRESTORE_ORIGIN;
 
   const docBase = await clearAndSeedNamedDb({
     emulatorHost,
@@ -1307,8 +1411,8 @@ test("9. Paginated catalog loading (loadCatalogStoriesCore) via runQuery returns
 
 test("10. PERMISSION_DENIED-only read-only fallback excludes drafts, locks mutations, and never masks 503/400 errors", async () => {
   const core = await loadStudioCoreFromAdminHtml();
-  const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST || "127.0.0.1:8085";
-  const apiOrigin = `http://${emulatorHost}`;
+  const emulatorHost = VALIDATED_FIRESTORE_HOST;
+  const apiOrigin = VALIDATED_FIRESTORE_ORIGIN;
 
   const docBase = await clearAndSeedNamedDb({
     emulatorHost,
@@ -1415,8 +1519,8 @@ test("10. PERMISSION_DENIED-only read-only fallback excludes drafts, locks mutat
 
 test("11. Incomplete/probe records are blocked from V2 publish/update and require explicit confirmation for cleanup", async () => {
   const core = await loadStudioCoreFromAdminHtml();
-  const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST || "127.0.0.1:8085";
-  const apiOrigin = `http://${emulatorHost}`;
+  const emulatorHost = VALIDATED_FIRESTORE_HOST;
+  const apiOrigin = VALIDATED_FIRESTORE_ORIGIN;
 
   const docBase = await clearAndSeedNamedDb({
     emulatorHost,
@@ -1518,8 +1622,8 @@ test("11. Incomplete/probe records are blocked from V2 publish/update and requir
 
 test("12. Strict JWT claim check (no uid fallback) & catalog maxPages truncation detection", async () => {
   const core = await loadStudioCoreFromAdminHtml();
-  const emulatorHost = process.env.FIRESTORE_EMULATOR_HOST || "127.0.0.1:8085";
-  const apiOrigin = `http://${emulatorHost}`;
+  const emulatorHost = VALIDATED_FIRESTORE_HOST;
+  const apiOrigin = VALIDATED_FIRESTORE_ORIGIN;
 
   // 12a. Token claims missing both user_id and sub MUST be rejected even when user.uid matches
   const authValid = makeAuthObj({
@@ -2093,5 +2197,74 @@ test("17. Studio Schema v3 validation, asset descriptors (role/sizeBytes/mimeTyp
   }
 });
 
+test("18. Studio hardening: named DB URL guard, Auth Bearer owner origin guard, and scoped Auth cleanup", async () => {
+  // 18a. clearAndSeedNamedDb rejects (default) or wrong DB without dispatching HTTP calls
+  let dispatched = 0;
+  const spyFetch = async () => {
+    dispatched += 1;
+    return new Response("{}", { status: 200 });
+  };
+  await assert.rejects(
+    () => clearAndSeedNamedDb({
+      projectId: "storymotion-1d8cb",
+      namedDb: "(default)",
+      adminUid: null,
+      adminEmail: null,
+      fetchImpl: spyFetch
+    }),
+    /SECURITY GUARD/
+  );
+  await assert.rejects(
+    () => clearAndSeedNamedDb({
+      emulatorOrigin: "http://evil.example:8085",
+      projectId: "storymotion-1d8cb",
+      namedDb: "ai-studio-android-storymot-65b8753a-4916-4fea-ac52-592a6599b2c3",
+      adminUid: null,
+      adminEmail: null,
+      fetchImpl: spyFetch
+    }),
+    /SECURITY GUARD/
+  );
+  await assert.rejects(
+    () => studioAuthAdminCall("storymotion-1d8cb", "accounts:lookup", { localId: ["x"] }, {
+      targetOrigin: "http://evil.example:9099",
+      fetchImpl: spyFetch
+    }),
+    /SECURITY GUARD/
+  );
+  assert.equal(dispatched, 0, "Rejected Studio emulator endpoints must never trigger fetch()");
 
+  // 18b. Scoped Auth cleanup preserves foreign accounts and refuses colliding unowned UID/email
+  const foreignUid = `studio_foreign_${Date.now()}`;
+  const foreignEmail = `studio.foreign.${Date.now()}@example.com`;
+  const suiteUid = `studio_owned_${Date.now()}`;
+  const suiteEmail = `studio.owned.${Date.now()}@example.com`;
 
+  await studioAuthAdminCall("storymotion-1d8cb", "accounts", {
+    localId: foreignUid,
+    email: foreignEmail,
+    password: "ForeignStudioPass!1",
+    emailVerified: true
+  });
+
+  try {
+    await fetchAuthEmulatorIdToken({ projectId: "storymotion-1d8cb", uid: suiteUid, email: suiteEmail });
+    assert.equal(studioCreatedAccountUids.has(suiteUid), true);
+    await cleanupStudioAuthAccounts("storymotion-1d8cb");
+    assert.equal(studioCreatedAccountUids.has(suiteUid), false);
+
+    const foreignLookup = await studioAuthAdminCall("storymotion-1d8cb", "accounts:lookup", { localId: [foreignUid] });
+    assert.equal((foreignLookup.users || []).length, 1, "Foreign account must survive Studio cleanup");
+
+    await assert.rejects(
+      () => fetchAuthEmulatorIdToken({ projectId: "storymotion-1d8cb", uid: foreignUid, email: "x@example.com" }),
+      /AUTH TEST GUARD/
+    );
+    await assert.rejects(
+      () => fetchAuthEmulatorIdToken({ projectId: "storymotion-1d8cb", uid: `other_${Date.now()}`, email: foreignEmail }),
+      /AUTH TEST GUARD/
+    );
+  } finally {
+    await studioAuthAdminCall("storymotion-1d8cb", "accounts:delete", { localId: foreignUid }, { allowNotFound: true });
+  }
+});

@@ -1,6 +1,12 @@
-const { test, before, after, beforeEach } = require("node:test");
+const { test, before, after, beforeEach, afterEach } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
+const http = require("node:http");
+const { spawnSync } = require("node:child_process");
+const {
+  validateEmulatorHost,
+  assertLoopbackHttpUrl,
+} = require("./scripts/emulator-host.cjs");
 
 const PROJECT_ID = process.env.GCP_PROJECT || process.env.GCLOUD_PROJECT || "storymotion-1d8cb";
 const NAMED_DB = "ai-studio-android-storymot-65b8753a-4916-4fea-ac52-592a6599b2c3";
@@ -12,17 +18,32 @@ const AUTHORIZED_ADMIN_EMAIL = "dr.developer.90@gmail.com";
 const OTHER_ADMIN_UID = "rogue_admin_999";
 const OTHER_ADMIN_EMAIL = "other.user@gmail.com";
 
-const FIRESTORE_EMULATOR_HOST = process.env.FIRESTORE_EMULATOR_HOST || "127.0.0.1:8085";
-const AUTH_EMULATOR_HOST = process.env.FIREBASE_AUTH_EMULATOR_HOST || "127.0.0.1:9099";
+// Fail-closed emulator host validation before any network request can be issued.
+const validatedFirestoreHost = validateEmulatorHost(process.env.FIRESTORE_EMULATOR_HOST, {
+  name: "FIRESTORE_EMULATOR_HOST",
+  defaultHost: "127.0.0.1:8085",
+});
+const validatedAuthHost = validateEmulatorHost(process.env.FIREBASE_AUTH_EMULATOR_HOST, {
+  name: "FIREBASE_AUTH_EMULATOR_HOST",
+  defaultHost: "127.0.0.1:9099",
+});
+
+const FIRESTORE_EMULATOR_HOST = validatedFirestoreHost.hostPort;
+const FIRESTORE_EMULATOR_ORIGIN = validatedFirestoreHost.origin;
+const AUTH_EMULATOR_HOST = validatedAuthHost.hostPort;
+const AUTH_EMULATOR_ORIGIN = validatedAuthHost.origin;
 
 const NAMED_DOC_ROOT = `projects/${PROJECT_ID}/databases/${NAMED_DB}/documents`;
-const NAMED_DOC_BASE = `http://${FIRESTORE_EMULATOR_HOST}/v1/projects/${PROJECT_ID}/databases/${encodeURIComponent(NAMED_DB)}/documents`;
-const NAMED_EMULATOR_DOC_BASE = `http://${FIRESTORE_EMULATOR_HOST}/emulator/v1/projects/${PROJECT_ID}/databases/${encodeURIComponent(NAMED_DB)}/documents`;
+const NAMED_DOC_BASE = `${FIRESTORE_EMULATOR_ORIGIN}/v1/projects/${PROJECT_ID}/databases/${encodeURIComponent(NAMED_DB)}/documents`;
+const NAMED_EMULATOR_DOC_BASE = `${FIRESTORE_EMULATOR_ORIGIN}/emulator/v1/projects/${PROJECT_ID}/databases/${encodeURIComponent(NAMED_DB)}/documents`;
 const DEFAULT_DB_PATTERN = /\/databases\/(?:\(default\)|%28default%29)(?:\/|$)/i;
 
-// Guard ensuring all standard test endpoints target the exact named database and never (default).
+// Guard ensuring all Firestore endpoints target the validated local emulator and exact named database.
 function assertNamedDatabaseUrl(url) {
-  const s = String(url);
+  const s = assertLoopbackHttpUrl(url, {
+    expectedOrigin: FIRESTORE_EMULATOR_ORIGIN,
+    label: "Firestore Emulator request",
+  });
   if (DEFAULT_DB_PATTERN.test(s)) {
     throw new Error(`SECURITY TEST GUARD: Refusing accidental (default) database request: ${s}`);
   }
@@ -181,13 +202,22 @@ function validUserPayload(overrides = {}) {
   };
 }
 
-// --- Firebase Auth Emulator Client Helpers (real emulator-issued ID tokens) ---
+// --- Firebase Auth Emulator Client Helpers (scoped ownership & loopback-guarded) ---
 
 let authSetupQueue = Promise.resolve();
+const createdTestAccountUids = new Set();
 
-async function authEmulatorAdminCall(endpoint, body, { allowNotFound = false } = {}) {
-  const url = `http://${AUTH_EMULATOR_HOST}/identitytoolkit.googleapis.com/v1/projects/${PROJECT_ID}/${endpoint}`;
-  const res = await fetch(url, {
+async function authEmulatorAdminCall(
+  endpoint,
+  body,
+  { allowNotFound = false, targetOrigin = AUTH_EMULATOR_ORIGIN, fetchImpl = fetch } = {}
+) {
+  const rawUrl = `${targetOrigin}/identitytoolkit.googleapis.com/v1/projects/${PROJECT_ID}/${endpoint}`;
+  const url = assertLoopbackHttpUrl(rawUrl, {
+    expectedOrigin: AUTH_EMULATOR_ORIGIN,
+    label: "Auth Emulator admin call",
+  });
+  const res = await fetchImpl(url, {
     method: "POST",
     headers: {
       "Authorization": "Bearer owner",
@@ -212,29 +242,50 @@ async function authEmulatorAdminCall(endpoint, body, { allowNotFound = false } =
   return parsed;
 }
 
-async function clearAuthEmulatorAccounts() {
-  const res = await fetch(
-    `http://${AUTH_EMULATOR_HOST}/emulator/v1/projects/${PROJECT_ID}/accounts`,
-    { method: "DELETE" }
-  );
-  assert.equal(res.status, 200, `Failed to clear Auth Emulator accounts: ${res.status}`);
+async function cleanupTrackedAuthAccounts() {
+  const uids = [...createdTestAccountUids];
+  const failures = [];
+  for (const uid of uids) {
+    try {
+      await authEmulatorAdminCall("accounts:delete", { localId: uid }, { allowNotFound: true });
+      createdTestAccountUids.delete(uid);
+    } catch (err) {
+      failures.push(`${uid}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  if (failures.length > 0) {
+    throw new Error(`Failed to clean up tracked Auth Emulator accounts: ${failures.join("; ")}`);
+  }
 }
 
 async function mintAuthEmulatorIdToken({ uid, email, emailVerified = true, customClaims = null }) {
   const run = async () => {
-    await authEmulatorAdminCall("accounts:delete", { localId: uid }, { allowNotFound: true });
-    if (email) {
-      const lookup = await authEmulatorAdminCall("accounts:lookup", { email: [email] });
-      for (const existingUser of lookup.users || []) {
-        await authEmulatorAdminCall(
-          "accounts:delete",
-          { localId: existingUser.localId },
-          { allowNotFound: true }
+    const byUid = await authEmulatorAdminCall("accounts:lookup", { localId: [uid] });
+    for (const existingUser of byUid.users || []) {
+      if (!createdTestAccountUids.has(existingUser.localId)) {
+        throw new Error(
+          `AUTH TEST GUARD: Refusing to delete or overwrite pre-existing Auth Emulator account uid='${existingUser.localId}' not created by this test suite.`
         );
+      }
+      await authEmulatorAdminCall("accounts:delete", { localId: existingUser.localId });
+      createdTestAccountUids.delete(existingUser.localId);
+    }
+
+    if (email) {
+      const byEmail = await authEmulatorAdminCall("accounts:lookup", { email: [email] });
+      for (const existingUser of byEmail.users || []) {
+        if (!createdTestAccountUids.has(existingUser.localId)) {
+          throw new Error(
+            `AUTH TEST GUARD: Refusing to delete pre-existing Auth Emulator account uid='${existingUser.localId}' holding email '${email}' not created by this test suite.`
+          );
+        }
+        await authEmulatorAdminCall("accounts:delete", { localId: existingUser.localId });
+        createdTestAccountUids.delete(existingUser.localId);
       }
     }
 
     const password = `EmulatorPass!_${uid}`;
+    createdTestAccountUids.add(uid);
     await authEmulatorAdminCall("accounts", {
       localId: uid,
       email,
@@ -249,18 +300,19 @@ async function mintAuthEmulatorIdToken({ uid, email, emailVerified = true, custo
       });
     }
 
-    const signInRes = await fetch(
-      `http://${AUTH_EMULATOR_HOST}/identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=fake-emulator-api-key`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          email,
-          password,
-          returnSecureToken: true,
-        }),
-      }
+    const signInUrl = assertLoopbackHttpUrl(
+      `${AUTH_EMULATOR_ORIGIN}/identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=fake-emulator-api-key`,
+      { expectedOrigin: AUTH_EMULATOR_ORIGIN, label: "Auth Emulator signIn" }
     );
+    const signInRes = await fetch(signInUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        email,
+        password,
+        returnSecureToken: true,
+      }),
+    });
     const signInJson = await signInRes.json();
     assert.equal(
       signInRes.status,
@@ -293,15 +345,15 @@ async function mintAuthEmulatorIdToken({ uid, email, emailVerified = true, custo
 
 // --- Named Database Privileged Setup & Cleanup (strictly separated from assertions) ---
 
-async function clearNamedDbOnly() {
-  const url = assertNamedDatabaseUrl(NAMED_EMULATOR_DOC_BASE);
-  const res = await fetch(url, { method: "DELETE" });
+async function clearNamedDbOnly({ targetBase = NAMED_EMULATOR_DOC_BASE, fetchImpl = fetch } = {}) {
+  const url = assertNamedDatabaseUrl(targetBase);
+  const res = await fetchImpl(url, { method: "DELETE" });
   assert.equal(res.status, 200, `Named DB clear failed on '${NAMED_DB}': ${res.status}`);
 }
 
-async function seedNamedDocPrivileged(docRelPath, data) {
+async function seedNamedDocPrivileged(docRelPath, data, { fetchImpl = fetch } = {}) {
   const url = namedDocUrl(docRelPath);
-  const res = await fetch(url, {
+  const res = await fetchImpl(url, {
     method: "PATCH",
     headers: {
       "Authorization": "Bearer owner",
@@ -328,8 +380,8 @@ async function seedAdminAndStory(storyId = "clockmaker_lanterne", published = tr
 
 // --- REST Client for Real Security Rules Evaluation (Unauthenticated or Auth Emulator Token) ---
 
-async function restFetch(url, { method = "GET", idToken = null, body = undefined } = {}) {
-  assertNamedDatabaseUrl(url);
+async function restFetch(url, { method = "GET", idToken = null, body = undefined, fetchImpl = fetch } = {}) {
+  const validatedUrl = assertNamedDatabaseUrl(url);
   const headers = {};
   if (idToken !== null && idToken !== undefined) {
     assert.notEqual(idToken, "owner", "Authorization assertions must NEVER use owner bypass token");
@@ -338,7 +390,7 @@ async function restFetch(url, { method = "GET", idToken = null, body = undefined
   if (body !== undefined) {
     headers["Content-Type"] = "application/json";
   }
-  const res = await fetch(url, {
+  const res = await fetchImpl(validatedUrl, {
     method,
     headers,
     body: body !== undefined ? JSON.stringify(body) : undefined,
@@ -462,32 +514,52 @@ async function verifyFirebaseJsonNamedDbConfig() {
 
 before(async () => {
   await verifyFirebaseJsonNamedDbConfig();
-  await clearAuthEmulatorAccounts();
   await clearNamedDbOnly();
+});
+
+afterEach(async () => {
+  await cleanupTrackedAuthAccounts();
 });
 
 after(async () => {
-  await clearNamedDbOnly();
-  await clearAuthEmulatorAccounts();
+  try {
+    await clearNamedDbOnly();
+  } finally {
+    await cleanupTrackedAuthAccounts();
+  }
 });
 
 beforeEach(async () => {
+  await cleanupTrackedAuthAccounts();
   await clearNamedDbOnly();
-  await clearAuthEmulatorAccounts();
 });
 
-test("Negative control: named DB loads firestore.rules explicitly and (default) DB is never used or cleared", async () => {
-  // 1. Assert named-DB URL guard rejects any accidental (default) URL or mismatched database ID
-  assert.throws(
-    () => assertNamedDatabaseUrl(`http://${FIRESTORE_EMULATOR_HOST}/v1/projects/${PROJECT_ID}/databases/(default)/documents/stories`),
-    /SECURITY TEST GUARD/
-  );
-  assert.throws(
-    () => assertNamedDatabaseUrl(`http://${FIRESTORE_EMULATOR_HOST}/v1/projects/${PROJECT_ID}/databases/other-db/documents/stories`),
-    /SECURITY TEST GUARD/
-  );
+test("Negative control: named DB loads firestore.rules explicitly and rejects (default)/other-DB/non-loopback URLs without network dispatch", async () => {
+  let dispatchedUrls = [];
+  const spyFetch = async (url) => {
+    dispatchedUrls.push(String(url));
+    throw new Error(`Unexpected network call for ${url}`);
+  };
 
-  // 2. Verify configured rules are actively loaded on NAMED_DB (an implicitly created open-rules DB would NOT deny with 403)
+  // 1. Assert named-DB URL guard rejects (default), %28default%29, and mismatched database IDs
+  const rejectedDbUrls = [
+    `${FIRESTORE_EMULATOR_ORIGIN}/v1/projects/${PROJECT_ID}/databases/(default)/documents/stories`,
+    `${FIRESTORE_EMULATOR_ORIGIN}/v1/projects/${PROJECT_ID}/databases/%28default%29/documents/stories`,
+    `${FIRESTORE_EMULATOR_ORIGIN}/emulator/v1/projects/${PROJECT_ID}/databases/(default)/documents`,
+    `${FIRESTORE_EMULATOR_ORIGIN}/v1/projects/${PROJECT_ID}/databases/other-db/documents/stories`,
+  ];
+  for (const badUrl of rejectedDbUrls) {
+    assert.throws(() => assertNamedDatabaseUrl(badUrl), /SECURITY TEST GUARD/);
+    await assert.rejects(() => restFetch(badUrl, { fetchImpl: spyFetch }), /SECURITY TEST GUARD/);
+    await assert.rejects(() => clearNamedDbOnly({ targetBase: badUrl, fetchImpl: spyFetch }), /SECURITY TEST GUARD/);
+  }
+  assert.equal(dispatchedUrls.length, 0, "Rejected URLs must never dispatch HTTP requests");
+
+  // 2. Assert every privileged setup/cleanup helper invokes named-DB URL validation cleanly
+  const validEmulatorClearUrl = `${FIRESTORE_EMULATOR_ORIGIN}/emulator/v1/projects/${PROJECT_ID}/databases/${encodeURIComponent(NAMED_DB)}/documents`;
+  assert.equal(assertNamedDatabaseUrl(validEmulatorClearUrl), validEmulatorClearUrl);
+
+  // 3. Verify configured rules are actively loaded on NAMED_DB (an implicitly created open-rules DB would NOT deny with 403)
   await seedAdminAndStory("clockmaker_lanterne", true);
   const unauthClient = createNamedDbClient(null);
   assertRestDenied(await unauthClient.getDoc("stories/clockmaker_lanterne"), "unauth preflight read on NAMED_DB");
@@ -496,41 +568,16 @@ test("Negative control: named DB loads firestore.rules explicitly and (default) 
     "unauth preflight write on NAMED_DB"
   );
 
-  // 3. Canary test proving clearNamedDbOnly() clears ONLY NAMED_DB and leaves (default) untouched
-  const defaultDocBase = `http://${FIRESTORE_EMULATOR_HOST}/v1/projects/${PROJECT_ID}/databases/${encodeURIComponent("(default)")}/documents`;
-  const canaryId = `default_isolation_canary_${Date.now()}`;
-  const seedCanaryRes = await fetch(`${defaultDocBase}/stories?documentId=${encodeURIComponent(canaryId)}`, {
-    method: "POST",
-    headers: { "Authorization": "Bearer owner", "Content-Type": "application/json" },
-    body: JSON.stringify({ fields: { canary: { booleanValue: true } } }),
+  // 4. Verify clearNamedDbOnly() clears seeded named DB documents cleanly with zero (default) requests
+  await clearNamedDbOnly();
+  const adminToken = await mintAuthEmulatorIdToken({
+    uid: AUTHORIZED_ADMIN_UID,
+    email: AUTHORIZED_ADMIN_EMAIL,
+    emailVerified: true,
   });
-  assert.equal(seedCanaryRes.status, 200);
-
-  try {
-    await clearNamedDbOnly();
-
-    // Named DB story was cleared
-    const adminToken = await mintAuthEmulatorIdToken({
-      uid: AUTHORIZED_ADMIN_UID,
-      email: AUTHORIZED_ADMIN_EMAIL,
-      emailVerified: true,
-    });
-    const adminClient = createNamedDbClient(adminToken);
-    const namedAfterClear = await adminClient.getDoc("stories/clockmaker_lanterne");
-    assert.equal(namedAfterClear.status, 404, "clearNamedDbOnly() must clear documents on NAMED_DB");
-
-    // (default) DB canary survived untouched
-    const canaryAfterNamedClear = await fetch(`${defaultDocBase}/stories/${canaryId}`, {
-      headers: { "Authorization": "Bearer owner" },
-    });
-    assert.equal(canaryAfterNamedClear.status, 200, "clearNamedDbOnly() must NOT clear (default) database");
-  } finally {
-    // Clean up only the canary document from (default)
-    await fetch(`${defaultDocBase}/stories/${canaryId}`, {
-      method: "DELETE",
-      headers: { "Authorization": "Bearer owner" },
-    });
-  }
+  const adminClient = createNamedDbClient(adminToken);
+  const namedAfterClear = await adminClient.getDoc("stories/clockmaker_lanterne");
+  assert.equal(namedAfterClear.status, 404, "clearNamedDbOnly() must clear documents on NAMED_DB");
 });
 
 test("Unauthenticated users cannot read or write catalog, config, admins, or user documents on named DB", async () => {
@@ -1178,3 +1225,156 @@ test("Named DB REST catalog endpoints: listDocuments vs unfiltered runQuery vs p
   assert.equal(readerPublishedRows.length, 1);
   assert.ok(readerPublishedRows[0].document.name.endsWith(`/databases/${NAMED_DB}/documents/stories/pub_1`));
 });
+
+test("Hardening verification: loopback emulator host validation & pre-network termination", async () => {
+  // Positive loopback endpoints
+  for (const good of ["127.0.0.1:8085", "localhost:9099", "[::1]:8085"]) {
+    const parsed = validateEmulatorHost(good, { name: "TEST_HOST" });
+    assert.equal(parsed.origin, `http://${good}`);
+  }
+
+  // Negative non-loopback, lookalike, scheme, path, and malformed endpoints
+  const badHosts = [
+    "",
+    "   ",
+    "127.0.0.1",
+    "127.0.0.1:0",
+    "127.0.0.1:65536",
+    "127.0.0.1:08085",
+    "127.0.0.2:8085",
+    "0.0.0.0:8085",
+    "10.0.0.1:8085",
+    "192.168.1.10:8085",
+    "169.254.169.254:8085",
+    "8.8.8.8:8085",
+    "firestore.googleapis.com:443",
+    "evil.example:8085",
+    "127.0.0.1.evil.com:8085",
+    "localhost.localdomain:9099",
+    "localhost.:9099",
+    "http://127.0.0.1:8085",
+    "https://127.0.0.1:8085",
+    "127.0.0.1:8085/v1/projects",
+    "127.0.0.1:8085?x=1",
+    "user@127.0.0.1:8085",
+    "::1:8085",
+  ];
+  for (const bad of badHosts) {
+    assert.throws(() => validateEmulatorHost(bad, { name: "TEST_HOST" }), /Invalid TEST_HOST/);
+  }
+
+  // Verify Auth Emulator Bearer owner helper rejects non-loopback / mismatched origin before fetch
+  let authFetchCount = 0;
+  await assert.rejects(
+    () => authEmulatorAdminCall("accounts:lookup", { localId: ["x"] }, {
+      targetOrigin: "http://evil.example:9099",
+      fetchImpl: async () => {
+        authFetchCount += 1;
+        return new Response("{}", { status: 200 });
+      },
+    }),
+    /SECURITY GUARD/
+  );
+  await assert.rejects(
+    () => authEmulatorAdminCall("accounts:lookup", { localId: ["x"] }, {
+      targetOrigin: "https://127.0.0.1:9099",
+      fetchImpl: async () => {
+        authFetchCount += 1;
+        return new Response("{}", { status: 200 });
+      },
+    }),
+    /SECURITY GUARD/
+  );
+  assert.equal(authFetchCount, 0, "Auth admin calls must never issue network requests to unvalidated origins");
+
+  // Subprocess pre-network check: start a local canary HTTP server and verify invalid emulator env terminates before connecting
+  let receivedRequests = 0;
+  const server = http.createServer((req, res) => {
+    receivedRequests += 1;
+    res.writeHead(200);
+    res.end("hit");
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const port = server.address().port;
+    const invalidConfigs = [
+      { FIRESTORE_EMULATOR_HOST: `http://127.0.0.1:${port}`, FIREBASE_AUTH_EMULATOR_HOST: AUTH_EMULATOR_HOST },
+      { FIRESTORE_EMULATOR_HOST: `127.0.0.1.evil.test:${port}`, FIREBASE_AUTH_EMULATOR_HOST: AUTH_EMULATOR_HOST },
+      { FIRESTORE_EMULATOR_HOST: FIRESTORE_EMULATOR_HOST, FIREBASE_AUTH_EMULATOR_HOST: `http://127.0.0.1:${port}` },
+      { FIRESTORE_EMULATOR_HOST: FIRESTORE_EMULATOR_HOST, FIREBASE_AUTH_EMULATOR_HOST: `10.0.0.1:${port}` },
+    ];
+    for (const badEnv of invalidConfigs) {
+      const childEnv = { ...process.env, ...badEnv };
+      delete childEnv.NODE_TEST_CONTEXT;
+
+      const runnerRes = spawnSync(process.execPath, ["scripts/run-with-emulator-env.mjs", "firestore.test.js"], {
+        env: childEnv,
+        encoding: "utf8",
+      });
+      assert.notEqual(runnerRes.status, 0, "Runner must exit non-zero on invalid emulator host");
+
+      const directRes = spawnSync(process.execPath, ["--test", "firestore.test.js"], {
+        env: childEnv,
+        encoding: "utf8",
+      });
+      assert.notEqual(directRes.status, 0, "firestore.test.js must exit non-zero on invalid emulator host");
+
+      const studioRes = spawnSync(process.execPath, ["--test", "studio/admin-studio.test.mjs"], {
+        env: childEnv,
+        encoding: "utf8",
+      });
+      assert.notEqual(studioRes.status, 0, "studio/admin-studio.test.mjs must exit non-zero on invalid emulator host");
+    }
+    assert.equal(receivedRequests, 0, "No network request may be attempted when emulator host validation fails");
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("Hardening verification: Auth Emulator cleanup is scoped to suite-owned UIDs and fails safely on unexpected accounts", async () => {
+  const foreignUid = `foreign_preexisting_${Date.now()}`;
+  const foreignEmail = `foreign.${Date.now()}@example.com`;
+  const suiteUid = `suite_owned_${Date.now()}`;
+  const suiteEmail = `suite.${Date.now()}@example.com`;
+
+  // Create a foreign account outside createdTestAccountUids to simulate a pre-existing account in the Auth Emulator
+  await authEmulatorAdminCall("accounts", {
+    localId: foreignUid,
+    email: foreignEmail,
+    password: "ForeignPassword!1",
+    emailVerified: true,
+  });
+
+  try {
+    // 1. Mint a suite-owned account and run cleanupTrackedAuthAccounts(): suite account removed, foreign account preserved
+    await mintAuthEmulatorIdToken({ uid: suiteUid, email: suiteEmail, emailVerified: true });
+    assert.equal(createdTestAccountUids.has(suiteUid), true);
+    await cleanupTrackedAuthAccounts();
+    assert.equal(createdTestAccountUids.has(suiteUid), false);
+
+    const suiteAfterCleanup = await authEmulatorAdminCall("accounts:lookup", { localId: [suiteUid] });
+    assert.equal((suiteAfterCleanup.users || []).length, 0, "Suite-owned account must be deleted by cleanup");
+
+    const foreignAfterCleanup = await authEmulatorAdminCall("accounts:lookup", { localId: [foreignUid] });
+    assert.equal((foreignAfterCleanup.users || []).length, 1, "Unowned Auth Emulator account must NOT be deleted");
+
+    // 2. Attempting to mint with an unexpected pre-existing UID must fail safely without deleting it
+    await assert.rejects(
+      () => mintAuthEmulatorIdToken({ uid: foreignUid, email: "other@example.com", emailVerified: true }),
+      /AUTH TEST GUARD: Refusing to delete or overwrite pre-existing Auth Emulator account/
+    );
+    const stillExistsByUid = await authEmulatorAdminCall("accounts:lookup", { localId: [foreignUid] });
+    assert.equal((stillExistsByUid.users || []).length, 1);
+
+    // 3. Attempting to mint a different UID with a foreign account's email must fail safely instead of deleting by email
+    await assert.rejects(
+      () => mintAuthEmulatorIdToken({ uid: `colliding_${Date.now()}`, email: foreignEmail, emailVerified: true }),
+      /AUTH TEST GUARD: Refusing to delete pre-existing Auth Emulator account.*holding email/
+    );
+    const stillExistsByEmail = await authEmulatorAdminCall("accounts:lookup", { localId: [foreignUid] });
+    assert.equal((stillExistsByEmail.users || []).length, 1);
+  } finally {
+    await authEmulatorAdminCall("accounts:delete", { localId: foreignUid }, { allowNotFound: true });
+  }
+});
+

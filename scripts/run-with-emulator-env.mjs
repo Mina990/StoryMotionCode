@@ -1,4 +1,7 @@
 import { spawn } from "node:child_process";
+import hostValidator from "./emulator-host.cjs";
+
+const { validateEmulatorHost } = hostValidator;
 
 const args = process.argv.slice(2);
 if (args.length === 0) {
@@ -6,10 +9,26 @@ if (args.length === 0) {
   process.exit(1);
 }
 
+let firestoreHost;
+let authHost;
+try {
+  firestoreHost = validateEmulatorHost(process.env.FIRESTORE_EMULATOR_HOST, {
+    name: "FIRESTORE_EMULATOR_HOST",
+    defaultHost: "127.0.0.1:8085",
+  }).hostPort;
+  authHost = validateEmulatorHost(process.env.FIREBASE_AUTH_EMULATOR_HOST, {
+    name: "FIREBASE_AUTH_EMULATOR_HOST",
+    defaultHost: "127.0.0.1:9099",
+  }).hostPort;
+} catch (err) {
+  console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+  process.exit(1);
+}
+
 const env = {
   ...process.env,
-  FIRESTORE_EMULATOR_HOST: process.env.FIRESTORE_EMULATOR_HOST || "127.0.0.1:8085",
-  FIREBASE_AUTH_EMULATOR_HOST: process.env.FIREBASE_AUTH_EMULATOR_HOST || "127.0.0.1:9099",
+  FIRESTORE_EMULATOR_HOST: firestoreHost,
+  FIREBASE_AUTH_EMULATOR_HOST: authHost,
 };
 
 const child = spawn(process.execPath, ["--test", ...args], {
