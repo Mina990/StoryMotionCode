@@ -1,5 +1,19 @@
 import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
-import com.storymotion.build.ValidateFirebaseConfigTask
+import groovy.json.JsonSlurper
+import java.io.File
+import java.math.BigDecimal
+import java.math.BigInteger
+import org.gradle.api.DefaultTask
+import org.gradle.api.GradleException
+import org.gradle.api.file.ConfigurableFileCollection
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.provider.Property
+import org.gradle.api.tasks.Input
+import org.gradle.api.tasks.InputFiles
+import org.gradle.api.tasks.Internal
+import org.gradle.api.tasks.PathSensitive
+import org.gradle.api.tasks.PathSensitivity
+import org.gradle.api.tasks.TaskAction
 
 plugins {
   alias(libs.plugins.android.application)
@@ -128,6 +142,155 @@ googleServices {
     MissingGoogleServicesStrategy.WARN
   } else {
     MissingGoogleServicesStrategy.ERROR
+  }
+}
+
+abstract class ValidateFirebaseConfigTask : DefaultTask() {
+  @get:InputFiles
+  @get:PathSensitive(PathSensitivity.RELATIVE)
+  abstract val googleServicesFiles: ConfigurableFileCollection
+
+  @get:InputFiles
+  @get:PathSensitive(PathSensitivity.RELATIVE)
+  abstract val forbiddenVariantFiles: ConfigurableFileCollection
+
+  @get:Internal
+  abstract val appProjectDir: DirectoryProperty
+
+  @get:Input
+  abstract val expectedProjectId: Property<String>
+
+  @get:Input
+  abstract val expectedPackageName: Property<String>
+
+  @get:Input
+  abstract val allowMissingForUnitTestsOnly: Property<Boolean>
+
+  @TaskAction
+  fun validate() {
+    val projectDir = appProjectDir.get().asFile.toPath().toAbsolutePath().normalize()
+    val forbiddenPaths = mutableListOf<String>()
+    for (variantFile in forbiddenVariantFiles.files) {
+      if (variantFile.exists()) {
+        val normalized = variantFile.toPath().toAbsolutePath().normalize()
+        val displayPath = if (normalized.startsWith(projectDir)) {
+          projectDir.relativize(normalized).toString().replace('\\', '/')
+        } else {
+          variantFile.name
+        }
+        forbiddenPaths.add("app/$displayPath")
+      }
+    }
+    if (forbiddenPaths.isNotEmpty()) {
+      forbiddenPaths.sort()
+      throw GradleException(
+        "Variant-specific Firebase overrides are prohibited; use canonical app/google-services.json only. Found: " +
+          forbiddenPaths.joinToString(", ")
+      )
+    }
+
+    if (allowMissingForUnitTestsOnly.get()) {
+      return
+    }
+
+    val expectedProject = expectedProjectId.get()
+    val expectedPackage = expectedPackageName.get()
+
+    val configFile: File? = googleServicesFiles.files.firstOrNull { it.exists() }
+    if (configFile == null) {
+      throw GradleException(
+        "Missing app/google-services.json. Runnable StoryMotion APKs require valid Firebase configuration for project '$expectedProject' and package '$expectedPackage'. Provision app/google-services.json locally or via the protected CI Environment ci-firebase-config."
+      )
+    }
+
+    val rawParsed = try {
+      JsonSlurper().parse(configFile)
+    } catch (_: Exception) {
+      throw GradleException("Invalid app/google-services.json: content is not valid JSON.")
+    }
+
+    val parsed = rawParsed as? Map<*, *>
+      ?: throw GradleException("Invalid app/google-services.json: content must be a JSON object.")
+
+    val projectInfo = parsed["project_info"] as? Map<*, *>
+    val actualProjectId = (projectInfo?.get("project_id") as? String)?.trim().orEmpty()
+    if (expectedProject != actualProjectId) {
+      val foundDisplay = actualProjectId.ifEmpty { "<missing>" }
+      throw GradleException(
+        "Firebase configuration project mismatch: expected '$expectedProject', found '$foundDisplay'."
+      )
+    }
+
+    val clients = parsed["client"] as? List<*> ?: emptyList<Any?>()
+    val matchingClients = mutableListOf<Map<*, *>>()
+    for (entry in clients) {
+      val clientMap = entry as? Map<*, *> ?: continue
+      val clientInfo = clientMap["client_info"] as? Map<*, *> ?: continue
+      val androidInfo = clientInfo["android_client_info"] as? Map<*, *> ?: continue
+      val pkg = androidInfo["package_name"] as? String ?: continue
+      if (expectedPackage == pkg.trim()) {
+        matchingClients.add(clientMap)
+      }
+    }
+
+    if (matchingClients.isEmpty()) {
+      throw GradleException(
+        "Firebase configuration package mismatch: missing Android client entry for '$expectedPackage'."
+      )
+    }
+    if (matchingClients.size > 1) {
+      throw GradleException(
+        "Invalid Firebase configuration: duplicate Android client entries (${matchingClients.size}) found for '$expectedPackage'."
+      )
+    }
+
+    val matchingClient = matchingClients.first()
+    val clientInfo = matchingClient["client_info"] as? Map<*, *>
+    val appId = (clientInfo?.get("mobilesdk_app_id") as? String)?.trim().orEmpty()
+    if (appId.isEmpty()) {
+      throw GradleException(
+        "Invalid Firebase configuration for '$expectedPackage': missing client_info.mobilesdk_app_id."
+      )
+    }
+
+    val apiKeys = matchingClient["api_key"] as? List<*> ?: emptyList<Any?>()
+    val hasApiKey = apiKeys.any { entry ->
+      val keyMap = entry as? Map<*, *>
+      val key = keyMap?.get("current_key") as? String
+      key != null && key.trim().isNotEmpty()
+    }
+    if (!hasApiKey) {
+      throw GradleException(
+        "Invalid Firebase configuration for '$expectedPackage': missing non-empty api_key."
+      )
+    }
+
+    val directOauth = matchingClient["oauth_client"] as? List<*> ?: emptyList<Any?>()
+    val services = matchingClient["services"] as? Map<*, *>
+    val appInvite = services?.get("appinvite_service") as? Map<*, *>
+    val otherOauth = appInvite?.get("other_platform_oauth_client") as? List<*> ?: emptyList<Any?>()
+
+    if (!hasWebClient(directOauth) && !hasWebClient(otherOauth)) {
+      throw GradleException(
+        "Invalid Firebase configuration for '$expectedPackage': missing Web OAuth client (client_type 3)."
+      )
+    }
+  }
+
+  private fun isClientTypeThree(typeObj: Any?): Boolean = when (typeObj) {
+    is BigDecimal -> typeObj.compareTo(BigDecimal.valueOf(3)) == 0
+    is BigInteger -> typeObj == BigInteger.valueOf(3)
+    is Double -> typeObj == 3.0
+    is Float -> typeObj == 3.0f
+    is Number -> typeObj.toLong() == 3L
+    else -> false
+  }
+
+  private fun hasWebClient(entries: List<*>): Boolean = entries.any { entry ->
+    val map = entry as? Map<*, *> ?: return@any false
+    val typeObj = map["client_type"]
+    val id = map["client_id"] as? String
+    isClientTypeThree(typeObj) && id != null && id.trim().isNotEmpty()
   }
 }
 
