@@ -210,10 +210,28 @@ jobs:
           node-version: "22"
           cache: npm
 
-      - name: Install Node dependencies & Firebase CLI
+      - name: Install Node dependencies & pinned Firebase CLI (JDK 21 compatible)
         run: |
           npm ci
-          npm install -g firebase-tools
+          # firebase-tools@16.0.0 dropped Java < 25; pin exact v15 release verified with Temurin 21 + Node 22.
+          npm install -g firebase-tools@15.39.0
+
+      - name: Verify Java, Node, and Firebase CLI runtime compatibility
+        run: |
+          set -euo pipefail
+          java -version
+          node -v
+          FIREBASE_VERSION="$(firebase --version)"
+          echo "Detected firebase-tools version: ${FIREBASE_VERSION}"
+          if [ "${FIREBASE_VERSION}" != "15.39.0" ]; then
+            echo "ERROR: Expected firebase-tools 15.39.0, got '${FIREBASE_VERSION}'." >&2
+            exit 1
+          fi
+          JAVA_MAJOR="$(java -version 2>&1 | sed -n 's/.*version "\([0-9][0-9]*\).*/\1/p' | head -n 1)"
+          if [ -z "${JAVA_MAJOR}" ] || [ "${JAVA_MAJOR}" -lt 21 ]; then
+            echo "ERROR: firebase-tools@15.39.0 requires Java >= 21, got '${JAVA_MAJOR:-unknown}'." >&2
+            exit 1
+          fi
 
       - name: Run Firestore Rules & Studio Core regression suites against local Emulator
         run: >

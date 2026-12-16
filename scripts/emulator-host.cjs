@@ -103,8 +103,39 @@ function assertLoopbackHttpUrl(urlString, { expectedOrigin, label = "emulator re
   return parsed.toString();
 }
 
+function assertNoRedirectResponse(response, label = "emulator request") {
+  if (!response) {
+    throw new Error(`SECURITY GUARD: Missing HTTP response in ${label}.`);
+  }
+  const status = Number(response.status || 0);
+  if (response.redirected || response.type === "opaqueredirect" || (status >= 300 && status < 400)) {
+    throw new Error(`SECURITY GUARD: Refusing HTTP redirect in ${label} (status=${status}).`);
+  }
+  return response;
+}
+
+async function emulatorFetch(url, options = {}, { fetchImpl = fetch, label = "emulator request" } = {}) {
+  let response;
+  try {
+    response = await fetchImpl(url, {
+      ...options,
+      redirect: "error",
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const causeMsg = err && typeof err === "object" && err.cause ? String(err.cause.message || err.cause) : "";
+    if (/redirect/i.test(msg) || /redirect/i.test(causeMsg)) {
+      throw new Error(`SECURITY GUARD: Refusing HTTP redirect in ${label}: ${causeMsg || msg}`);
+    }
+    throw err;
+  }
+  return assertNoRedirectResponse(response, label);
+}
+
 module.exports = {
   ALLOWED_LOOPBACK_HOSTS,
   validateEmulatorHost,
   assertLoopbackHttpUrl,
+  assertNoRedirectResponse,
+  emulatorFetch,
 };

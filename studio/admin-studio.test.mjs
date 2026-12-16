@@ -16,7 +16,7 @@ import { test, beforeEach, afterEach, after } from "node:test";
 import hostValidator from "../scripts/emulator-host.cjs";
 import { validateManifestV2 as canonicalValidateManifestV2, validateManifestV3 as canonicalValidateManifestV3, validateManifest as canonicalValidateManifest } from "../schema/validate-story-bundle.mjs";
 
-const { validateEmulatorHost, assertLoopbackHttpUrl } = hostValidator;
+const { validateEmulatorHost, assertLoopbackHttpUrl, emulatorFetch } = hostValidator;
 
 // Fail-closed emulator host validation before any network request can be issued.
 const validatedFirestoreHost = validateEmulatorHost(process.env.FIRESTORE_EMULATOR_HOST, {
@@ -46,6 +46,14 @@ function assertStudioNamedDbUrl(url, namedDb = "ai-studio-android-storymot-65b87
     throw new Error(`SECURITY GUARD: Studio Firestore request missing exact named database '${namedDb}': ${validated}`);
   }
   return validated;
+}
+
+async function studioDocFetch(url, options = {}, fetchImpl = fetch) {
+  const validated = assertStudioNamedDbUrl(url);
+  return emulatorFetch(validated, options, {
+    fetchImpl,
+    label: "Studio Firestore Emulator request"
+  });
 }
 
 const ADMIN_HTML_PATH = path.resolve("./admin.html");
@@ -132,9 +140,29 @@ async function loadStudioCoreFromAdminHtml() {
   return import(`data:text/javascript;base64,${b64}`);
 }
 
+const STUDIO_RUN_ID = `studio_${process.pid}_${Date.now()}_${crypto.randomUUID()}`;
 let studioAuthQueue = Promise.resolve();
 const studioTokenCache = new Map();
-const studioCreatedAccountUids = new Set();
+const studioCreatedAccounts = new Map();
+
+function parseStudioAuthAttrs(raw) {
+  if (!raw || typeof raw !== "string") return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function isStudioOwnedAuthUser(user, record) {
+  if (!user || !record) return false;
+  if (user.localId !== record.uid) return false;
+  if ((user.email || "") !== (record.email || "")) return false;
+  if (typeof user.createdAt !== "string" || user.createdAt.length === 0) return false;
+  if (user.createdAt !== record.createdAt) return false;
+  return parseStudioAuthAttrs(user.customAttributes).__smTestRunId === record.runId;
+}
 
 async function studioAuthAdminCall(
   projectId,
@@ -146,11 +174,15 @@ async function studioAuthAdminCall(
     `${targetOrigin}/identitytoolkit.googleapis.com/v1/projects/${projectId}/${endpoint}`,
     { expectedOrigin: VALIDATED_AUTH_ORIGIN, label: "Studio Auth Emulator admin call" }
   );
-  const res = await fetchImpl(url, {
-    method: "POST",
-    headers: { "Authorization": "Bearer owner", "Content-Type": "application/json" },
-    body: JSON.stringify(body)
-  });
+  const res = await emulatorFetch(
+    url,
+    {
+      method: "POST",
+      headers: { "Authorization": "Bearer owner", "Content-Type": "application/json" },
+      body: JSON.stringify(body)
+    },
+    { fetchImpl, label: `Studio Auth Emulator admin '${endpoint}'` }
+  );
   const text = await res.text();
   if (!res.ok) {
     if (allowNotFound && (text.includes("USER_NOT_FOUND") || text.includes("EMAIL_NOT_FOUND"))) {
@@ -162,12 +194,31 @@ async function studioAuthAdminCall(
 }
 
 async function cleanupStudioAuthAccounts(projectId = "storymotion-1d8cb") {
-  const uids = [...studioCreatedAccountUids];
+  const entries = [...studioCreatedAccounts.entries()];
   const failures = [];
-  for (const uid of uids) {
+  for (const [uid, record] of entries) {
     try {
+      const lookup = await studioAuthAdminCall(projectId, "accounts:lookup", { localId: [uid] });
+      const users = lookup.users || [];
+      if (users.length === 0) {
+        studioCreatedAccounts.delete(uid);
+        for (const key of [...studioTokenCache.keys()]) {
+          if (key.split("|")[1] === uid) {
+            studioTokenCache.delete(key);
+          }
+        }
+        continue;
+      }
+      const liveUser = users[0];
+      if (!isStudioOwnedAuthUser(liveUser, record)) {
+        studioCreatedAccounts.delete(uid);
+        failures.push(
+          `AUTH TEST GUARD: Refusing cleanup deletion of uid='${uid}' — live Auth Emulator identity/createdAt/ownership marker no longer matches Studio run '${record.runId}'.`
+        );
+        continue;
+      }
       await studioAuthAdminCall(projectId, "accounts:delete", { localId: uid }, { allowNotFound: true });
-      studioCreatedAccountUids.delete(uid);
+      studioCreatedAccounts.delete(uid);
       for (const key of [...studioTokenCache.keys()]) {
         if (key.split("|")[1] === uid) {
           studioTokenCache.delete(key);
@@ -194,7 +245,7 @@ after(async () => {
   await cleanupStudioAuthAccounts();
 });
 
-async function fetchAuthEmulatorIdToken({ projectId, uid, email, emailVerified = true }) {
+async function fetchAuthEmulatorIdToken({ projectId, uid, email, emailVerified = true, fetchImpl = fetch }) {
   const cacheKey = `${projectId}|${uid}|${email}|${Boolean(emailVerified)}`;
   if (studioTokenCache.has(cacheKey)) {
     return studioTokenCache.get(cacheKey);
@@ -205,27 +256,29 @@ async function fetchAuthEmulatorIdToken({ projectId, uid, email, emailVerified =
       return studioTokenCache.get(cacheKey);
     }
 
-    const byUid = await studioAuthAdminCall(projectId, "accounts:lookup", { localId: [uid] });
+    const byUid = await studioAuthAdminCall(projectId, "accounts:lookup", { localId: [uid] }, { fetchImpl });
     for (const existingUser of byUid.users || []) {
-      if (!studioCreatedAccountUids.has(existingUser.localId)) {
+      const tracked = studioCreatedAccounts.get(existingUser.localId);
+      if (!isStudioOwnedAuthUser(existingUser, tracked)) {
         throw new Error(
-          `AUTH TEST GUARD: Refusing to delete or overwrite pre-existing Auth Emulator account uid='${existingUser.localId}' not created by this suite.`
+          `AUTH TEST GUARD: Refusing to delete or overwrite pre-existing Auth Emulator account uid='${existingUser.localId}' not owned by this suite.`
         );
       }
-      await studioAuthAdminCall(projectId, "accounts:delete", { localId: existingUser.localId });
-      studioCreatedAccountUids.delete(existingUser.localId);
+      await studioAuthAdminCall(projectId, "accounts:delete", { localId: existingUser.localId }, { fetchImpl });
+      studioCreatedAccounts.delete(existingUser.localId);
     }
 
     if (email) {
-      const lookup = await studioAuthAdminCall(projectId, "accounts:lookup", { email: [email] });
+      const lookup = await studioAuthAdminCall(projectId, "accounts:lookup", { email: [email] }, { fetchImpl });
       for (const u of lookup.users || []) {
-        if (!studioCreatedAccountUids.has(u.localId)) {
+        const tracked = studioCreatedAccounts.get(u.localId);
+        if (!isStudioOwnedAuthUser(u, tracked)) {
           throw new Error(
-            `AUTH TEST GUARD: Refusing to delete pre-existing Auth Emulator account uid='${u.localId}' holding email '${email}' not created by this suite.`
+            `AUTH TEST GUARD: Refusing to delete pre-existing Auth Emulator account uid='${u.localId}' holding email '${email}' not owned by this suite.`
           );
         }
-        await studioAuthAdminCall(projectId, "accounts:delete", { localId: u.localId });
-        studioCreatedAccountUids.delete(u.localId);
+        await studioAuthAdminCall(projectId, "accounts:delete", { localId: u.localId }, { fetchImpl });
+        studioCreatedAccounts.delete(u.localId);
       }
     }
 
@@ -238,18 +291,58 @@ async function fetchAuthEmulatorIdToken({ projectId, uid, email, emailVerified =
     }
 
     const password = `StudioEmulatorPass!_${uid}`;
-    await studioAuthAdminCall(projectId, "accounts", { localId: uid, email, password, emailVerified });
-    studioCreatedAccountUids.add(uid);
+    let createdInEmulator = false;
+    try {
+      await studioAuthAdminCall(
+        projectId,
+        "accounts",
+        { localId: uid, email, password, emailVerified },
+        { fetchImpl }
+      );
+      createdInEmulator = true;
+
+      await studioAuthAdminCall(
+        projectId,
+        "accounts:update",
+        {
+          localId: uid,
+          customAttributes: JSON.stringify({ __smTestRunId: STUDIO_RUN_ID })
+        },
+        { fetchImpl }
+      );
+
+      const verifyLookup = await studioAuthAdminCall(projectId, "accounts:lookup", { localId: [uid] }, { fetchImpl });
+      const liveCreated = (verifyLookup.users || [])[0];
+      assert.ok(liveCreated && liveCreated.localId === uid, `Studio Auth Emulator failed to return created account '${uid}'`);
+      assert.ok(typeof liveCreated.createdAt === "string" && liveCreated.createdAt.length > 0, "Expected createdAt on Studio Auth account");
+      assert.equal(parseStudioAuthAttrs(liveCreated.customAttributes).__smTestRunId, STUDIO_RUN_ID);
+
+      studioCreatedAccounts.set(uid, {
+        uid,
+        email: liveCreated.email || email || "",
+        createdAt: liveCreated.createdAt,
+        runId: STUDIO_RUN_ID
+      });
+    } catch (setupErr) {
+      if (createdInEmulator) {
+        await studioAuthAdminCall(projectId, "accounts:delete", { localId: uid }, { allowNotFound: true }).catch(() => {});
+      }
+      throw setupErr;
+    }
 
     const signInUrl = assertLoopbackHttpUrl(
       `${VALIDATED_AUTH_ORIGIN}/identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=fake-emulator-api-key`,
       { expectedOrigin: VALIDATED_AUTH_ORIGIN, label: "Studio Auth Emulator signIn" }
     );
-    const signRes = await fetch(signInUrl, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ email, password, returnSecureToken: true })
-    });
+    const signRes = await emulatorFetch(
+      signInUrl,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email, password, returnSecureToken: true })
+      },
+      { fetchImpl, label: "Studio Auth Emulator signInWithPassword" }
+    );
     const signJson = await signRes.json();
     assert.equal(signRes.status, 200, `Auth Emulator signIn failed for ${uid}: ${JSON.stringify(signJson)}`);
     assert.ok(signJson.idToken, "Expected Firebase Auth Emulator ID token");
@@ -532,7 +625,11 @@ async function clearAndSeedNamedDb({
   const emulatorBase = assertStudioNamedDbUrl(
     `${emulatorOrigin}/emulator/v1/projects/${projectId}/databases/${encodeURIComponent(namedDb)}/documents`
   );
-  const clearRes = await fetchImpl(emulatorBase, { method: "DELETE" });
+  const clearRes = await emulatorFetch(
+    emulatorBase,
+    { method: "DELETE" },
+    { fetchImpl, label: "Studio Firestore Emulator clear" }
+  );
   assert.ok(clearRes.ok, `Emulator clear failed on named DB ${namedDb}: ${clearRes.status}`);
 
   const docBase = assertStudioNamedDbUrl(
@@ -540,16 +637,20 @@ async function clearAndSeedNamedDb({
   );
   if (adminUid && adminEmail) {
     const seedUrl = assertStudioNamedDbUrl(`${docBase}/admins?documentId=${encodeURIComponent(adminUid)}`);
-    const seedRes = await fetchImpl(seedUrl, {
-      method: "POST",
-      headers: { "Authorization": "Bearer owner", "Content-Type": "application/json" },
-      body: JSON.stringify({
-        fields: {
-          email: { stringValue: adminEmail },
-          createdAt: { timestampValue: new Date(Date.now() - 60000).toISOString() }
-        }
-      })
-    });
+    const seedRes = await emulatorFetch(
+      seedUrl,
+      {
+        method: "POST",
+        headers: { "Authorization": "Bearer owner", "Content-Type": "application/json" },
+        body: JSON.stringify({
+          fields: {
+            email: { stringValue: adminEmail },
+            createdAt: { timestampValue: new Date(Date.now() - 60000).toISOString() }
+          }
+        })
+      },
+      { fetchImpl, label: "Studio Firestore Emulator admin seed" }
+    );
     assert.ok(seedRes.ok, `Admin seed failed: ${seedRes.status}`);
   }
   return docBase;
@@ -793,7 +894,7 @@ test("4. End-to-end publishStoryCore Create (v001) + Republish (v002) with blob 
     assert.deepEqual(canonicalValidateManifestV2(committedV1Manifest), []);
 
     // Simulate existing reader ratings before republishing v002
-    const patchRatingsRes = await fetch(
+    const patchRatingsRes = await studioDocFetch(
       `${docBase}/stories/lighthouse_signal?updateMask.fieldPaths=ratingCount&updateMask.fieldPaths=ratingSum&updateMask.fieldPaths=averageRating`,
       {
         method: "PATCH",
@@ -837,7 +938,7 @@ test("4. End-to-end publishStoryCore Create (v001) + Republish (v002) with blob 
     assert.equal(v2Res.gitResult.uploadedCount, 2, "Only changed page2 image + v002 manifest.json should be uploaded");
 
     // Verify Named DB document preserved createdAt & rating aggregates while updating to v2
-    const afterDoc = core.decodeFirestoreDoc(await (await fetch(`${docBase}/stories/lighthouse_signal`, {
+    const afterDoc = core.decodeFirestoreDoc(await (await studioDocFetch(`${docBase}/stories/lighthouse_signal`, {
       headers: { "Authorization": "Bearer owner" }
     })).json());
     assert.equal(afterDoc.fields.version, 2);
@@ -925,7 +1026,7 @@ test("5. Simulated GitHub-succeeds / Firestore-fails recovery & idempotent lost-
     });
     assert.equal(idempotentRes.action, "already_reconciled");
 
-    const liveDoc = core.decodeFirestoreDoc(await (await fetch(`${docBase}/stories/outage_story`, {
+    const liveDoc = core.decodeFirestoreDoc(await (await studioDocFetch(`${docBase}/stories/outage_story`, {
       headers: { "Authorization": "Bearer owner" }
     })).json());
     assert.equal(liveDoc.fields.version, 1);
@@ -951,7 +1052,7 @@ test("6. Legacy migration retry safety (delete succeeded, create failed) & non-z
     const authObj = makeAuthObj({ projectId: core.EXPECTED_PROJECT_ID, uid: core.AUTHORIZED_PUBLISHER_UID, email: core.AUTHORIZED_PUBLISHER_EMAIL });
 
     // 6a. Legacy doc with NON-ZERO ratings MUST abort safely before deleting
-    await fetch(`${docBase}/stories?documentId=rated_legacy`, {
+    await studioDocFetch(`${docBase}/stories?documentId=rated_legacy`, {
       method: "POST",
       headers: { "Authorization": "Bearer owner", "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -981,11 +1082,11 @@ test("6. Legacy migration retry safety (delete succeeded, create failed) & non-z
       }),
       /ratingCount=2/
     );
-    const stillThere = await fetch(`${docBase}/stories/rated_legacy`, { headers: { "Authorization": "Bearer owner" } });
+    const stillThere = await studioDocFetch(`${docBase}/stories/rated_legacy`, { headers: { "Authorization": "Bearer owner" } });
     assert.equal(stillThere.status, 200, "Legacy doc with non-zero ratings must NOT be deleted");
 
     // 6b. Legacy doc with 0 ratings: simulate DELETE succeeds, COMMIT_CREATE_STORY_V2 fails with 503
-    await fetch(`${docBase}/stories?documentId=legacy_story`, {
+    await studioDocFetch(`${docBase}/stories?documentId=legacy_story`, {
       method: "POST",
       headers: { "Authorization": "Bearer owner", "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -1059,7 +1160,7 @@ test("6. Legacy migration retry safety (delete succeeded, create failed) & non-z
     assert.equal(retryOut.action, "created_v2");
     assert.equal(retryDeletes.length, 0, "Retry must NOT re-attempt DELETE when live doc is already deleted");
 
-    const migratedDoc = core.decodeFirestoreDoc(await (await fetch(`${docBase}/stories/legacy_story`, {
+    const migratedDoc = core.decodeFirestoreDoc(await (await studioDocFetch(`${docBase}/stories/legacy_story`, {
       headers: { "Authorization": "Bearer owner" }
     })).json());
     assert.equal(migratedDoc.fields.version, 1);
@@ -1163,7 +1264,7 @@ test("7. Immutable version collision protection on GitHub (no silent vNNN overwr
     assert.equal(pubResume.targetVersion, 1);
     assert.equal(gh.getCommitCount(), commitsBeforeResume, "Must NOT create a duplicate commit when resuming exact orphaned bundle");
 
-    const resumedDoc = core.decodeFirestoreDoc(await (await fetch(`${docBase}/stories/resume_story`, {
+    const resumedDoc = core.decodeFirestoreDoc(await (await studioDocFetch(`${docBase}/stories/resume_story`, {
       headers: { "Authorization": "Bearer owner" }
     })).json());
     assert.equal(resumedDoc.fields.version, 1);
@@ -1348,7 +1449,7 @@ test("9. Paginated catalog loading (loadCatalogStoriesCore) via runQuery returns
   });
 
   const seed = async (id, fields) => {
-    const res = await fetch(`${docBase}/stories?documentId=${encodeURIComponent(id)}`, {
+    const res = await studioDocFetch(`${docBase}/stories?documentId=${encodeURIComponent(id)}`, {
       method: "POST",
       headers: { "Authorization": "Bearer owner", "Content-Type": "application/json" },
       body: JSON.stringify({ fields })
@@ -1424,7 +1525,7 @@ test("10. PERMISSION_DENIED-only read-only fallback excludes drafts, locks mutat
 
   const tsNow = new Date(Date.now() - 5000).toISOString();
   const seed = async (id, isPublished) => {
-    const res = await fetch(`${docBase}/stories?documentId=${encodeURIComponent(id)}`, {
+    const res = await studioDocFetch(`${docBase}/stories?documentId=${encodeURIComponent(id)}`, {
       method: "POST",
       headers: { "Authorization": "Bearer owner", "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -1537,13 +1638,13 @@ test("11. Incomplete/probe records are blocked from V2 publish/update and requir
   });
 
   // Seed incomplete probe record & valid v2 story
-  await fetch(`${docBase}/stories?documentId=admin_rules_probe`, {
+  await studioDocFetch(`${docBase}/stories?documentId=admin_rules_probe`, {
     method: "POST",
     headers: { "Authorization": "Bearer owner", "Content-Type": "application/json" },
     body: JSON.stringify({ fields: { isPublished: { booleanValue: false }, probeNote: { stringValue: "probe" } } })
   });
   const tsNow = new Date(Date.now() - 5000).toISOString();
-  await fetch(`${docBase}/stories?documentId=valid_story`, {
+  await studioDocFetch(`${docBase}/stories?documentId=valid_story`, {
     method: "POST",
     headers: { "Authorization": "Bearer owner", "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -1599,7 +1700,7 @@ test("11. Incomplete/probe records are blocked from V2 publish/update and requir
     /رفض الحذف عبر مسار السجل غير المكتمل/
   );
 
-  const probeStillExists = await fetch(`${docBase}/stories/admin_rules_probe`, {
+  const probeStillExists = await studioDocFetch(`${docBase}/stories/admin_rules_probe`, {
     headers: { "Authorization": "Bearer owner" }
   });
   assert.equal(probeStillExists.status, 200);
@@ -1614,7 +1715,7 @@ test("11. Incomplete/probe records are blocked from V2 publish/update and requir
   });
   assert.equal(delRes.deletedId, "admin_rules_probe");
 
-  const probeAfterDelete = await fetch(`${docBase}/stories/admin_rules_probe`, {
+  const probeAfterDelete = await studioDocFetch(`${docBase}/stories/admin_rules_probe`, {
     headers: { "Authorization": "Bearer owner" }
   });
   assert.equal(probeAfterDelete.status, 404);
@@ -1655,7 +1756,7 @@ test("12. Strict JWT claim check (no uid fallback) & catalog maxPages truncation
   });
   const tsNow = new Date(Date.now() - 5000).toISOString();
   for (let i = 1; i <= 5; i++) {
-    const res = await fetch(`${docBase}/stories?documentId=story_${i}`, {
+    const res = await studioDocFetch(`${docBase}/stories?documentId=story_${i}`, {
       method: "POST",
       headers: { "Authorization": "Bearer owner", "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -2197,7 +2298,7 @@ test("17. Studio Schema v3 validation, asset descriptors (role/sizeBytes/mimeTyp
   }
 });
 
-test("18. Studio hardening: named DB URL guard, Auth Bearer owner origin guard, and scoped Auth cleanup", async () => {
+test("18. Studio hardening: named DB URL guard, redirect rejection, Auth Bearer owner origin guard, and scoped Auth ownership cleanup", async () => {
   // 18a. clearAndSeedNamedDb rejects (default) or wrong DB without dispatching HTTP calls
   let dispatched = 0;
   const spyFetch = async () => {
@@ -2234,7 +2335,47 @@ test("18. Studio hardening: named DB URL guard, Auth Bearer owner origin guard, 
   );
   assert.equal(dispatched, 0, "Rejected Studio emulator endpoints must never trigger fetch()");
 
-  // 18b. Scoped Auth cleanup preserves foreign accounts and refuses colliding unowned UID/email
+  // 18b. Redirects returned from loopback emulator servers must be rejected without following
+  let targetHitCount = 0;
+  const targetServer = http.createServer((req, res) => {
+    targetHitCount += 1;
+    res.writeHead(200);
+    res.end("redirected");
+  });
+  await new Promise((resolve) => targetServer.listen(0, "127.0.0.1", resolve));
+  const targetPort = targetServer.address().port;
+  const redirectServer = http.createServer((req, res) => {
+    res.writeHead(302, { Location: `http://127.0.0.1:${targetPort}/stolen` });
+    res.end();
+  });
+  await new Promise((resolve) => redirectServer.listen(0, "127.0.0.1", resolve));
+
+  try {
+    const redirectPort = redirectServer.address().port;
+    const rewriteToRedirector = (url, opts) => {
+      const parsed = new URL(String(url));
+      parsed.port = String(redirectPort);
+      return fetch(parsed.toString(), opts);
+    };
+    await assert.rejects(
+      () => studioDocFetch(
+        `${VALIDATED_FIRESTORE_ORIGIN}/v1/projects/storymotion-1d8cb/databases/${encodeURIComponent("ai-studio-android-storymot-65b8753a-4916-4fea-ac52-592a6599b2c3")}/documents/stories`,
+        { method: "GET" },
+        rewriteToRedirector
+      ),
+      /SECURITY GUARD: Refusing HTTP redirect/
+    );
+    await assert.rejects(
+      () => studioAuthAdminCall("storymotion-1d8cb", "accounts:lookup", { localId: ["x"] }, { fetchImpl: rewriteToRedirector }),
+      /SECURITY GUARD: Refusing HTTP redirect/
+    );
+    assert.equal(targetHitCount, 0, "Studio redirect target must never receive follow-on requests");
+  } finally {
+    await new Promise((resolve) => redirectServer.close(resolve));
+    await new Promise((resolve) => targetServer.close(resolve));
+  }
+
+  // 18c. Scoped Auth cleanup verifies live ownership marker + createdAt, preserves foreign/replaced accounts, and handles failed setup cleanly
   const foreignUid = `studio_foreign_${Date.now()}`;
   const foreignEmail = `studio.foreign.${Date.now()}@example.com`;
   const suiteUid = `studio_owned_${Date.now()}`;
@@ -2249,9 +2390,9 @@ test("18. Studio hardening: named DB URL guard, Auth Bearer owner origin guard, 
 
   try {
     await fetchAuthEmulatorIdToken({ projectId: "storymotion-1d8cb", uid: suiteUid, email: suiteEmail });
-    assert.equal(studioCreatedAccountUids.has(suiteUid), true);
+    assert.equal(studioCreatedAccounts.has(suiteUid), true);
     await cleanupStudioAuthAccounts("storymotion-1d8cb");
-    assert.equal(studioCreatedAccountUids.has(suiteUid), false);
+    assert.equal(studioCreatedAccounts.has(suiteUid), false);
 
     const foreignLookup = await studioAuthAdminCall("storymotion-1d8cb", "accounts:lookup", { localId: [foreignUid] });
     assert.equal((foreignLookup.users || []).length, 1, "Foreign account must survive Studio cleanup");
@@ -2264,6 +2405,46 @@ test("18. Studio hardening: named DB URL guard, Auth Bearer owner origin guard, 
       () => fetchAuthEmulatorIdToken({ projectId: "storymotion-1d8cb", uid: `other_${Date.now()}`, email: foreignEmail }),
       /AUTH TEST GUARD/
     );
+
+    // Mid-setup failure after accounts creation must NOT register UID in studioCreatedAccounts
+    const failUid = `studio_fail_${Date.now()}`;
+    await assert.rejects(
+      () => fetchAuthEmulatorIdToken({
+        projectId: "storymotion-1d8cb",
+        uid: failUid,
+        email: `studio.fail.${Date.now()}@example.com`,
+        fetchImpl: async (url, opts) => {
+          if (String(url).includes("accounts:update")) {
+            return new Response(JSON.stringify({ error: { message: "SIMULATED_STUDIO_UPDATE_FAIL" } }), { status: 500 });
+          }
+          return fetch(url, opts);
+        }
+      }),
+      /SIMULATED_STUDIO_UPDATE_FAIL/
+    );
+    assert.equal(studioCreatedAccounts.has(failUid), false);
+
+    // Externally replaced account at a previously owned UID must NOT be deleted by cleanup
+    const hijackUid = `studio_hijack_${Date.now()}`;
+    const hijackEmail = `studio.hijack.${Date.now()}@example.com`;
+    await fetchAuthEmulatorIdToken({ projectId: "storymotion-1d8cb", uid: hijackUid, email: hijackEmail });
+    await studioAuthAdminCall("storymotion-1d8cb", "accounts:delete", { localId: hijackUid });
+    await studioAuthAdminCall("storymotion-1d8cb", "accounts", {
+      localId: hijackUid,
+      email: hijackEmail,
+      password: "ExternalStudioReplace!1",
+      emailVerified: true
+    });
+    try {
+      await assert.rejects(
+        () => cleanupStudioAuthAccounts("storymotion-1d8cb"),
+        /AUTH TEST GUARD: Refusing cleanup deletion/
+      );
+      const stillThere = await studioAuthAdminCall("storymotion-1d8cb", "accounts:lookup", { localId: [hijackUid] });
+      assert.equal((stillThere.users || []).length, 1);
+    } finally {
+      await studioAuthAdminCall("storymotion-1d8cb", "accounts:delete", { localId: hijackUid }, { allowNotFound: true });
+    }
   } finally {
     await studioAuthAdminCall("storymotion-1d8cb", "accounts:delete", { localId: foreignUid }, { allowNotFound: true });
   }

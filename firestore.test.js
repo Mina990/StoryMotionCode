@@ -2,10 +2,12 @@ const { test, before, after, beforeEach, afterEach } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const http = require("node:http");
+const crypto = require("node:crypto");
 const { spawnSync } = require("node:child_process");
 const {
   validateEmulatorHost,
   assertLoopbackHttpUrl,
+  emulatorFetch,
 } = require("./scripts/emulator-host.cjs");
 
 const PROJECT_ID = process.env.GCP_PROJECT || process.env.GCLOUD_PROJECT || "storymotion-1d8cb";
@@ -204,8 +206,29 @@ function validUserPayload(overrides = {}) {
 
 // --- Firebase Auth Emulator Client Helpers (scoped ownership & loopback-guarded) ---
 
+const SUITE_RUN_ID = `fs_rules_${process.pid}_${Date.now()}_${crypto.randomUUID()}`;
 let authSetupQueue = Promise.resolve();
-const createdTestAccountUids = new Set();
+const createdTestAccounts = new Map();
+
+function parseAuthCustomAttrs(raw) {
+  if (!raw || typeof raw !== "string") return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function isSuiteOwnedAuthUser(user, record) {
+  if (!user || !record) return false;
+  if (user.localId !== record.uid) return false;
+  if ((user.email || "") !== (record.email || "")) return false;
+  if (typeof user.createdAt !== "string" || user.createdAt.length === 0) return false;
+  if (user.createdAt !== record.createdAt) return false;
+  const attrs = parseAuthCustomAttrs(user.customAttributes);
+  return attrs.__smTestRunId === record.runId;
+}
 
 async function authEmulatorAdminCall(
   endpoint,
@@ -217,14 +240,18 @@ async function authEmulatorAdminCall(
     expectedOrigin: AUTH_EMULATOR_ORIGIN,
     label: "Auth Emulator admin call",
   });
-  const res = await fetchImpl(url, {
-    method: "POST",
-    headers: {
-      "Authorization": "Bearer owner",
-      "Content-Type": "application/json",
+  const res = await emulatorFetch(
+    url,
+    {
+      method: "POST",
+      headers: {
+        "Authorization": "Bearer owner",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(body),
     },
-    body: JSON.stringify(body),
-  });
+    { fetchImpl, label: `Auth Emulator admin '${endpoint}'` }
+  );
   const text = await res.text();
   let parsed = {};
   try {
@@ -243,12 +270,26 @@ async function authEmulatorAdminCall(
 }
 
 async function cleanupTrackedAuthAccounts() {
-  const uids = [...createdTestAccountUids];
+  const entries = [...createdTestAccounts.entries()];
   const failures = [];
-  for (const uid of uids) {
+  for (const [uid, record] of entries) {
     try {
+      const lookup = await authEmulatorAdminCall("accounts:lookup", { localId: [uid] });
+      const users = lookup.users || [];
+      if (users.length === 0) {
+        createdTestAccounts.delete(uid);
+        continue;
+      }
+      const liveUser = users[0];
+      if (!isSuiteOwnedAuthUser(liveUser, record)) {
+        createdTestAccounts.delete(uid);
+        failures.push(
+          `AUTH TEST GUARD: Refusing cleanup deletion of uid='${uid}' — live Auth Emulator identity/createdAt/ownership marker no longer matches suite run '${record.runId}'.`
+        );
+        continue;
+      }
       await authEmulatorAdminCall("accounts:delete", { localId: uid }, { allowNotFound: true });
-      createdTestAccountUids.delete(uid);
+      createdTestAccounts.delete(uid);
     } catch (err) {
       failures.push(`${uid}: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -258,61 +299,102 @@ async function cleanupTrackedAuthAccounts() {
   }
 }
 
-async function mintAuthEmulatorIdToken({ uid, email, emailVerified = true, customClaims = null }) {
+async function mintAuthEmulatorIdToken({ uid, email, emailVerified = true, customClaims = null, fetchImpl = fetch }) {
   const run = async () => {
-    const byUid = await authEmulatorAdminCall("accounts:lookup", { localId: [uid] });
+    if (customClaims && Object.prototype.hasOwnProperty.call(customClaims, "__smTestRunId")) {
+      throw new Error("customClaims cannot override reserved __smTestRunId ownership marker.");
+    }
+
+    const byUid = await authEmulatorAdminCall("accounts:lookup", { localId: [uid] }, { fetchImpl });
     for (const existingUser of byUid.users || []) {
-      if (!createdTestAccountUids.has(existingUser.localId)) {
+      const tracked = createdTestAccounts.get(existingUser.localId);
+      if (!isSuiteOwnedAuthUser(existingUser, tracked)) {
         throw new Error(
-          `AUTH TEST GUARD: Refusing to delete or overwrite pre-existing Auth Emulator account uid='${existingUser.localId}' not created by this test suite.`
+          `AUTH TEST GUARD: Refusing to delete or overwrite pre-existing Auth Emulator account uid='${existingUser.localId}' not owned by this test suite.`
         );
       }
-      await authEmulatorAdminCall("accounts:delete", { localId: existingUser.localId });
-      createdTestAccountUids.delete(existingUser.localId);
+      await authEmulatorAdminCall("accounts:delete", { localId: existingUser.localId }, { fetchImpl });
+      createdTestAccounts.delete(existingUser.localId);
     }
 
     if (email) {
-      const byEmail = await authEmulatorAdminCall("accounts:lookup", { email: [email] });
+      const byEmail = await authEmulatorAdminCall("accounts:lookup", { email: [email] }, { fetchImpl });
       for (const existingUser of byEmail.users || []) {
-        if (!createdTestAccountUids.has(existingUser.localId)) {
+        const tracked = createdTestAccounts.get(existingUser.localId);
+        if (!isSuiteOwnedAuthUser(existingUser, tracked)) {
           throw new Error(
-            `AUTH TEST GUARD: Refusing to delete pre-existing Auth Emulator account uid='${existingUser.localId}' holding email '${email}' not created by this test suite.`
+            `AUTH TEST GUARD: Refusing to delete pre-existing Auth Emulator account uid='${existingUser.localId}' holding email '${email}' not owned by this test suite.`
           );
         }
-        await authEmulatorAdminCall("accounts:delete", { localId: existingUser.localId });
-        createdTestAccountUids.delete(existingUser.localId);
+        await authEmulatorAdminCall("accounts:delete", { localId: existingUser.localId }, { fetchImpl });
+        createdTestAccounts.delete(existingUser.localId);
       }
     }
 
     const password = `EmulatorPass!_${uid}`;
-    createdTestAccountUids.add(uid);
-    await authEmulatorAdminCall("accounts", {
-      localId: uid,
-      email,
-      password,
-      emailVerified,
-    });
+    let createdInEmulator = false;
+    try {
+      await authEmulatorAdminCall(
+        "accounts",
+        {
+          localId: uid,
+          email,
+          password,
+          emailVerified,
+        },
+        { fetchImpl }
+      );
+      createdInEmulator = true;
 
-    if (customClaims && Object.keys(customClaims).length > 0) {
-      await authEmulatorAdminCall("accounts:update", {
-        localId: uid,
-        customAttributes: JSON.stringify(customClaims),
+      const mergedClaims = {
+        ...(customClaims || {}),
+        __smTestRunId: SUITE_RUN_ID,
+      };
+      await authEmulatorAdminCall(
+        "accounts:update",
+        {
+          localId: uid,
+          customAttributes: JSON.stringify(mergedClaims),
+        },
+        { fetchImpl }
+      );
+
+      const verifyLookup = await authEmulatorAdminCall("accounts:lookup", { localId: [uid] }, { fetchImpl });
+      const liveCreated = (verifyLookup.users || [])[0];
+      assert.ok(liveCreated && liveCreated.localId === uid, `Auth Emulator failed to return created account '${uid}'`);
+      assert.ok(typeof liveCreated.createdAt === "string" && liveCreated.createdAt.length > 0, "Expected createdAt on Auth Emulator account");
+      assert.equal(parseAuthCustomAttrs(liveCreated.customAttributes).__smTestRunId, SUITE_RUN_ID);
+
+      createdTestAccounts.set(uid, {
+        uid,
+        email: liveCreated.email || email || "",
+        createdAt: liveCreated.createdAt,
+        runId: SUITE_RUN_ID,
       });
+    } catch (setupErr) {
+      if (createdInEmulator) {
+        await authEmulatorAdminCall("accounts:delete", { localId: uid }, { allowNotFound: true }).catch(() => {});
+      }
+      throw setupErr;
     }
 
     const signInUrl = assertLoopbackHttpUrl(
       `${AUTH_EMULATOR_ORIGIN}/identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=fake-emulator-api-key`,
       { expectedOrigin: AUTH_EMULATOR_ORIGIN, label: "Auth Emulator signIn" }
     );
-    const signInRes = await fetch(signInUrl, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        email,
-        password,
-        returnSecureToken: true,
-      }),
-    });
+    const signInRes = await emulatorFetch(
+      signInUrl,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          email,
+          password,
+          returnSecureToken: true,
+        }),
+      },
+      { fetchImpl, label: "Auth Emulator signInWithPassword" }
+    );
     const signInJson = await signInRes.json();
     assert.equal(
       signInRes.status,
@@ -347,20 +429,24 @@ async function mintAuthEmulatorIdToken({ uid, email, emailVerified = true, custo
 
 async function clearNamedDbOnly({ targetBase = NAMED_EMULATOR_DOC_BASE, fetchImpl = fetch } = {}) {
   const url = assertNamedDatabaseUrl(targetBase);
-  const res = await fetchImpl(url, { method: "DELETE" });
+  const res = await emulatorFetch(url, { method: "DELETE" }, { fetchImpl, label: "Firestore Emulator clear" });
   assert.equal(res.status, 200, `Named DB clear failed on '${NAMED_DB}': ${res.status}`);
 }
 
 async function seedNamedDocPrivileged(docRelPath, data, { fetchImpl = fetch } = {}) {
   const url = namedDocUrl(docRelPath);
-  const res = await fetchImpl(url, {
-    method: "PATCH",
-    headers: {
-      "Authorization": "Bearer owner",
-      "Content-Type": "application/json",
+  const res = await emulatorFetch(
+    url,
+    {
+      method: "PATCH",
+      headers: {
+        "Authorization": "Bearer owner",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ fields: toFsFields(data) }),
     },
-    body: JSON.stringify({ fields: toFsFields(data) }),
-  });
+    { fetchImpl, label: "Firestore Emulator privileged seed" }
+  );
   const bodyText = await res.text();
   assert.equal(res.status, 200, `Privileged seed failed for ${docRelPath}: ${res.status} ${bodyText}`);
   return JSON.parse(bodyText);
@@ -390,11 +476,15 @@ async function restFetch(url, { method = "GET", idToken = null, body = undefined
   if (body !== undefined) {
     headers["Content-Type"] = "application/json";
   }
-  const res = await fetchImpl(validatedUrl, {
-    method,
-    headers,
-    body: body !== undefined ? JSON.stringify(body) : undefined,
-  });
+  const res = await emulatorFetch(
+    validatedUrl,
+    {
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    },
+    { fetchImpl, label: "Firestore Emulator REST call" }
+  );
   const text = await res.text();
   let json = null;
   try {
@@ -1331,13 +1421,13 @@ test("Hardening verification: loopback emulator host validation & pre-network te
   }
 });
 
-test("Hardening verification: Auth Emulator cleanup is scoped to suite-owned UIDs and fails safely on unexpected accounts", async () => {
+test("Hardening verification: Auth Emulator cleanup is scoped to suite-owned UIDs, checks live ownership marker, and fails safely on unexpected accounts", async () => {
   const foreignUid = `foreign_preexisting_${Date.now()}`;
   const foreignEmail = `foreign.${Date.now()}@example.com`;
   const suiteUid = `suite_owned_${Date.now()}`;
   const suiteEmail = `suite.${Date.now()}@example.com`;
 
-  // Create a foreign account outside createdTestAccountUids to simulate a pre-existing account in the Auth Emulator
+  // Create a foreign account outside createdTestAccounts to simulate a pre-existing account in the Auth Emulator
   await authEmulatorAdminCall("accounts", {
     localId: foreignUid,
     email: foreignEmail,
@@ -1348,9 +1438,9 @@ test("Hardening verification: Auth Emulator cleanup is scoped to suite-owned UID
   try {
     // 1. Mint a suite-owned account and run cleanupTrackedAuthAccounts(): suite account removed, foreign account preserved
     await mintAuthEmulatorIdToken({ uid: suiteUid, email: suiteEmail, emailVerified: true });
-    assert.equal(createdTestAccountUids.has(suiteUid), true);
+    assert.equal(createdTestAccounts.has(suiteUid), true);
     await cleanupTrackedAuthAccounts();
-    assert.equal(createdTestAccountUids.has(suiteUid), false);
+    assert.equal(createdTestAccounts.has(suiteUid), false);
 
     const suiteAfterCleanup = await authEmulatorAdminCall("accounts:lookup", { localId: [suiteUid] });
     assert.equal((suiteAfterCleanup.users || []).length, 0, "Suite-owned account must be deleted by cleanup");
@@ -1373,8 +1463,107 @@ test("Hardening verification: Auth Emulator cleanup is scoped to suite-owned UID
     );
     const stillExistsByEmail = await authEmulatorAdminCall("accounts:lookup", { localId: [foreignUid] });
     assert.equal((stillExistsByEmail.users || []).length, 1);
+
+    // 4. Mid-setup failure after accounts creation must NOT register UID in createdTestAccounts
+    const failUid = `mid_setup_fail_${Date.now()}`;
+    const failEmail = `mid.fail.${Date.now()}@example.com`;
+    await assert.rejects(
+      () =>
+        mintAuthEmulatorIdToken({
+          uid: failUid,
+          email: failEmail,
+          fetchImpl: async (url, opts) => {
+            if (String(url).includes("accounts:update")) {
+              return new Response(JSON.stringify({ error: { message: "SIMULATED_UPDATE_FAILURE" } }), { status: 500 });
+            }
+            return fetch(url, opts);
+          },
+        }),
+      /SIMULATED_UPDATE_FAILURE/
+    );
+    assert.equal(createdTestAccounts.has(failUid), false, "Failed account creation must never register UID as owned");
+
+    // 5. If a tracked account is replaced externally (different createdAt / missing ownership marker), cleanup must refuse deletion
+    const hijackUid = `hijack_guard_${Date.now()}`;
+    const hijackEmail = `hijack.${Date.now()}@example.com`;
+    await mintAuthEmulatorIdToken({ uid: hijackUid, email: hijackEmail, emailVerified: true });
+    assert.equal(createdTestAccounts.has(hijackUid), true);
+
+    await authEmulatorAdminCall("accounts:delete", { localId: hijackUid });
+    await authEmulatorAdminCall("accounts", {
+      localId: hijackUid,
+      email: hijackEmail,
+      password: "ExternalReplacement!1",
+      emailVerified: true,
+    });
+    try {
+      await assert.rejects(
+        () => cleanupTrackedAuthAccounts(),
+        /AUTH TEST GUARD: Refusing cleanup deletion/
+      );
+      const replacedUser = await authEmulatorAdminCall("accounts:lookup", { localId: [hijackUid] });
+      assert.equal((replacedUser.users || []).length, 1, "Externally replaced account must NOT be deleted by stale UID tracking");
+    } finally {
+      await authEmulatorAdminCall("accounts:delete", { localId: hijackUid }, { allowNotFound: true });
+    }
   } finally {
     await authEmulatorAdminCall("accounts:delete", { localId: foreignUid }, { allowNotFound: true });
+  }
+});
+
+test("Hardening verification: HTTP redirects from loopback emulator responses are rejected without following", async () => {
+  let targetHitCount = 0;
+  const targetServer = http.createServer((req, res) => {
+    targetHitCount += 1;
+    res.writeHead(200);
+    res.end("redirected");
+  });
+  await new Promise((resolve) => targetServer.listen(0, "127.0.0.1", resolve));
+
+  const targetPort = targetServer.address().port;
+  const redirectServer = http.createServer((req, res) => {
+    res.writeHead(302, { Location: `http://127.0.0.1:${targetPort}/stolen` });
+    res.end();
+  });
+  await new Promise((resolve) => redirectServer.listen(0, "127.0.0.1", resolve));
+
+  try {
+    const redirectPort = redirectServer.address().port;
+    const redirectFirestoreUrl = `${FIRESTORE_EMULATOR_ORIGIN}/v1/projects/${PROJECT_ID}/databases/${encodeURIComponent(NAMED_DB)}/documents/stories`;
+    const redirectAuthUrl = `${AUTH_EMULATOR_ORIGIN}/identitytoolkit.googleapis.com/v1/projects/${PROJECT_ID}/accounts:lookup`;
+
+    // Route validated loopback call to our local redirector port (same host, ephemeral server port) using fetchImpl rewrite on loopback only
+    const rewriteToRedirector = (url, opts) => {
+      const parsed = new URL(String(url));
+      parsed.port = String(redirectPort);
+      return fetch(parsed.toString(), opts);
+    };
+
+    await assert.rejects(
+      () => restFetch(redirectFirestoreUrl, { fetchImpl: rewriteToRedirector }),
+      /SECURITY GUARD: Refusing HTTP redirect/
+    );
+    await assert.rejects(
+      () => authEmulatorAdminCall("accounts:lookup", { localId: ["x"] }, { fetchImpl: rewriteToRedirector }),
+      /SECURITY GUARD: Refusing HTTP redirect/
+    );
+    await assert.rejects(
+      () =>
+        emulatorFetch(
+          redirectAuthUrl,
+          { method: "POST" },
+          {
+            fetchImpl: async () => new Response(null, { status: 307, headers: { Location: "https://evil.example/" } }),
+            label: "Synthetic 307 redirect",
+          }
+        ),
+      /SECURITY GUARD: Refusing HTTP redirect/
+    );
+
+    assert.equal(targetHitCount, 0, "Redirect target must NEVER receive any follow-on request");
+  } finally {
+    await new Promise((resolve) => redirectServer.close(resolve));
+    await new Promise((resolve) => targetServer.close(resolve));
   }
 });
 
