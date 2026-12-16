@@ -218,6 +218,6 @@ jobs:
       - name: Run Firestore Rules & Studio Core regression suites against local Emulator
         run: >
           firebase emulators:exec
-          --only firestore
+          --only auth,firestore
           --project storymotion-1d8cb
           "npm run test:rules && npm run test:studio"

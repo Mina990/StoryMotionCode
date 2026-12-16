@@ -99,30 +99,84 @@ async function loadStudioCoreFromAdminHtml() {
   return import(`data:text/javascript;base64,${b64}`);
 }
 
-function makeEmulatorJwt({ projectId, uid, email, emailVerified = true }) {
-  const b64u = (obj) => Buffer.from(JSON.stringify(obj)).toString("base64url");
-  return `${b64u({ alg: "none", typ: "JWT" })}.${b64u({
-    iss: `https://securetoken.google.com/${projectId}`,
-    aud: projectId,
-    auth_time: Math.floor(Date.now() / 1000) - 60,
-    user_id: uid,
-    sub: uid,
-    iat: Math.floor(Date.now() / 1000) - 60,
-    exp: Math.floor(Date.now() / 1000) + 3600,
-    email,
-    email_verified: emailVerified,
-    firebase: { sign_in_provider: "google.com" }
-  })}.`;
+let studioAuthQueue = Promise.resolve();
+const studioTokenCache = new Map();
+
+async function fetchAuthEmulatorIdToken({ projectId, uid, email, emailVerified = true }) {
+  const authHost = process.env.FIREBASE_AUTH_EMULATOR_HOST || "127.0.0.1:9099";
+  const cacheKey = `${projectId}|${uid}|${email}|${Boolean(emailVerified)}`;
+  if (studioTokenCache.has(cacheKey)) {
+    return studioTokenCache.get(cacheKey);
+  }
+
+  const run = async () => {
+    if (studioTokenCache.has(cacheKey)) {
+      return studioTokenCache.get(cacheKey);
+    }
+    const adminCall = async (endpoint, body, allowNotFound = false) => {
+      const res = await fetch(
+        `http://${authHost}/identitytoolkit.googleapis.com/v1/projects/${projectId}/${endpoint}`,
+        {
+          method: "POST",
+          headers: { "Authorization": "Bearer owner", "Content-Type": "application/json" },
+          body: JSON.stringify(body)
+        }
+      );
+      const text = await res.text();
+      if (!res.ok) {
+        if (allowNotFound && (text.includes("USER_NOT_FOUND") || text.includes("EMAIL_NOT_FOUND"))) {
+          return {};
+        }
+        throw new Error(`Studio Auth Emulator '${endpoint}' failed (${res.status}): ${text}`);
+      }
+      return text ? JSON.parse(text) : {};
+    };
+
+    await adminCall("accounts:delete", { localId: uid }, true);
+    if (email) {
+      const lookup = await adminCall("accounts:lookup", { email: [email] });
+      for (const u of lookup.users || []) {
+        await adminCall("accounts:delete", { localId: u.localId }, true);
+      }
+    }
+    // Invalidate cached tokens for any colliding uid or email
+    for (const key of [...studioTokenCache.keys()]) {
+      const [kProj, kUid, kEmail] = key.split("|");
+      if (kProj === projectId && (kUid === uid || (email && kEmail === email))) {
+        studioTokenCache.delete(key);
+      }
+    }
+
+    const password = `StudioEmulatorPass!_${uid}`;
+    await adminCall("accounts", { localId: uid, email, password, emailVerified });
+
+    const signRes = await fetch(
+      `http://${authHost}/identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=fake-emulator-api-key`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email, password, returnSecureToken: true })
+      }
+    );
+    const signJson = await signRes.json();
+    assert.equal(signRes.status, 200, `Auth Emulator signIn failed for ${uid}: ${JSON.stringify(signJson)}`);
+    assert.ok(signJson.idToken, "Expected Firebase Auth Emulator ID token");
+    studioTokenCache.set(cacheKey, signJson.idToken);
+    return signJson.idToken;
+  };
+
+  const next = studioAuthQueue.then(run, run);
+  studioAuthQueue = next.catch(() => {});
+  return next;
 }
 
 function makeAuthObj({ projectId, uid, email, emailVerified = true }) {
-  const token = makeEmulatorJwt({ projectId, uid, email, emailVerified });
   return {
     currentUser: {
       uid,
       email,
       emailVerified,
-      getIdToken: async () => token
+      getIdToken: async () => fetchAuthEmulatorIdToken({ projectId, uid, email, emailVerified })
     }
   };
 }
