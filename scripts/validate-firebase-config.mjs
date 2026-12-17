@@ -94,14 +94,16 @@ export function validateGoogleServicesJson(
   }
 
   const clients = Array.isArray(config.client) ? config.client : [];
-  const matchingClients = clients.filter(
-    (entry) =>
-      entry?.client_info?.android_client_info?.package_name?.trim() ===
-      expectedPackageName
-  );
+  const matchingClients = clients.filter((entry) => {
+    const rawPkg = entry?.client_info?.android_client_info?.package_name;
+    return typeof rawPkg === "string" && rawPkg.trim() === expectedPackageName;
+  });
   if (matchingClients.length === 0) {
     const foundPackages = clients
-      .map((entry) => entry?.client_info?.android_client_info?.package_name?.trim())
+      .map((entry) => {
+        const rawPkg = entry?.client_info?.android_client_info?.package_name;
+        return typeof rawPkg === "string" ? rawPkg.trim() : "";
+      })
       .filter(Boolean);
     throw new Error(
       `Firebase configuration package mismatch: expected '${expectedPackageName}', found [${foundPackages.join(", ")}].`

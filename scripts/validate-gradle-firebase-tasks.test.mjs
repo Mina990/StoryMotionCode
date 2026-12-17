@@ -272,14 +272,119 @@ test("Gradle Firebase guard enforces exact unit-test allowlist, Configuration Ca
       ":app:processReleaseGoogleServices",
       ":app:compileReleaseKotlin",
       ":app:compileReleaseJavaWithJavac",
-      ":app:dexBuilderRelease",
-      ":app:mergeExtDexRelease",
-      ":app:mergeDexRelease",
+      ":app:minifyReleaseWithR8",
       ":app:bundleReleaseResources",
       ":app:lintVitalRelease",
     ]);
     assert.equal(releaseCheck.status, 0, releaseCheck.output);
+    assert.match(releaseCheck.output, /> Task :app:minifyReleaseWithR8/);
   } finally {
     fs.rmSync(workspace, { recursive: true, force: true });
   }
 });
+
+test("FND-02b: real :app:validateFirebaseConfig task matches JS validator parity for numeric client_type and non-string package_name", { timeout: 600000 }, async () => {
+  const { parseAndValidateGoogleServicesText } = await import("./validate-firebase-config.mjs");
+  const workspace = createIsolatedGradleWorkspace();
+  try {
+    function buildRawConfig(rawTypeToken, location, rawPackageToken = '"com.storymotion.app"') {
+      const clientEntry =
+        rawTypeToken === undefined
+          ? `{ "client_id": "100000000000-testplaceholder.apps.googleusercontent.com" }`
+          : `{ "client_id": "100000000000-testplaceholder.apps.googleusercontent.com", "client_type": ${rawTypeToken} }`;
+      const oauthBlock =
+        location === "oauth_client"
+          ? `"oauth_client": [${clientEntry}]`
+          : `"oauth_client": [], "services": { "appinvite_service": { "other_platform_oauth_client": [${clientEntry}] } }`;
+
+      return `{
+        "project_info": {
+          "project_id": "storymotion-1d8cb",
+          "project_number": "100000000000"
+        },
+        "client": [
+          {
+            "client_info": {
+              "mobilesdk_app_id": "1:100000000000:android:0000000000000000",
+              "android_client_info": { "package_name": ${rawPackageToken} }
+            },
+            ${oauthBlock},
+            "api_key": [{ "current_key": "test-placeholder-api-key-only" }]
+          }
+        ],
+        "configuration_version": "1"
+      }`;
+    }
+
+    const matrix = [
+      { label: "int_3", raw: "3", accept: true },
+      { label: "decimal_3_0", raw: "3.0", accept: true },
+      { label: "decimal_3_5", raw: "3.5", accept: false },
+      { label: "decimal_3_1", raw: "3.1", accept: false },
+      { label: "decimal_2_9", raw: "2.9", accept: false },
+      { label: "u32_overflow_3", raw: "4294967299", accept: false },
+      { label: "neg_i32_wrap_3", raw: "-4294967293", accept: false },
+      { label: "string_3", raw: '"3"', accept: false },
+      { label: "bool_true", raw: "true", accept: false },
+      { label: "bool_false", raw: "false", accept: false },
+      { label: "null_type", raw: "null", accept: false },
+      { label: "missing_type", raw: undefined, accept: false },
+    ];
+
+    let idx = 0;
+    for (const location of ["oauth_client", "other_platform_oauth_client"]) {
+      for (const entry of matrix) {
+        idx += 1;
+        const jsonText = buildRawConfig(entry.raw, location);
+        const relFile = `fnd02b-${idx}-${location}-${entry.label}.json`;
+        const fullPath = path.join(workspace, "app", relFile);
+        fs.writeFileSync(fullPath, jsonText, "utf8");
+
+        let jsAccepted = false;
+        try {
+          parseAndValidateGoogleServicesText(jsonText);
+          jsAccepted = true;
+        } catch {
+          jsAccepted = false;
+        }
+        assert.equal(
+          jsAccepted,
+          entry.accept,
+          `JS validator unexpected result for ${location} ${entry.label}`
+        );
+
+        const gradleArgs = [
+          ":app:validateFirebaseConfig",
+          `-Pstorymotion.googleServicesConfigPath=${relFile}`,
+        ];
+        if (entry.accept) {
+          const res = runGradle(workspace, gradleArgs);
+          assert.equal(
+            res.status,
+            0,
+            `Expected Gradle accept for ${location} ${entry.label}, got:\n${res.output}`
+          );
+        } else {
+          assertFailsClosed(workspace, gradleArgs, /missing Web OAuth client/);
+        }
+      }
+    }
+
+    // Also verify Gradle & JS parity on non-string package_name rejection (controlled error, no crash)
+    for (const rawPkg of ["12345", "true", "null", '["com.storymotion.app"]', '{"v":"com.storymotion.app"}']) {
+      idx += 1;
+      const jsonText = buildRawConfig("3", "oauth_client", rawPkg);
+      const relFile = `fnd02a-pkg-${idx}.json`;
+      fs.writeFileSync(path.join(workspace, "app", relFile), jsonText, "utf8");
+      assert.throws(() => parseAndValidateGoogleServicesText(jsonText), /package mismatch/);
+      assertFailsClosed(
+        workspace,
+        [":app:validateFirebaseConfig", `-Pstorymotion.googleServicesConfigPath=${relFile}`],
+        /package mismatch/
+      );
+    }
+  } finally {
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+

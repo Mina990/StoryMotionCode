@@ -506,3 +506,130 @@ test("real concurrent child processes racing --provision-ci never overwrite the 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("FND-02a: handles non-string, null, missing, whitespace, and mixed-client package_name safely without TypeError", () => {
+  // Expected valid string & trimmed string succeed
+  assert.equal(
+    validateGoogleServicesJson(makeValidConfig({ packageName: EXPECTED_PACKAGE_NAME })).packageName,
+    EXPECTED_PACKAGE_NAME
+  );
+  assert.equal(
+    validateGoogleServicesJson(makeValidConfig({ packageName: `  ${EXPECTED_PACKAGE_NAME}\t ` })).packageName,
+    EXPECTED_PACKAGE_NAME
+  );
+
+  // Whitespace-only or wrong string fails cleanly
+  assert.throws(
+    () => validateGoogleServicesJson(makeValidConfig({ packageName: "   " })),
+    /Firebase configuration package mismatch/
+  );
+
+  // Non-string, null, and missing package_name values when no valid client exists fail with controlled validation error (never TypeError)
+  const malformedPackageCases = [
+    { label: "numeric", pkg: 12345 },
+    { label: "boolean true", pkg: true },
+    { label: "boolean false", pkg: false },
+    { label: "null", pkg: null },
+    { label: "array", pkg: [EXPECTED_PACKAGE_NAME] },
+    { label: "object", pkg: { value: EXPECTED_PACKAGE_NAME } },
+  ];
+
+  for (const { label, pkg } of malformedPackageCases) {
+    assert.throws(
+      () => validateGoogleServicesJson(makeValidConfig({ packageName: pkg })),
+      (err) =>
+        !(err instanceof TypeError) &&
+        /Firebase configuration package mismatch: expected 'com\.storymotion\.app', found \[\]\./.test(
+          err.message
+        ),
+      `Expected controlled package mismatch error for ${label} package_name`
+    );
+
+    // Malformed extra client alongside valid expected client must NOT crash validation
+    const malformedExtra = {
+      client_info: {
+        mobilesdk_app_id: "1:100000000000:android:9999999999999999",
+        android_client_info: { package_name: pkg },
+      },
+      oauth_client: [{ client_id: "other", client_type: 1 }],
+      api_key: [{ current_key: "other-key" }],
+    };
+    const res = validateGoogleServicesJson(makeValidConfig({ extraClients: [malformedExtra] }));
+    assert.equal(res.packageName, EXPECTED_PACKAGE_NAME);
+  }
+
+  // Missing package_name property altogether
+  const missingPkgConfig = makeValidConfig();
+  delete missingPkgConfig.client[0].client_info.android_client_info.package_name;
+  assert.throws(
+    () => validateGoogleServicesJson(missingPkgConfig),
+    (err) =>
+      !(err instanceof TypeError) &&
+      /Firebase configuration package mismatch: expected 'com\.storymotion\.app', found \[\]\./.test(
+        err.message
+      )
+  );
+});
+
+test("FND-02b: enforces exact numeric client_type === 3 across both oauth_client and other_platform_oauth_client", () => {
+  function rawConfigWithClientType(rawTypeToken, location) {
+    const clientEntry =
+      rawTypeToken === undefined
+        ? `{ "client_id": "100000000000-web.apps.googleusercontent.com" }`
+        : `{ "client_id": "100000000000-web.apps.googleusercontent.com", "client_type": ${rawTypeToken} }`;
+    const oauthBlock =
+      location === "oauth_client"
+        ? `"oauth_client": [${clientEntry}]`
+        : `"oauth_client": [], "services": { "appinvite_service": { "other_platform_oauth_client": [${clientEntry}] } }`;
+
+    return `{
+      "project_info": {
+        "project_id": "${EXPECTED_PROJECT_ID}",
+        "project_number": "100000000000"
+      },
+      "client": [
+        {
+          "client_info": {
+            "mobilesdk_app_id": "1:100000000000:android:0000000000000000",
+            "android_client_info": { "package_name": "${EXPECTED_PACKAGE_NAME}" }
+          },
+          ${oauthBlock},
+          "api_key": [{ "current_key": "test-placeholder-api-key-only" }]
+        }
+      ],
+      "configuration_version": "1"
+    }`;
+  }
+
+  const cases = [
+    { raw: "3", accept: true },
+    { raw: "3.0", accept: true },
+    { raw: "3.5", accept: false },
+    { raw: "3.1", accept: false },
+    { raw: "2.9", accept: false },
+    { raw: "4294967299", accept: false },
+    { raw: "-4294967293", accept: false },
+    { raw: '"3"', accept: false },
+    { raw: "true", accept: false },
+    { raw: "false", accept: false },
+    { raw: "null", accept: false },
+    { raw: undefined, accept: false },
+  ];
+
+  for (const location of ["oauth_client", "other_platform_oauth_client"]) {
+    for (const { raw, accept } of cases) {
+      const jsonText = rawConfigWithClientType(raw, location);
+      if (accept) {
+        const res = parseAndValidateGoogleServicesText(jsonText);
+        assert.equal(res.hasWebOauthClient, true, `Expected accept for ${raw} in ${location}`);
+      } else {
+        assert.throws(
+          () => parseAndValidateGoogleServicesText(jsonText),
+          /missing Web OAuth client/,
+          `Expected reject for ${String(raw)} in ${location}`
+        );
+      }
+    }
+  }
+});
+

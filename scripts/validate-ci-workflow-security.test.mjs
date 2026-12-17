@@ -320,9 +320,7 @@ test("protected android job enforces ci-firebase-config, runtime ref guard, SHA-
     ":app:processReleaseGoogleServices",
     ":app:compileReleaseKotlin",
     ":app:compileReleaseJavaWithJavac",
-    ":app:dexBuilderRelease",
-    ":app:mergeExtDexRelease",
-    ":app:mergeDexRelease",
+    ":app:minifyReleaseWithR8",
     ":app:bundleReleaseResources",
     ":app:lintVitalRelease",
   ]) {
