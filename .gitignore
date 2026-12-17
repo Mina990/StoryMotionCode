@@ -29,5 +29,17 @@ debug.keystore.base64
 node_modules/
 **/google-services.json
 
-# Generated AI Studio prompt/planning attachments (do not ignore legitimate public docs in public/assets/aistudio/)
-public/assets/aistudio/plan_[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*.md
+# Generated AI Studio prompt/planning attachments (exact 8-hex filename, no trailing wildcard)
+public/assets/aistudio/plan_[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f].md
+# Keep audited historical baseline planning documents trackable
+!public/assets/aistudio/plan_1d7d9707.md
+!public/assets/aistudio/plan_361abb9a.md
+!public/assets/aistudio/plan_42b74630.md
+!public/assets/aistudio/plan_4a8dbeed.md
+!public/assets/aistudio/plan_4d158533.md
+!public/assets/aistudio/plan_6f228f19.md
+!public/assets/aistudio/plan_7453f090.md
+!public/assets/aistudio/plan_7827c63e.md
+!public/assets/aistudio/plan_a70c9b20.md
+!public/assets/aistudio/plan_ba8575c8.md
+!public/assets/aistudio/plan_dcec9f61.md

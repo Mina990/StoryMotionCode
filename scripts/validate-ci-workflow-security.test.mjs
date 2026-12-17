@@ -568,64 +568,126 @@ test("FND-05 / Point B: schema/README.md accurately reflects firestore.rules isA
   assert.equal(/3\.\s*`?\/admins\/\{uid\}`?\s+exists in named database/i.test(readmeText), false);
 });
 
-test("Group 0 & FND-06: internal AI Studio attachments are prevented via .gitignore and public docs/tests avoid unnecessary UID, email, or SHA-256 digest copies", () => {
+test("Group 0 & FND-06: exact .gitignore attachment pattern, 11 historical docs preserved, zero filename blind spots, and zero real credentials in public docs", () => {
   const repoRoot = path.resolve(__dirname, "..");
+  const historicalDocs = [
+    "public/assets/aistudio/plan_1d7d9707.md",
+    "public/assets/aistudio/plan_361abb9a.md",
+    "public/assets/aistudio/plan_42b74630.md",
+    "public/assets/aistudio/plan_4a8dbeed.md",
+    "public/assets/aistudio/plan_4d158533.md",
+    "public/assets/aistudio/plan_6f228f19.md",
+    "public/assets/aistudio/plan_7453f090.md",
+    "public/assets/aistudio/plan_7827c63e.md",
+    "public/assets/aistudio/plan_a70c9b20.md",
+    "public/assets/aistudio/plan_ba8575c8.md",
+    "public/assets/aistudio/plan_dcec9f61.md",
+  ];
 
-  // Disclosed leaked attachment must stay removed from the workspace.
+  // Intentionally excluded internal attachment must stay removed from the workspace.
   assert.equal(
     fs.existsSync(path.join(repoRoot, "public", "assets", "aistudio", "plan_fa2066f7.md")),
     false,
     "Disclosed internal artifact public/assets/aistudio/plan_fa2066f7.md must remain removed"
   );
 
-  // Verify targeted .gitignore rule matches generated plan_<8hex>.md attachments without broadly ignoring public/assets/aistudio/*.md.
+  // All 11 verified historical planning docs must exist locally so they are not lost from main.
+  for (const rel of historicalDocs) {
+    assert.equal(fs.existsSync(path.join(repoRoot, rel)), true, `Expected audited historical doc ${rel} to remain present`);
+  }
+
+  // Verify exact 8-hex-character .gitignore pattern (no trailing wildcard) and explicit historical un-ignore entries.
   const gitignorePath = path.join(repoRoot, ".gitignore");
   const gitignoreText = fs.readFileSync(gitignorePath, "utf8");
-  assert.match(
-    gitignoreText,
-    /^public\/assets\/aistudio\/plan_\[0-9a-f\]\[0-9a-f\]\[0-9a-f\]\[0-9a-f\]\[0-9a-f\]\[0-9a-f\]\[0-9a-f\]\[0-9a-f\]\*\.md$/m
+  const exactPattern =
+    "public/assets/aistudio/plan_[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f].md";
+  assert.equal(
+    gitignoreText.split(/\r?\n/).some((line) => line.trim() === exactPattern),
+    true,
+    "Expected exact 8-hex attachment ignore rule without trailing wildcard"
   );
+  assert.equal(/plan_.*\*\.md/m.test(gitignoreText), false, "Must not use trailing wildcard on plan_<8hex> pattern");
   assert.equal(/^\s*public\/assets\/aistudio\/\*\.md\s*$/m.test(gitignoreText), false);
   assert.equal(/^\s*public\/assets\/aistudio\/?\*?\s*$/m.test(gitignoreText), false);
+  for (const rel of historicalDocs) {
+    assert.equal(
+      gitignoreText.split(/\r?\n/).some((line) => line.trim() === `!${rel}`),
+      true,
+      `Expected explicit un-ignore rule !${rel}`
+    );
+  }
 
-  // Prove git check-ignore ignores generated plan_<8hex>.md attachments while keeping legitimate docs trackable.
+  // Prove git check-ignore behavior across ignored untracked attachments, >8 hex non-matches,
+  // trackable historical/spec docs, and tracked-vs-untracked semantics in a real git repo.
   const gitTmp = fs.mkdtempSync(path.join(os.tmpdir(), "sm-gitignore-check-"));
   try {
     execFileSync("git", ["init", "-q"], { cwd: gitTmp });
+    execFileSync("git", ["config", "user.name", "StoryMotion Test"], { cwd: gitTmp });
+    execFileSync("git", ["config", "user.email", "test@example.invalid"], { cwd: gitTmp });
     fs.copyFileSync(gitignorePath, path.join(gitTmp, ".gitignore"));
     fs.mkdirSync(path.join(gitTmp, "public", "assets", "aistudio"), { recursive: true });
     for (const rel of [
       "public/assets/aistudio/plan_deadbeef.md",
+      "public/assets/aistudio/plan_cafebabe.md",
       "public/assets/aistudio/plan_97f3a4aa.md",
+      "public/assets/aistudio/plan_35910c40.md",
+      "public/assets/aistudio/plan_1234567890.md",
+      "public/assets/aistudio/plan_deadbeef_extra.md",
       "public/assets/aistudio/StoryMotion-Technical-Specification_7fc01d07.md",
       "public/assets/aistudio/public-architecture-guide.md",
+      ...historicalDocs,
     ]) {
       fs.writeFileSync(path.join(gitTmp, rel), "# test\n", "utf8");
     }
 
-    const ignoredAttachment = spawnSync("git", ["check-ignore", "-q", "public/assets/aistudio/plan_deadbeef.md"], {
-      cwd: gitTmp,
-    });
-    assert.equal(ignoredAttachment.status, 0, "Expected synthetic plan_deadbeef.md attachment to be ignored by .gitignore");
-
-    const ignoredCurrentPlan = spawnSync("git", ["check-ignore", "-q", "public/assets/aistudio/plan_97f3a4aa.md"], {
-      cwd: gitTmp,
-    });
-    assert.equal(ignoredCurrentPlan.status, 0, "Expected generated plan_<8hex>.md attachment to be ignored by .gitignore");
-
-    const unignoredSpec = spawnSync(
+    // Track one historical doc + an explicitly forced committed file before testing .gitignore semantics.
+    execFileSync(
       "git",
-      ["check-ignore", "-q", "public/assets/aistudio/StoryMotion-Technical-Specification_7fc01d07.md"],
+      ["add", ".gitignore", "public/assets/aistudio/plan_1d7d9707.md", "public/assets/aistudio/StoryMotion-Technical-Specification_7fc01d07.md"],
       { cwd: gitTmp }
     );
-    assert.equal(unignoredSpec.status, 1, "Legitimate product specification must NOT be ignored by .gitignore");
+    execFileSync("git", ["add", "-f", "public/assets/aistudio/plan_cafebabe.md"], { cwd: gitTmp });
+    execFileSync("git", ["commit", "-q", "-m", "seed"], { cwd: gitTmp });
 
-    const unignoredPublicDoc = spawnSync(
+    const trackedStillTracked = execFileSync("git", ["ls-files", "public/assets/aistudio/plan_cafebabe.md"], {
+      cwd: gitTmp,
+      encoding: "utf8",
+    }).trim();
+    assert.equal(
+      trackedStillTracked,
+      "public/assets/aistudio/plan_cafebabe.md",
+      ".gitignore must not automatically untrack an already-committed file"
+    );
+    const trackedCheckIgnoreNoFlag = spawnSync("git", ["check-ignore", "-q", "public/assets/aistudio/plan_cafebabe.md"], {
+      cwd: gitTmp,
+    });
+    assert.equal(trackedCheckIgnoreNoFlag.status, 1, "git check-ignore skips already-tracked files unless --no-index is specified");
+    const trackedCheckIgnoreNoIndex = spawnSync(
       "git",
-      ["check-ignore", "-q", "public/assets/aistudio/public-architecture-guide.md"],
+      ["check-ignore", "--no-index", "-q", "public/assets/aistudio/plan_cafebabe.md"],
       { cwd: gitTmp }
     );
-    assert.equal(unignoredPublicDoc.status, 1, "Legitimate public Markdown documentation must NOT be ignored by .gitignore");
+    assert.equal(trackedCheckIgnoreNoIndex.status, 0, "git check-ignore --no-index confirms path pattern match");
+
+    for (const ignoredRel of [
+      "public/assets/aistudio/plan_97f3a4aa.md",
+      "public/assets/aistudio/plan_35910c40.md",
+      "public/assets/aistudio/plan_deadbeef.md",
+    ]) {
+      const res = spawnSync("git", ["check-ignore", "-q", ignoredRel], { cwd: gitTmp });
+      assert.equal(res.status, 0, `Expected untracked ${ignoredRel} to match exact 8-hex ignore rule`);
+    }
+
+    for (const trackableRel of [
+      "public/assets/aistudio/plan_1234567890.md",
+      "public/assets/aistudio/plan_deadbeef_extra.md",
+      "public/assets/aistudio/StoryMotion-Technical-Specification_7fc01d07.md",
+      "public/assets/aistudio/public-architecture-guide.md",
+      ...historicalDocs,
+    ]) {
+      const res = spawnSync("git", ["check-ignore", "-q", trackableRel], { cwd: gitTmp });
+      assert.equal(res.status, 1, `Expected ${trackableRel} NOT to be ignored by .gitignore`);
+    }
   } finally {
     fs.rmSync(gitTmp, { recursive: true, force: true });
   }
@@ -646,8 +708,15 @@ test("Group 0 & FND-06: internal AI Studio attachments are prevented via .gitign
     assert.ok(content.includes(publisherEmail), `${rel} must retain functionally required publisher email`);
   }
 
-  // Scan ALL public Markdown files, docs, tests, and fixtures with ZERO filename blind spots.
+  // Scan ALL public Markdown files (zero filename exemptions), fixtures, and test files for
+  // unintended UID/email/SHA-256 copies and real credential shapes (never printing secret values).
   const expectedDigestHex = ["c605a9849653aeb6fcc6cce9a4b90663", "8daebc9a10547747630ddad21fa5d29d"].join("");
+  const realSecretPatterns = [
+    /\bgh[pousr]_[A-Za-z0-9]{20,}\b/,
+    /\bgithub_pat_[A-Za-z0-9_]{20,}\b/,
+    /\bAIza[0-9A-Za-z_-]{20,}\b/,
+    /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/,
+  ];
   const skipWalkDirs = new Set([".aistudio", ".git", ".gradle", ".kotlin", "build", "node_modules"]);
   const auditedRelativePaths = new Set([
     "scripts/validate-firebase-config.test.mjs",
@@ -671,6 +740,9 @@ test("Group 0 & FND-06: internal AI Studio attachments are prevented via .gitign
   for (const rel of [...auditedRelativePaths].sort()) {
     const content = fs.readFileSync(path.join(repoRoot, rel), "utf8");
     assert.equal(content.includes(expectedDigestHex), false, `${rel} must not contain unnecessary literal Firebase config SHA-256 digest`);
+    for (const pat of realSecretPatterns) {
+      assert.equal(pat.test(content), false, `${rel} matched a credential-shaped pattern (${pat})`);
+    }
     if (rel !== "schema/README.md") {
       assert.equal(content.includes(publisherUid), false, `${rel} must not contain unnecessary literal publisher UID`);
       assert.equal(content.includes(publisherEmail), false, `${rel} must not contain unnecessary literal publisher email`);
@@ -712,6 +784,14 @@ test("Group 1: ci.yml and schema/github-validate-stories.yml use verified Node 2
     );
     assert.ok(gradleStep, `Missing setup-gradle step in ${gradleJobName}`);
     assert.equal(gradleStep.with?.["cache-provider"], "basic", `${gradleJobName} setup-gradle must use open-source basic cache provider`);
+  }
+
+  for (const javaJobName of ["android-pr-checks", "android", "firestore-emulator"]) {
+    const javaStep = workflow.jobs[javaJobName].steps.find(
+      (s) => typeof s.uses === "string" && s.uses.startsWith("actions/setup-java@")
+    );
+    assert.ok(javaStep, `Missing setup-java step in ${javaJobName}`);
+    assert.equal(javaStep.with?.["problem-matcher"], undefined, `${javaJobName} relies on setup-java v6.3.0 default problem-matcher (false)`);
   }
 
   const prUpload = workflow.jobs["android-pr-checks"].steps.find(
