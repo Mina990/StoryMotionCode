@@ -28,3 +28,6 @@ debug.keystore.base64
 *.log
 node_modules/
 **/google-services.json
+
+# Generated AI Studio prompt/planning attachments (do not ignore legitimate public docs in public/assets/aistudio/)
+public/assets/aistudio/plan_[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*.md

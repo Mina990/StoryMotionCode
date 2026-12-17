@@ -433,11 +433,21 @@ test("FND-08: validateCdnRepository and CLI cover valid v3, valid legacy v1, inc
   }
 });
 
-test("FND-08: schema/github-validate-stories.yml enforces least-privilege permissions, triggers, and canonical validator", () => {
+test("FND-08: schema/github-validate-stories.yml enforces least-privilege permissions, triggers, Node 24 pinned actions, and canonical validator", () => {
   const workflowText = fs.readFileSync(path.resolve("schema/github-validate-stories.yml"), "utf8");
   assert.match(workflowText, /^permissions:\s*\n\s+contents:\s*read\b/m);
   assert.equal(workflowText.includes("pull_request_target"), false);
   assert.equal(/contents:\s*write|packages:\s*write|id-token:\s*write/.test(workflowText), false);
+  assert.equal(/@v[1-4]\b/.test(workflowText), false, "Deprecated pre-Node24 action tags must not remain");
+  assert.match(
+    workflowText,
+    /uses:\s*actions\/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\b/
+  );
+  assert.match(
+    workflowText,
+    /uses:\s*actions\/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce\b/
+  );
+  assert.match(workflowText, /node-version:\s*['"]?22['"]?/);
   assert.match(workflowText, /\bpush:/);
   assert.match(workflowText, /\bpull_request:/);
   assert.match(workflowText, /\bworkflow_dispatch:/);

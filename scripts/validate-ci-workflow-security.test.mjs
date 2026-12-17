@@ -568,12 +568,70 @@ test("FND-05 / Point B: schema/README.md accurately reflects firestore.rules isA
   assert.equal(/3\.\s*`?\/admins\/\{uid\}`?\s+exists in named database/i.test(readmeText), false);
 });
 
-test("Point A & FND-06: unnecessary SHA-256 and publisher identity disclosures are cleaned while preserving functionally required configs", () => {
+test("Group 0 & FND-06: internal AI Studio attachments are prevented via .gitignore and public docs/tests avoid unnecessary UID, email, or SHA-256 digest copies", () => {
   const repoRoot = path.resolve(__dirname, "..");
-  const legacyPlanPath = path.join(repoRoot, "public", "assets", "aistudio", "plan_b60e6cab.md");
-  assert.equal(fs.existsSync(legacyPlanPath), false, "Stale internal artifact plan_b60e6cab.md must be removed");
 
-  // Enforce that Firebase SHA-256 validation remains active in runtime CI tooling.
+  // Disclosed leaked attachment must stay removed from the workspace.
+  assert.equal(
+    fs.existsSync(path.join(repoRoot, "public", "assets", "aistudio", "plan_fa2066f7.md")),
+    false,
+    "Disclosed internal artifact public/assets/aistudio/plan_fa2066f7.md must remain removed"
+  );
+
+  // Verify targeted .gitignore rule matches generated plan_<8hex>.md attachments without broadly ignoring public/assets/aistudio/*.md.
+  const gitignorePath = path.join(repoRoot, ".gitignore");
+  const gitignoreText = fs.readFileSync(gitignorePath, "utf8");
+  assert.match(
+    gitignoreText,
+    /^public\/assets\/aistudio\/plan_\[0-9a-f\]\[0-9a-f\]\[0-9a-f\]\[0-9a-f\]\[0-9a-f\]\[0-9a-f\]\[0-9a-f\]\[0-9a-f\]\*\.md$/m
+  );
+  assert.equal(/^\s*public\/assets\/aistudio\/\*\.md\s*$/m.test(gitignoreText), false);
+  assert.equal(/^\s*public\/assets\/aistudio\/?\*?\s*$/m.test(gitignoreText), false);
+
+  // Prove git check-ignore ignores generated plan_<8hex>.md attachments while keeping legitimate docs trackable.
+  const gitTmp = fs.mkdtempSync(path.join(os.tmpdir(), "sm-gitignore-check-"));
+  try {
+    execFileSync("git", ["init", "-q"], { cwd: gitTmp });
+    fs.copyFileSync(gitignorePath, path.join(gitTmp, ".gitignore"));
+    fs.mkdirSync(path.join(gitTmp, "public", "assets", "aistudio"), { recursive: true });
+    for (const rel of [
+      "public/assets/aistudio/plan_deadbeef.md",
+      "public/assets/aistudio/plan_97f3a4aa.md",
+      "public/assets/aistudio/StoryMotion-Technical-Specification_7fc01d07.md",
+      "public/assets/aistudio/public-architecture-guide.md",
+    ]) {
+      fs.writeFileSync(path.join(gitTmp, rel), "# test\n", "utf8");
+    }
+
+    const ignoredAttachment = spawnSync("git", ["check-ignore", "-q", "public/assets/aistudio/plan_deadbeef.md"], {
+      cwd: gitTmp,
+    });
+    assert.equal(ignoredAttachment.status, 0, "Expected synthetic plan_deadbeef.md attachment to be ignored by .gitignore");
+
+    const ignoredCurrentPlan = spawnSync("git", ["check-ignore", "-q", "public/assets/aistudio/plan_97f3a4aa.md"], {
+      cwd: gitTmp,
+    });
+    assert.equal(ignoredCurrentPlan.status, 0, "Expected generated plan_<8hex>.md attachment to be ignored by .gitignore");
+
+    const unignoredSpec = spawnSync(
+      "git",
+      ["check-ignore", "-q", "public/assets/aistudio/StoryMotion-Technical-Specification_7fc01d07.md"],
+      { cwd: gitTmp }
+    );
+    assert.equal(unignoredSpec.status, 1, "Legitimate product specification must NOT be ignored by .gitignore");
+
+    const unignoredPublicDoc = spawnSync(
+      "git",
+      ["check-ignore", "-q", "public/assets/aistudio/public-architecture-guide.md"],
+      { cwd: gitTmp }
+    );
+    assert.equal(unignoredPublicDoc.status, 1, "Legitimate public Markdown documentation must NOT be ignored by .gitignore");
+  } finally {
+    fs.rmSync(gitTmp, { recursive: true, force: true });
+  }
+
+  // Enforce that Firebase SHA-256 integrity validation remains active in runtime CI tooling
+  // (noting SHA-256 hashes are integrity digests rather than secret credentials).
   const validatorScript = fs.readFileSync(path.join(repoRoot, "scripts", "validate-firebase-config.mjs"), "utf8");
   assert.match(validatorScript, /EXPECTED_GOOGLE_SERVICES_SHA256/);
   assert.match(validatorScript, /--require-expected-sha256/);
@@ -588,28 +646,89 @@ test("Point A & FND-06: unnecessary SHA-256 and publisher identity disclosures a
     assert.ok(content.includes(publisherEmail), `${rel} must retain functionally required publisher email`);
   }
 
-  // Unnecessary public disclosures must not re-appear in docs, tests, or committed planning archives.
+  // Scan ALL public Markdown files, docs, tests, and fixtures with ZERO filename blind spots.
   const expectedDigestHex = ["c605a9849653aeb6fcc6cce9a4b90663", "8daebc9a10547747630ddad21fa5d29d"].join("");
-  const checkFiles = [
-    "SECURITY_REVIEW.md",
-    "PHASE_4_5_AUDIT.md",
+  const skipWalkDirs = new Set([".aistudio", ".git", ".gradle", ".kotlin", "build", "node_modules"]);
+  const auditedRelativePaths = new Set([
     "scripts/validate-firebase-config.test.mjs",
     "schema/validate-story-bundle.test.mjs",
     "app/src/test/java/com/storymotion/app/StoryManifestV2Test.kt",
-  ];
-  const aistudioDir = path.join(repoRoot, "public", "assets", "aistudio");
-  for (const entry of fs.readdirSync(aistudioDir)) {
-    if (entry.endsWith(".md") && entry !== "plan_fa2066f7.md") {
-      checkFiles.push(path.join("public", "assets", "aistudio", entry));
+  ]);
+  function collectPublicAuditTargets(dir) {
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (skipWalkDirs.has(ent.name)) continue;
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        collectPublicAuditTargets(full);
+      } else if (ent.name.endsWith(".md") || (full.includes(`${path.sep}schema${path.sep}fixtures${path.sep}`) && ent.name.endsWith(".json"))) {
+        const rel = path.relative(repoRoot, full).split(path.sep).join("/");
+        auditedRelativePaths.add(rel);
+      }
+    }
+  }
+  collectPublicAuditTargets(repoRoot);
+
+  for (const rel of [...auditedRelativePaths].sort()) {
+    const content = fs.readFileSync(path.join(repoRoot, rel), "utf8");
+    assert.equal(content.includes(expectedDigestHex), false, `${rel} must not contain unnecessary literal Firebase config SHA-256 digest`);
+    if (rel !== "schema/README.md") {
+      assert.equal(content.includes(publisherUid), false, `${rel} must not contain unnecessary literal publisher UID`);
+      assert.equal(content.includes(publisherEmail), false, `${rel} must not contain unnecessary literal publisher email`);
+    }
+  }
+});
+
+test("Group 1: ci.yml and schema/github-validate-stories.yml use verified Node 24 full-SHA pinned actions without deprecation opt-outs", () => {
+  const repoRoot = path.resolve(__dirname, "..");
+  const expectedPins = {
+    "actions/checkout": "3d3c42e5aac5ba805825da76410c181273ba90b1",
+    "actions/setup-java": "d1374f8ac74474200d16ef8ecee22c7ae7a51880",
+    "actions/setup-node": "8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce",
+    "actions/upload-artifact": "cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+    "gradle/actions/setup-gradle": "e8fca55a592a1b6a1217db26eec54c8faaf5aceb",
+  };
+
+  for (const rel of [".github/workflows/ci.yml", "schema/github-validate-stories.yml"]) {
+    const raw = fs.readFileSync(path.join(repoRoot, rel), "utf8");
+    assert.equal(/@v[1-4]\b/.test(raw), false, `${rel} must not reference deprecated pre-Node24 action versions`);
+    assert.equal(raw.includes("ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION"), false, `${rel} must not suppress Node deprecation warnings`);
+
+    const usesMatches = [...raw.matchAll(/^\s*-?\s*uses:\s*([^\s#]+)/gm)].map((m) => m[1]);
+    assert.ok(usesMatches.length > 0, `Expected uses directives in ${rel}`);
+    for (const ref of usesMatches) {
+      const atIdx = ref.indexOf("@");
+      assert.ok(atIdx > 0, `Malformed uses directive in ${rel}: ${ref}`);
+      const actionName = ref.slice(0, atIdx);
+      const pinnedRef = ref.slice(atIdx + 1);
+      assert.match(pinnedRef, /^[0-9a-f]{40}$/, `${rel} action ${actionName} must be pinned to a 40-char immutable commit SHA`);
+      assert.equal(pinnedRef, expectedPins[actionName], `${rel} action ${actionName} must match verified Node 24 release SHA`);
     }
   }
 
-  for (const rel of checkFiles) {
-    const content = fs.readFileSync(path.join(repoRoot, rel), "utf8");
-    assert.equal(content.includes(expectedDigestHex), false, `${rel} must not contain literal Firebase config SHA-256`);
-    assert.equal(content.includes(publisherUid), false, `${rel} must not contain unnecessary literal publisher UID`);
-    assert.equal(content.includes(publisherEmail), false, `${rel} must not contain unnecessary literal publisher email`);
+  const workflow = parseWorkflowYaml(fs.readFileSync(WORKFLOW_PATH, "utf8"));
+  for (const gradleJobName of ["android-pr-checks", "android"]) {
+    const gradleStep = workflow.jobs[gradleJobName].steps.find(
+      (s) => typeof s.uses === "string" && s.uses.startsWith("gradle/actions/setup-gradle@")
+    );
+    assert.ok(gradleStep, `Missing setup-gradle step in ${gradleJobName}`);
+    assert.equal(gradleStep.with?.["cache-provider"], "basic", `${gradleJobName} setup-gradle must use open-source basic cache provider`);
   }
+
+  const prUpload = workflow.jobs["android-pr-checks"].steps.find(
+    (s) => typeof s.uses === "string" && s.uses.startsWith("actions/upload-artifact@")
+  );
+  assert.equal(prUpload?.if, "always()");
+  assert.equal(prUpload?.with?.name, "android-pr-reports");
+  assert.equal(prUpload?.with?.["if-no-files-found"], "ignore");
+  assert.equal(prUpload?.with?.archive, undefined);
+
+  const mainUpload = workflow.jobs.android.steps.find(
+    (s) => typeof s.uses === "string" && s.uses.startsWith("actions/upload-artifact@")
+  );
+  assert.equal(mainUpload?.if, "always()");
+  assert.equal(mainUpload?.with?.name, "android-reports");
+  assert.equal(mainUpload?.with?.["if-no-files-found"], "ignore");
+  assert.equal(mainUpload?.with?.archive, undefined);
 });
 
 test("Point C: every actual Release build variant enforces isMinifyEnabled = true and SECURITY_REVIEW.md accurately reflects R8 configuration and evidence boundaries", () => {
