@@ -105,6 +105,24 @@ function createIsolatedGradleWorkspace() {
     ].join("\n"),
     "utf8"
   );
+  fs.writeFileSync(
+    path.join(testSrcDir, "SecondGuardSmokeTest.kt"),
+    [
+      "package com.storymotion.app",
+      "",
+      "import org.junit.Assert.assertTrue",
+      "import org.junit.Test",
+      "",
+      "class SecondGuardSmokeTest {",
+      "  @Test",
+      "  fun secondSmokePasses() {",
+      "    assertTrue(true)",
+      "  }",
+      "}",
+      "",
+    ].join("\n"),
+    "utf8"
+  );
 
   return dir;
 }
@@ -138,13 +156,20 @@ function assertFailsClosed(projectDir, args, expectedPattern) {
   return res;
 }
 
-test("Gradle Firebase guard enforces exact unit-test allowlist, Configuration Cache reuse, and variant/config hardening", { timeout: 600000 }, () => {
+test("Gradle Firebase guard enforces exact unit-test allowlist, mandatory --tests filters, Configuration Cache reuse/rejection, and variant hardening", { timeout: 600000 }, () => {
   const workspace = createIsolatedGradleWorkspace();
   try {
     // 1. Default fail-closed Debug APK assembly without app/google-services.json
     assertFailsClosed(workspace, [":app:assembleDebug", "--no-configuration-cache"], /Missing app\/google-services\.json/);
 
-    // 2. Unit-test bypass succeeds with Configuration Cache disabled, then stores & reuses CC entry safely
+    // 2a. Inverse CC order check: bare task failure first must fail closed and not poison valid filtered invocations
+    assertFailsClosed(workspace, [
+      ":app:testDebugUnitTest",
+      "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true",
+      "--configuration-cache",
+    ]);
+
+    // 2b. Single valid --tests filter succeeds with Configuration Cache disabled and selects only matching class
     const ccDisabled = runGradle(workspace, [
       ":app:testDebugUnitTest",
       "--tests",
@@ -153,9 +178,53 @@ test("Gradle Firebase guard enforces exact unit-test allowlist, Configuration Ca
       "--no-configuration-cache",
     ]);
     assert.equal(ccDisabled.status, 0, ccDisabled.output);
+    const guardXml = path.join(
+      workspace,
+      "app",
+      "build",
+      "test-results",
+      "testDebugUnitTest",
+      "TEST-com.storymotion.app.GuardSmokeTest.xml"
+    );
+    const secondXml = path.join(
+      workspace,
+      "app",
+      "build",
+      "test-results",
+      "testDebugUnitTest",
+      "TEST-com.storymotion.app.SecondGuardSmokeTest.xml"
+    );
+    assert.ok(fs.existsSync(guardXml), "Expected GuardSmokeTest XML report");
+    assert.equal(fs.existsSync(secondXml), false, "Single-class filter must not run SecondGuardSmokeTest");
 
+    // 2c. Verified wildcard pattern runs both synthetic classes; multiple valid --tests pairs also succeed
+    const wildcardOk = runGradle(workspace, [
+      ":app:testDebugUnitTest",
+      "--tests",
+      "com.storymotion.app.*",
+      "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true",
+      "--configuration-cache",
+    ]);
+    assert.equal(wildcardOk.status, 0, wildcardOk.output);
+    assert.ok(fs.existsSync(guardXml), "Wildcard filter must execute GuardSmokeTest");
+    assert.ok(fs.existsSync(secondXml), "Wildcard filter must execute SecondGuardSmokeTest");
+
+    const multiFilterOk = runGradle(workspace, [
+      ":app:testDebugUnitTest",
+      "--tests",
+      "com.storymotion.app.GuardSmokeTest",
+      "--tests",
+      "com.storymotion.app.SecondGuardSmokeTest",
+      "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true",
+      "--no-configuration-cache",
+    ]);
+    assert.equal(multiFilterOk.status, 0, multiFilterOk.output);
+
+    // 2d. Configuration Cache store + exact reuse with single valid --tests pair
     const ccFirst = runGradle(workspace, [
       ":app:testDebugUnitTest",
+      "--tests",
+      "com.storymotion.app.GuardSmokeTest",
       "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true",
       "--configuration-cache",
     ]);
@@ -163,26 +232,57 @@ test("Gradle Firebase guard enforces exact unit-test allowlist, Configuration Ca
 
     const ccSecond = runGradle(workspace, [
       ":app:testDebugUnitTest",
+      "--tests",
+      "com.storymotion.app.GuardSmokeTest",
       "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true",
       "--configuration-cache",
     ]);
     assert.equal(ccSecond.status, 0, ccSecond.output);
     assert.match(ccSecond.output, /Configuration cache entry reused\./);
 
+    // 2e. Warm Configuration Cache security check: bare task and mixed task with CC enabled MUST NOT reuse permitted CC entry
+    assertFailsClosed(workspace, [
+      ":app:testDebugUnitTest",
+      "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true",
+      "--configuration-cache",
+    ]);
+    assertFailsClosed(workspace, [
+      ":app:testDebugUnitTest",
+      "--tests",
+      "com.storymotion.app.GuardSmokeTest",
+      ":app:assembleDebug",
+      "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true",
+      "--configuration-cache",
+    ]);
+
     // 3. Even with CC warm and property=true, all disallowed CLI forms fail closed
     const rejectedCommands = [
+      [":app:testDebugUnitTest", "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true"],
+      [":app:testDebugUnitTest", "--tests", "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true"],
+      [":app:testDebugUnitTest", "--tests", "", "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true"],
+      [":app:testDebugUnitTest", "--tests", "   ", "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true"],
+      [":app:testDebugUnitTest", "--tests", "-x", "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true"],
+      [":app:testDebugUnitTest", "--tests", "--stacktrace", "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true"],
+      [":app:testDebugUnitTest", "--tests", "--configuration-cache", "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true"],
+      [":app:testDebugUnitTest", "--tests=com.storymotion.app.GuardSmokeTest", "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true"],
+      [":app:testDebugUnitTest", "--tests", ":app:assembleDebug", "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true"],
+      [":app:testDebugUnitTest", "--tests", "com.storymotion.app.GuardSmokeTest", "--tests", "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true"],
+      [":app:testDebugUnitTest", "--tests", "com.storymotion.app.GuardSmokeTest", "--tests", "", "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true"],
+      [":app:testDebugUnitTest", ":app:testDebugUnitTest", "--tests", "com.storymotion.app.GuardSmokeTest", "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true"],
+      [":app:testDebugUnitTest", "--tests", "com.storymotion.app.GuardSmokeTest", ":app:assembleDebug", "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true"],
+      [":app:testDebugUnitTest", "--tests", "com.storymotion.app.GuardSmokeTest", ":app:compileDebugKotlin", "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true"],
+      [":app:testDebugUnitTest", "--tests", "com.storymotion.app.GuardSmokeTest", ":other:test", "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true"],
+      [":app:testDebugUnitTest", "--tests", "com.storymotion.app.GuardSmokeTest", "test", "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true"],
+      [":app:testDebugUnitTest", "--tests", "com.storymotion.app.GuardSmokeTest", "-x", ":app:validateFirebaseConfig", "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true"],
+      ["tDUT", "--tests", "com.storymotion.app.GuardSmokeTest", "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true"],
+      ["testDebugUnitTest", "--tests", "com.storymotion.app.GuardSmokeTest", "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true"],
       ["aD", "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true", "--configuration-cache"],
       ["tDUT", "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true"],
       ["testDebugUnitTest", "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true"],
-      ["test", "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true"],
-      [":test", "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true"],
-      [":other:test", "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true"],
-      [":app:testDebugUnitTest", "aD", "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true"],
-      ["aD", ":app:testDebugUnitTest", "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true"],
-      [":app:testDebugUnitTest", ":app:assembleDebug", "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true"],
-      [":app:testDebugUnitTest", ":app:compileDebugKotlin", "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true"],
-      [":app:testDebugUnitTest", "--tests", "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true"],
-      [":app:testDebugUnitTest", "--tests", "-x", "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true"],
+      ["test", "--tests", "com.storymotion.app.GuardSmokeTest", "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true"],
+      [":test", "--tests", "com.storymotion.app.GuardSmokeTest", "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true"],
+      [":other:test", "--tests", "com.storymotion.app.GuardSmokeTest", "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true"],
+      ["aD", ":app:testDebugUnitTest", "--tests", "com.storymotion.app.GuardSmokeTest", "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true"],
     ];
     for (const cmdArgs of rejectedCommands) {
       assertFailsClosed(workspace, cmdArgs);
@@ -231,6 +331,8 @@ test("Gradle Firebase guard enforces exact unit-test allowlist, Configuration Ca
           workspace,
           [
             ":app:testDebugUnitTest",
+            "--tests",
+            "com.storymotion.app.GuardSmokeTest",
             "-Pstorymotion.allowMissingGoogleServicesForUnitTests=true",
           ],
           /Variant-specific Firebase overrides are prohibited/
@@ -387,4 +489,3 @@ test("FND-02b: real :app:validateFirebaseConfig task matches JS validator parity
     fs.rmSync(workspace, { recursive: true, force: true });
   }
 });
-

@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -270,7 +272,7 @@ test("secret-free PR and auxiliary jobs contain zero environments or Firebase se
   assert.match(prSerialized, /npm run test:gradle-guard/);
   assert.match(
     prSerialized,
-    /:app:testDebugUnitTest -Pstorymotion\.allowMissingGoogleServicesForUnitTests=true/
+    /:app:testDebugUnitTest --tests 'com\.storymotion\.app\.\*' -Pstorymotion\.allowMissingGoogleServicesForUnitTests=true/
   );
 });
 
@@ -329,14 +331,98 @@ test("protected android job enforces ci-firebase-config, runtime ref guard, SHA-
   // Ensure signed Release APK/AAB packaging is not invoked without upload keystore secrets.
   assert.equal(/assembleRelease|bundleRelease(?![A-Za-z])|packageRelease/.test(releaseStep.run), false);
 
-  const cleanupStep = androidJob.steps.find(
+  const firebaseCleanupCmd = "node scripts/validate-firebase-config.mjs --cleanup-ci app/google-services.json";
+  const keystoreCleanupCmd = "node scripts/provision-ci-debug-keystore.mjs --cleanup-ci debug.keystore";
+
+  // Ensure the old combined multi-command cleanup step no longer exists.
+  const combinedCleanupStep = androidJob.steps.find(
     (s) =>
       typeof s.run === "string" &&
-      s.run.includes("scripts/validate-firebase-config.mjs --cleanup-ci app/google-services.json") &&
-      s.run.includes("scripts/provision-ci-debug-keystore.mjs --cleanup-ci debug.keystore")
+      s.run.includes("validate-firebase-config.mjs --cleanup-ci") &&
+      s.run.includes("provision-ci-debug-keystore.mjs --cleanup-ci")
   );
-  assert.ok(cleanupStep, "Missing cleanup step");
-  assert.equal(cleanupStep.if, "always()");
+  assert.equal(combinedCleanupStep, undefined, "Cleanup commands must not share a single step");
+
+  const firebaseCleanupSteps = androidJob.steps.filter(
+    (s) => typeof s.run === "string" && s.run.includes("validate-firebase-config.mjs --cleanup-ci")
+  );
+  assert.equal(firebaseCleanupSteps.length, 1, "Expected exactly one Firebase cleanup step");
+  const firebaseCleanupStep = firebaseCleanupSteps[0];
+  assert.equal(firebaseCleanupStep.if, "always()");
+  assert.equal(firebaseCleanupStep.run.trim(), firebaseCleanupCmd);
+  assert.equal(firebaseCleanupStep["continue-on-error"], undefined);
+  assert.equal(/\|\|\s*true\b/.test(firebaseCleanupStep.run), false);
+
+  const keystoreCleanupSteps = androidJob.steps.filter(
+    (s) => typeof s.run === "string" && s.run.includes("provision-ci-debug-keystore.mjs --cleanup-ci")
+  );
+  assert.equal(keystoreCleanupSteps.length, 1, "Expected exactly one debug keystore cleanup step");
+  const keystoreCleanupStep = keystoreCleanupSteps[0];
+  assert.equal(keystoreCleanupStep.if, "always()");
+  assert.equal(keystoreCleanupStep.run.trim(), keystoreCleanupCmd);
+  assert.equal(keystoreCleanupStep["continue-on-error"], undefined);
+  assert.equal(/\|\|\s*true\b/.test(keystoreCleanupStep.run), false);
+
+  const firebaseIdx = androidJob.steps.indexOf(firebaseCleanupStep);
+  const keystoreIdx = androidJob.steps.indexOf(keystoreCleanupStep);
+  const gradleGuardIdx = androidJob.steps.findIndex(
+    (s) => typeof s.run === "string" && s.run.includes("npm run test:gradle-guard")
+  );
+  const uploadIdx = androidJob.steps.findIndex(
+    (s) => typeof s.uses === "string" && s.uses.startsWith("actions/upload-artifact@")
+  );
+  assert.ok(gradleGuardIdx !== -1 && firebaseIdx > gradleGuardIdx && keystoreIdx > gradleGuardIdx);
+  assert.ok(uploadIdx !== -1 && firebaseIdx < uploadIdx && keystoreIdx < uploadIdx);
+  assert.equal(androidJob.steps[uploadIdx].if, "always()");
+});
+
+test("FND-04 local simulation: independent cleanup attempt still removes CI-owned keystore when Firebase cleanup fails visibly", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sm-fnd04-cleanup-"));
+  const validateScript = path.resolve(__dirname, "validate-firebase-config.mjs");
+  const keystoreScript = path.resolve(__dirname, "provision-ci-debug-keystore.mjs");
+  try {
+    // Seed an unowned google-services file (no CI ownership env -> cleanup must refuse & exit non-zero)
+    const configPath = path.join(tmpDir, "google-services.json");
+    fs.writeFileSync(configPath, '{"preExisting":true}\n', "utf8");
+
+    // Seed a CI-owned debug keystore with valid ownership metadata via GITHUB_ENV
+    const keystorePath = path.join(tmpDir, "debug.keystore");
+    const githubEnvFile = path.join(tmpDir, "github.env");
+    fs.writeFileSync(githubEnvFile, "", "utf8");
+    execFileSync(process.execPath, [keystoreScript, "--provision-ci", keystorePath], {
+      env: { ...process.env, GITHUB_ENV: githubEnvFile },
+      encoding: "utf8",
+    });
+    assert.ok(fs.existsSync(keystorePath), "Expected ephemeral keystore to be provisioned");
+
+    const parsedEnv = { ...process.env };
+    for (const line of fs.readFileSync(githubEnvFile, "utf8").split(/\r?\n/)) {
+      if (!line) continue;
+      const eq = line.indexOf("=");
+      if (eq > 0) {
+        parsedEnv[line.slice(0, eq)] = line.slice(eq + 1);
+      }
+    }
+
+    // Step 1 (simulated if: always() step): Firebase cleanup fails closed (non-zero, not suppressed)
+    const step1 = spawnSync(process.execPath, [validateScript, "--cleanup-ci", configPath], {
+      env: parsedEnv,
+      encoding: "utf8",
+    });
+    assert.notEqual(step1.status, 0, "Expected Firebase cleanup to fail closed when ownership metadata is missing");
+    assert.match(step1.stderr, /CI ownership metadata missing/);
+    assert.equal(fs.existsSync(configPath), true, "Pre-existing unowned config must remain untouched");
+
+    // Step 2 (simulated independent if: always() step): keystore cleanup still executes and succeeds
+    const step2 = spawnSync(process.execPath, [keystoreScript, "--cleanup-ci", keystorePath], {
+      env: parsedEnv,
+      encoding: "utf8",
+    });
+    assert.equal(step2.status, 0, `Expected keystore cleanup to succeed independently:\n${step2.stderr}`);
+    assert.equal(fs.existsSync(keystorePath), false, "CI-owned keystore should still be removed");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 test("firestore-emulator job pins firebase-tools@16.0.0 with JDK 25 and Node 22 while Android jobs remain on JDK 21", () => {
@@ -384,4 +470,49 @@ test("firestore-emulator job pins firebase-tools@16.0.0 with JDK 25 and Node 22 
       s.run.includes("npm run test:rules && npm run test:studio")
   );
   assert.ok(execStep, "Missing firebase emulators:exec step running test:rules and test:studio");
+});
+
+test("FND-05: schema/README.md accurately reflects firestore.rules isAdmin() predicates without /admins publishing prerequisite", () => {
+  const rulesPath = path.resolve(__dirname, "..", "firestore.rules");
+  const schemaReadmePath = path.resolve(__dirname, "..", "schema", "README.md");
+
+  const rulesText = fs.readFileSync(rulesPath, "utf8");
+  const readmeText = fs.readFileSync(schemaReadmePath, "utf8");
+
+  const isAdminMatch = rulesText.match(/function\s+isAdmin\(\)\s*\{([\s\S]*?)\}/);
+  assert.ok(isAdminMatch, "Expected isAdmin() function in firestore.rules");
+  const isAdminBody = isAdminMatch[1];
+
+  const uidMatch = isAdminBody.match(/request\.auth\.uid\s*==\s*['"]([A-Za-z0-9]+)['"]/);
+  const emailMatch = isAdminBody.match(/request\.auth\.token\.email\s*==\s*['"]([^'"]+)['"]/);
+  assert.ok(uidMatch, "Expected fixed request.auth.uid predicate in isAdmin()");
+  assert.ok(emailMatch, "Expected fixed request.auth.token.email predicate in isAdmin()");
+  assert.match(isAdminBody, /isSignedIn\(\)/);
+  assert.match(isAdminBody, /request\.auth\.token\.email_verified\s*==\s*true/);
+  assert.equal(/exists\(|get\(|\/admins/.test(isAdminBody), false, "isAdmin() must not consult /admins");
+
+  const adminsRuleMatch = rulesText.match(/match\s+\/admins\/\{adminUid\}\s*\{([\s\S]*?)\}/);
+  assert.ok(adminsRuleMatch, "Expected /admins/{adminUid} match block in firestore.rules");
+  assert.match(
+    adminsRuleMatch[1],
+    /allow\s+list,\s*create,\s*update,\s*delete:\s*if\s+false;/,
+    "Expected /admins client list/write denial in firestore.rules"
+  );
+
+  // Verify schema/README.md matches the actual extracted predicates and denies /admins as an auth gate.
+  assert.ok(readmeText.includes(uidMatch[1]), "schema/README.md must state actual fixed publisher UID");
+  assert.ok(readmeText.includes(emailMatch[1]), "schema/README.md must state actual fixed publisher email");
+  assert.match(readmeText, /email_verified\s*==\s*true/);
+  assert.match(readmeText, /\/admins\/\{uid\}[^\n]*not[^\n]*authorization gate/i);
+  assert.match(readmeText, /not[^\n]*prerequisite for publishing/i);
+  assert.match(readmeText, /Omitting or deleting[^\n]*\/admins\/\{uid\}[^\n]*does not revoke/i);
+  assert.match(readmeText, /optional[^\n]*diagnostics/i);
+  assert.match(readmeText, /allow list,\s*create,\s*update,\s*delete:\s*if false/);
+
+  // Ensure the historical false prerequisite wording is gone.
+  assert.equal(
+    /Provision the \/admins\/\{uid\} document once via the Firebase Console/i.test(readmeText),
+    false
+  );
+  assert.equal(/3\.\s*`?\/admins\/\{uid\}`?\s+exists in named database/i.test(readmeText), false);
 });

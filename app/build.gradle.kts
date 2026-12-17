@@ -107,30 +107,30 @@ secrets {
 val rawTaskTokens = gradle.startParameter.taskNames
 
 fun isStrictAppUnitTestInvocation(tokens: List<String>): Boolean {
-  if (tokens.isEmpty()) return false
-  var idx = 0
-  var lastWasPermittedUnitTest = false
+  if (tokens.isEmpty() || tokens[0] != ":app:testDebugUnitTest") return false
+  var idx = 1
+  var filterPairCount = 0
   while (idx < tokens.size) {
     val token = tokens[idx]
-    if (token == ":app:testDebugUnitTest") {
-      lastWasPermittedUnitTest = true
-      idx += 1
-    } else if (
+    if (
       token == "--tests" &&
-      lastWasPermittedUnitTest &&
       idx + 1 < tokens.size &&
       tokens[idx + 1].isNotBlank() &&
-      !tokens[idx + 1].startsWith("-")
+      !tokens[idx + 1].startsWith("-") &&
+      !tokens[idx + 1].startsWith(":")
     ) {
+      filterPairCount += 1
       idx += 2
     } else {
       return false
     }
   }
-  return true
+  return filterPairCount >= 1
 }
 
-val isUnitTestOnlyInvocation = isStrictAppUnitTestInvocation(rawTaskTokens)
+val isUnitTestOnlyInvocation =
+  gradle.startParameter.excludedTaskNames.isEmpty() &&
+    isStrictAppUnitTestInvocation(rawTaskTokens)
 
 val allowMissingConfigForUnitTestsOnly =
   providers.gradleProperty("storymotion.allowMissingGoogleServicesForUnitTests")

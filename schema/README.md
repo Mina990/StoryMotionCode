@@ -30,18 +30,13 @@ stories/
 
 ## 2. Single Authorized Publisher Allowlist (`storymotion-1d8cb`)
 
-Firestore Security Rules (`firestore.rules`) grant catalog and global-config write rights **only** when **all** of the following hold:
+Firestore Security Rules (`firestore.rules`) grant catalog and global-config write rights in named database `ai-studio-android-storymot-65b8753a-4916-4fea-ac52-592a6599b2c3` **only** when `isAdmin()` evaluates to `true`, which requires **all** of the following:
 
-1. The caller is authenticated with Firebase Auth.
-2. `request.auth.token.email == "dr.developer.90@gmail.com"` and `request.auth.token.email_verified == true`.
-3. `/admins/{uid}` exists in named database `ai-studio-android-storymot-65b8753a-4916-4fea-ac52-592a6599b2c3` with `"email": "dr.developer.90@gmail.com"`:
+1. The caller is authenticated with Firebase Auth (`request.auth != null`).
+2. `request.auth.uid == "PHA14vbeWyQHeUWPArrnNoDTBYq1"`.
+3. `request.auth.token.email == "dr.developer.90@gmail.com"`.
+4. `request.auth.token.email_verified == true`.
 
-```text
-/admins/{uid}
-  {
-    "email": "dr.developer.90@gmail.com",
-    "createdAt": <Firestore Timestamp>
-  }
-```
+`/admins/{uid}` is **not** consulted by `isAdmin()` as an authorization gate, and creating `/admins/{uid}` is **not** a prerequisite for publishing. Omitting or deleting an `/admins/{uid}` document does not revoke publisher authorization under the current rules.
 
-Client writes to `/admins` are strictly denied (`allow list, create, update, delete: if false`). Provision the `/admins/{uid}` document once via the Firebase Console for project `storymotion-1d8cb` before publishing from StoryMotion Studio.
+An `/admins/{uid}` document is optional and may be used solely for Studio operational diagnostics (`allow get` is permitted only when `isAdmin()` holds and `request.auth.uid == adminUid`). Client reads via `list` and all client writes (`create`, `update`, `delete`) to `/admins` are strictly denied (`allow list, create, update, delete: if false`).

@@ -56,7 +56,7 @@ jobs:
         run: npm run test:gradle-guard
 
       - name: Run permitted unit-test-only exception without Firebase secrets
-        run: ./gradlew :app:testDebugUnitTest -Pstorymotion.allowMissingGoogleServicesForUnitTests=true --stacktrace
+        run: ./gradlew :app:testDebugUnitTest --tests 'com.storymotion.app.*' -Pstorymotion.allowMissingGoogleServicesForUnitTests=true --stacktrace
 
       - name: Upload Android PR unit test reports
         if: always()
@@ -150,11 +150,13 @@ jobs:
       - name: Run Gradle exact unit-test allowlist and Configuration Cache regression tests
         run: npm run test:gradle-guard
 
-      - name: Clean up CI-owned temporary Firebase configuration and debug keystore
+      - name: Clean up CI-owned Firebase configuration
         if: always()
-        run: |
-          node scripts/validate-firebase-config.mjs --cleanup-ci app/google-services.json
-          node scripts/provision-ci-debug-keystore.mjs --cleanup-ci debug.keystore
+        run: node scripts/validate-firebase-config.mjs --cleanup-ci app/google-services.json
+
+      - name: Clean up CI-owned debug keystore
+        if: always()
+        run: node scripts/provision-ci-debug-keystore.mjs --cleanup-ci debug.keystore
 
       - name: Upload Android unit test & lint reports
         if: always()
