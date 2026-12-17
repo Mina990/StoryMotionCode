@@ -291,7 +291,7 @@ class StoryManifestV2Test {
                     "algorithmVersion": "sm-provenance-v1",
                     "sourceFingerprint": "$page1Fingerprint",
                     "approvedAt": "2026-11-29T15:00:00Z",
-                    "approvedBy": "PHA14vbeWyQHeUWPArrnNoDTBYq1"
+                    "approvedBy": "publisher-test-uid"
                   }
                 ]
               }

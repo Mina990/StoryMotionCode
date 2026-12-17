@@ -88,8 +88,8 @@ single publisher identity. Verify the current implementation and
 configuration rather than copying these values into new client-side
 code:
 
--   Publisher UID: `PHA14vbeWyQHeUWPArrnNoDTBYq1`
--   Publisher email: `dr.developer.90@gmail.com`
+-   Publisher UID: `<CONFIGURED_PUBLISHER_UID>`
+-   Publisher email: `<CONFIGURED_PUBLISHER_EMAIL>`
 
 Never introduce private credentials, service-account keys, signing keys,
 access tokens, or secrets into source control, logs, screenshots,

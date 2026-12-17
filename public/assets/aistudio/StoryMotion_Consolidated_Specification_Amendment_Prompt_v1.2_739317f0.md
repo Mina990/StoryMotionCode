@@ -41,8 +41,8 @@ Use these exact project identifiers as the known baseline. Verify them against t
 | Android namespace | `com.storymotion.app` |
 | Minimum SDK | API 26 |
 | Target SDK baseline in the reviewed project | API 36; re-check applicable Play policy before release |
-| Sole currently authorized publisher email | `dr.developer.90@gmail.com` |
-| Publisher Firebase Auth UID observed in the owner's tests | `PHA14vbeWyQHeUWPArrnNoDTBYq1` |
+| Sole currently authorized publisher email | `<CONFIGURED_PUBLISHER_EMAIL>` |
+| Publisher Firebase Auth UID observed in the owner's tests | `<CONFIGURED_PUBLISHER_UID>` |
 | Firebase CLI version observed during remediation | `15.37.0` |
 | Local Studio | Existing standalone/local `admin.html` / StoryMotion Studio; it is not an Android WebView feature or a public hosted admin service |
 
@@ -89,7 +89,7 @@ The local StoryMotion Studio successfully:
 - Checked the signed-in user's email and email-verification status.
 - Refreshed and inspected Firebase ID token claims using `getIdTokenResult(user, true)`.
 - Checked the `email` and `email_verified` claims.
-- Read `/admins/PHA14vbeWyQHeUWPArrnNoDTBYq1` in the intended named Firestore database and compared the stored email with the authorized publisher email.
+- Read `/admins/<CONFIGURED_PUBLISHER_UID>` in the intended named Firestore database and compared the stored email with the authorized publisher email.
 
 The original Firestore REST request using `GET /stories?pageSize=100` (the `listDocuments` path) returned `PERMISSION_DENIED: Missing or insufficient permissions` during the owner's test.
 
@@ -215,8 +215,8 @@ For every relevant change, explain: (1) the previous behavior/problem; (2) what 
 
 The project must retain a single-publisher model for the currently authorized publisher:
 
-- Firebase UID: `PHA14vbeWyQHeUWPArrnNoDTBYq1`
-- Email: `dr.developer.90@gmail.com`
+- Firebase UID: `<CONFIGURED_PUBLISHER_UID>`
+- Email: `<CONFIGURED_PUBLISHER_EMAIL>`
 - The email must be verified.
 
 Review the current implementations and select one authoritative authorization source, such as the fixed UID + verified email claim policy, or another explicitly justified trusted mechanism. Do not change mechanisms merely to make an error disappear.

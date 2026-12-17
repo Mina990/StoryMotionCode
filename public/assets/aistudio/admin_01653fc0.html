@@ -277,7 +277,7 @@
   </div>
   <div class="row">
     <span id="authStatus" class="badge">Firebase: غير متصل</span>
-    <span id="ghBadge" class="badge">GitHub: غير محفوظ</span>
+    <span id="ghBadge" class="badge">GitHub: بدون حفظ Token</span>
     <button type="button" class="tiny" onclick="openLivePreview()">📱 معاينة حية كالهاتف</button>
   </div>
 </div>
@@ -299,9 +299,8 @@
         <input type="text" id="ghOwner" placeholder="مثال: Mina990" />
         <label style="margin-top:8px;">اسم المستودع (Repository)</label>
         <input type="text" id="ghRepo" value="storymotion-cdn" />
-        <label style="margin-top:8px;">GitHub Personal Access Token</label>
-        <input type="password" id="ghToken" placeholder="github_pat_..." />
-        <button type="button" class="secondary" style="margin-top:8px;" onclick="saveGhSettings()">حفظ بيانات GitHub</button>
+        <p style="margin-top:8px;font-size:12px;color:var(--muted);">تم إيقاف تخزين GitHub Personal Access Token في المتصفح في هذا النموذج القديم. استخدم <code>/admin.html</code> للنشر الآمن.</p>
+        <button type="button" class="secondary" style="margin-top:8px;" onclick="saveGhSettings()">حفظ اسم المستودع</button>
       </div>
     </div>
   </div>
@@ -674,23 +673,21 @@
   window.saveGhSettings = () => {
     const owner = document.getElementById("ghOwner").value.trim();
     const repo = document.getElementById("ghRepo").value.trim();
-    const token = document.getElementById("ghToken").value.trim();
     localStorage.setItem("sm_gh_owner", owner);
     localStorage.setItem("sm_gh_repo", repo);
-    localStorage.setItem("sm_gh_token", token);
+    localStorage.removeItem("sm_gh_token");
     updateGhBadge();
-    showToast("تم حفظ بيانات GitHub بنجاح", "ok");
+    showToast("تم حفظ بيانات المستودع ومسح أي رمز قديم", "ok");
   };
 
   function updateGhBadge() {
     const owner = document.getElementById("ghOwner").value.trim();
-    const token = document.getElementById("ghToken").value.trim();
     const badge = document.getElementById("ghBadge");
-    if (owner && token) {
-      badge.textContent = `GitHub: ${owner}`;
+    if (owner) {
+      badge.textContent = `GitHub: ${owner} (للقراءة فقط)`;
       badge.classList.add("ok");
     } else {
-      badge.textContent = "GitHub: غير محفوظ";
+      badge.textContent = "GitHub: بدون حفظ Token";
       badge.classList.remove("ok");
     }
   }
@@ -1558,107 +1555,13 @@
     });
   }
 
-  async function uploadToGitHub(owner, repo, token, path, blob, message) {
-    const apiUrl = `https://api.github.com/repos/${owner}/${repo}/contents/${path}`;
-    const headers = { "Authorization": `Bearer ${token}`, "Accept": "application/vnd.github+json", "Content-Type": "application/json" };
-    let sha = undefined;
-    const check = await fetch(apiUrl, { headers });
-    if (check.ok) sha = (await check.json()).sha;
-
-    const content = await fileToBase64(blob);
-    const res = await fetch(apiUrl, { method: "PUT", headers, body: JSON.stringify({ message, content, sha }) });
-    if (!res.ok) throw new Error(`فشل رفع ${path}: ${await res.text()}`);
-    return `https://raw.githubusercontent.com/${owner}/${repo}/main/${path}`;
-  }
-
   window.publishStory = async () => {
     const btn = document.getElementById("btnPublish");
     try {
-      if (!auth || !auth.currentUser) throw new Error("يرجى تسجيل الدخول بحساب Google أولاً.");
-      const owner = document.getElementById("ghOwner").value.trim();
-      const repo = document.getElementById("ghRepo").value.trim();
-      const token = document.getElementById("ghToken").value.trim();
-      const slug = document.getElementById("storySlug").value.trim();
-      const title = document.getElementById("storyTitle").value.trim();
-      const category = document.getElementById("storyCategory").value;
-      const coverFile = document.getElementById("coverFile").files[0];
-      const audioFile = document.getElementById("audioFile").files[0];
-      const isEditingSameSlug = editState && editState.slug === slug;
-
-      if (!owner || !repo || !token) throw new Error("أكمل بيانات GitHub.");
-      if (!isEditingSameSlug && (!coverFile || !audioFile)) throw new Error("اختر صورة الغلاف والملف الصوتي.");
-
-      const boxes = [...document.querySelectorAll(".page-box")];
-      if (boxes.length === 0) throw new Error("أضف صفحة واحدة على الأقل.");
-
-      btn.disabled = true;
-      setProgress(10);
-      const basePath = `stories/${slug}`;
-
-      const coverUrl = coverFile
-        ? await uploadToGitHub(owner, repo, token, `${basePath}/cover.jpg`, coverFile, `Update cover for ${slug}`)
-        : editState.cover_url;
-      if (coverFile) log("✓ تم رفع الغلاف");
-      setProgress(25);
-
-      const audioUrl = audioFile
-        ? await uploadToGitHub(owner, repo, token, `${basePath}/audio.mp3`, audioFile, `Update audio for ${slug}`)
-        : editState.audio_url;
-      if (audioFile) log("✓ تم رفع الملف الصوتي الرئيسي");
-      setProgress(40);
-
-      const scriptObj = buildScriptObject();
-
-      for (let i = 0; i < boxes.length; i++) {
-        const img1 = boxes[i].querySelector(".p-img1").files[0];
-        if (img1) {
-          await uploadToGitHub(owner, repo, token, `${basePath}/page_${i + 1}.jpg`, img1, `Upload page ${i + 1}`);
-          log(`✓ تم رفع صورة الصفحة ${i + 1}`);
-        } else if (!isEditingSameSlug) {
-          throw new Error(`اختر الصورة الأساسية للصفحة ${i + 1}`);
-        }
-
-        const img2 = boxes[i].querySelector(".p-img2").files[0];
-        if (img2) {
-          await uploadToGitHub(owner, repo, token, `${basePath}/page_${i + 1}_b.jpg`, img2, `Upload page ${i + 1} secondary`);
-          log(`✓ تم رفع المشهد الثاني للصفحة ${i + 1}`);
-        }
-
-        const clipMeta = pageClipBlobs.get(i);
-        if (clipMeta && clipMeta.blob) {
-          const clipFilename = `page_${i + 1}_audio.${clipMeta.ext}`;
-          await uploadToGitHub(owner, repo, token, `${basePath}/${clipFilename}`, clipMeta.blob, `Upload audio clip for page ${i + 1}`);
-          log(`✓ تم رفع المقطع الصوتي للصفحة ${i + 1}`);
-        }
-        setProgress(40 + Math.round(((i + 1) / boxes.length) * 45));
-      }
-
-      const jsonBlob = new Blob([JSON.stringify(scriptObj, null, 2)], { type: "application/json" });
-      const jsonUrl = await uploadToGitHub(owner, repo, token, `${basePath}/story.json`, jsonBlob, `Update story.json for ${slug}`);
-      log("✓ تم تحديث ملف التزامن story.json");
-      setProgress(92);
-
-      const firestoreData = {
-        title, category,
-        cover_url: coverUrl,
-        audio_url: audioUrl,
-        json_url: jsonUrl,
-        page_count: boxes.length,
-        updated_at: serverTimestamp()
-      };
-      if (!isEditingSameSlug || !editState.created_at) {
-        firestoreData.created_at = serverTimestamp();
-      }
-
-      await setDoc(doc(collection(db, "stories"), slug), firestoreData, { merge: true });
-      setProgress(100);
-      log("🎉 تم الحفظ والنشر بنجاح!");
-      showToast("🎉 تم نشر القصة وتحديث التطبيق بنجاح!", "ok");
-      loadPublishedStories();
-      setTimeout(() => setProgress(0), 2000);
+      throw new Error("تم تعطيل النشر من هذا النموذج الأرشيفي لعدم دعمه تخزين الرموز بأمان. استخدم صفحة admin.html الحالية.");
     } catch (e) {
       setProgress(0);
-      log("❌ خطأ: " + e.message);
+      log("❌ تنبيه: " + e.message);
       showToast(e.message, "err");
     } finally {
       btn.disabled = false;
@@ -1666,9 +1569,9 @@
   };
 
   window.addEventListener("DOMContentLoaded", () => {
+    localStorage.removeItem("sm_gh_token");
     document.getElementById("ghOwner").value = localStorage.getItem("sm_gh_owner") || "";
     document.getElementById("ghRepo").value = localStorage.getItem("sm_gh_repo") || "storymotion-cdn";
-    document.getElementById("ghToken").value = localStorage.getItem("sm_gh_token") || "";
     updateGhBadge();
 
     // ربط النقر على أزرار المؤثرات الصوتية داخل كل الصفحات عبر Event Delegation

@@ -11,6 +11,7 @@ const SFX_ID_RE = /^[a-z0-9_\-]+$/;
 const SHA256_RE = /^[a-f0-9]{64}$/;
 const RELATIVE_SAFE_RE = /^(?!\/)(?!.*\.\.)[a-zA-Z0-9_\-/]+\.[a-zA-Z0-9]+$/;
 const AUDIO_EXT_RE = /\.(mp3|m4a|ogg|aac)$/i;
+const V1_CLIP_EXT_RE = /\.(mp3|m4a|ogg|aac|wav)$/i;
 const SFX_EXT_RE = /\.(mp3|ogg|wav|m4a)$/i;
 const IMAGE_EXT_RE = /\.(webp|png|jpg|jpeg)$/i;
 const SUPPORTED_ALGORITHM_VERSIONS = new Set(["sm-provenance-v1"]);
@@ -652,6 +653,132 @@ export function validateManifestV3(manifest, { durationToleranceMs = 1500 } = {}
   return errors;
 }
 
+export function validateLegacyStoryV1(manifest) {
+  const errors = [];
+  if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
+    return ["Legacy story.json must be a JSON object."];
+  }
+  if (
+    manifest.schemaVersion !== undefined &&
+    manifest.schemaVersion !== null &&
+    manifest.schemaVersion !== 1
+  ) {
+    return [
+      `Unsupported schemaVersion for legacy story.json (got ${manifest.schemaVersion}). Expected 1 or omitted.`,
+    ];
+  }
+  if (!Array.isArray(manifest.pages) || manifest.pages.length === 0) {
+    return ["Legacy story.json pages must be a non-empty array."];
+  }
+
+  let prevPageEnd = 0;
+  manifest.pages.forEach((page, idx) => {
+    if (!page || typeof page !== "object" || Array.isArray(page)) {
+      errors.push(`Legacy v1 page ${idx + 1} must be an object.`);
+      return;
+    }
+    const expectedNum = idx + 1;
+    if (page.page_number !== expectedNum) {
+      errors.push(`Legacy v1 page ${idx} must have sequential page_number ${expectedNum} (got ${page.page_number}).`);
+    }
+    if (!Number.isInteger(page.start_ms) || page.start_ms < 0) {
+      errors.push(`Legacy v1 page ${expectedNum}: start_ms must be >= 0.`);
+    }
+    if (!Number.isInteger(page.end_ms) || page.end_ms <= page.start_ms) {
+      errors.push(`Legacy v1 page ${expectedNum}: end_ms must be > start_ms.`);
+    }
+    if (idx > 0 && Number.isInteger(page.start_ms) && page.start_ms < prevPageEnd) {
+      errors.push(`Legacy v1 page ${expectedNum}: overlaps previous page (${page.start_ms} < ${prevPageEnd}).`);
+    }
+    if (Number.isInteger(page.end_ms)) {
+      prevPageEnd = page.end_ms;
+    }
+
+    if (
+      typeof page.primary_image !== "string" ||
+      page.primary_image.length > 128 ||
+      !RELATIVE_SAFE_RE.test(page.primary_image) ||
+      !IMAGE_EXT_RE.test(page.primary_image)
+    ) {
+      errors.push(`Legacy v1 page ${expectedNum}: primary_image must be a safe relative image path.`);
+    }
+
+    if (page.secondary_image !== undefined && page.secondary_image !== null) {
+      if (
+        typeof page.secondary_image !== "string" ||
+        page.secondary_image.length > 128 ||
+        !RELATIVE_SAFE_RE.test(page.secondary_image) ||
+        !IMAGE_EXT_RE.test(page.secondary_image)
+      ) {
+        errors.push(`Legacy v1 page ${expectedNum}: secondary_image must be a safe relative image path.`);
+      }
+    }
+
+    if (page.swap_at_ms !== undefined && page.swap_at_ms !== null) {
+      if (!page.secondary_image) {
+        errors.push(`Legacy v1 page ${expectedNum}: swap_at_ms requires secondary_image.`);
+      }
+      if (!Number.isInteger(page.swap_at_ms) || page.swap_at_ms < page.start_ms || page.swap_at_ms > page.end_ms) {
+        errors.push(`Legacy v1 page ${expectedNum}: swap_at_ms must lie within [start_ms, end_ms].`);
+      }
+    }
+
+    const clip = typeof page.audio_clip === "string" ? page.audio_clip.trim() : "";
+    if (!clip || clip.length > 128 || !RELATIVE_SAFE_RE.test(clip) || !V1_CLIP_EXT_RE.test(clip)) {
+      errors.push(`Legacy v1 page ${expectedNum}: audio_clip must be a safe relative audio path.`);
+    }
+
+    if (!Array.isArray(page.words) || page.words.length === 0) {
+      errors.push(`Legacy v1 page ${expectedNum}: words must be a non-empty array.`);
+    } else {
+      let prevWordEnd = Number.isInteger(page.start_ms) ? page.start_ms : 0;
+      page.words.forEach((w, wIdx) => {
+        if (!w || typeof w !== "object" || Array.isArray(w)) {
+          errors.push(`Legacy v1 page ${expectedNum} word ${wIdx}: must be an object.`);
+          return;
+        }
+        if (typeof w.text !== "string" || w.text.trim().length === 0 || w.text.length > 120) {
+          errors.push(`Legacy v1 page ${expectedNum} word ${wIdx}: invalid text.`);
+        }
+        if (!Number.isInteger(w.start_ms) || w.start_ms < 0 || !Number.isInteger(w.end_ms) || w.end_ms <= w.start_ms) {
+          errors.push(`Legacy v1 page ${expectedNum} word ${wIdx}: end_ms must be > start_ms and start_ms >= 0.`);
+        }
+        if (
+          Number.isInteger(page.start_ms) &&
+          Number.isInteger(page.end_ms) &&
+          (w.start_ms < page.start_ms || w.end_ms > page.end_ms)
+        ) {
+          errors.push(
+            `Legacy v1 page ${expectedNum} word ${wIdx}: timing [${w.start_ms}, ${w.end_ms}] outside page range [${page.start_ms}, ${page.end_ms}].`
+          );
+        }
+        if (Number.isInteger(w.start_ms) && w.start_ms < prevWordEnd) {
+          errors.push(`Legacy v1 page ${expectedNum} word ${wIdx}: overlaps previous word (${w.start_ms} < ${prevWordEnd}).`);
+        }
+        if (Number.isInteger(w.end_ms)) {
+          prevWordEnd = w.end_ms;
+        }
+
+        if (w.sfx !== undefined && w.sfx !== null) {
+          if (typeof w.sfx !== "string") {
+            errors.push(`Legacy v1 page ${expectedNum} word ${wIdx}: sfx must be a string or null.`);
+          } else {
+            const rawSfx = w.sfx.trim();
+            const isValidId = rawSfx.length > 0 && rawSfx.length <= 64 && SFX_ID_RE.test(rawSfx);
+            const isValidPath =
+              rawSfx.length > 0 && rawSfx.length <= 128 && RELATIVE_SAFE_RE.test(rawSfx) && SFX_EXT_RE.test(rawSfx);
+            if (rawSfx.length > 0 && !isValidId && !isValidPath) {
+              errors.push(`Legacy v1 page ${expectedNum} word ${wIdx}: invalid sfx reference '${rawSfx}'.`);
+            }
+          }
+        }
+      });
+    }
+  });
+
+  return errors;
+}
+
 export function validateManifest(manifest, opts = {}) {
   if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
     return ["Manifest must be a JSON object."];
@@ -665,10 +792,220 @@ export function validateManifest(manifest, opts = {}) {
   return [`Unsupported schemaVersion (got ${manifest.schemaVersion}). Supported manifest validator versions: 2, 3.`];
 }
 
+function sha256File(filePath) {
+  const hash = crypto.createHash("sha256");
+  hash.update(fs.readFileSync(filePath));
+  return hash.digest("hex");
+}
+
+function toAssetEntry(field) {
+  if (!field) return null;
+  if (typeof field === "string") return { path: field };
+  return { path: field.file, sha256: field.sha256, sizeBytes: field.sizeBytes };
+}
+
+function resolveContainedAsset(baseDir, relPath) {
+  if (typeof relPath !== "string" || !RELATIVE_SAFE_RE.test(relPath)) {
+    return { ok: false, reason: `Unsafe asset path: ${relPath}` };
+  }
+  const realBase = fs.realpathSync(baseDir);
+  const candidate = path.resolve(realBase, relPath);
+  if (!candidate.startsWith(realBase + path.sep)) {
+    return { ok: false, reason: `Path escapes bundle root: ${relPath}` };
+  }
+  if (!fs.existsSync(candidate)) {
+    return { ok: false, reason: `Missing referenced asset: ${relPath}` };
+  }
+  const realCandidate = fs.realpathSync(candidate);
+  if (!realCandidate.startsWith(realBase + path.sep)) {
+    return { ok: false, reason: `Symlink escapes bundle root: ${relPath}` };
+  }
+  const stat = fs.statSync(realCandidate);
+  if (!stat.isFile()) {
+    return { ok: false, reason: `Referenced asset is not a regular file: ${relPath}` };
+  }
+  return { ok: true, resolved: realCandidate, sizeBytes: stat.size };
+}
+
+function verifyVersionedBundleAssets(bundleDir, manifest, errors) {
+  const assets = [toAssetEntry(manifest.narration), toAssetEntry(manifest.cover)].filter(Boolean);
+  for (const page of manifest.pages || []) {
+    if (page?.primaryImage) assets.push(toAssetEntry(page.primaryImage));
+    if (page?.secondaryImage) assets.push(toAssetEntry(page.secondaryImage));
+    for (const word of page?.words || []) {
+      if (word?.sfx?.file) assets.push(toAssetEntry(word.sfx));
+    }
+  }
+  for (const evt of manifest.sfxEvents || []) {
+    if (evt?.file) assets.push(toAssetEntry(evt));
+  }
+
+  for (const asset of assets) {
+    if (!asset?.path) continue;
+    const check = resolveContainedAsset(bundleDir, asset.path);
+    if (!check.ok) {
+      errors.push(check.reason);
+      continue;
+    }
+    if (Number.isInteger(asset.sizeBytes) && check.sizeBytes !== asset.sizeBytes) {
+      errors.push(`Size mismatch for ${asset.path}: expected ${asset.sizeBytes}, actual ${check.sizeBytes}`);
+    }
+    if (typeof asset.sha256 === "string" && SHA256_RE.test(asset.sha256)) {
+      const actualHash = sha256File(check.resolved);
+      if (actualHash !== asset.sha256) {
+        errors.push(`SHA-256 mismatch for ${asset.path}: expected ${asset.sha256}, actual ${actualHash}`);
+      }
+    }
+  }
+}
+
+function verifyLegacyStoryAssets(storyDir, manifest, errors) {
+  const relPaths = [];
+  for (const page of manifest.pages || []) {
+    if (typeof page?.primary_image === "string") relPaths.push(page.primary_image);
+    if (typeof page?.secondary_image === "string") relPaths.push(page.secondary_image);
+    if (typeof page?.audio_clip === "string") relPaths.push(page.audio_clip.trim());
+    for (const word of page?.words || []) {
+      if (typeof word?.sfx === "string") {
+        const s = word.sfx.trim();
+        if (s && RELATIVE_SAFE_RE.test(s) && SFX_EXT_RE.test(s)) {
+          relPaths.push(s);
+        }
+      }
+    }
+  }
+  const seen = new Set();
+  for (const relPath of relPaths) {
+    if (!relPath || seen.has(relPath)) continue;
+    seen.add(relPath);
+    const check = resolveContainedAsset(storyDir, relPath);
+    if (!check.ok) {
+      errors.push(check.reason);
+    }
+  }
+}
+
+export function validateCdnRepository(repoRoot) {
+  const resolvedRoot = path.resolve(repoRoot || ".");
+  const storiesRoot = path.join(resolvedRoot, "stories");
+  const results = [];
+
+  if (!fs.existsSync(storiesRoot)) {
+    return { ok: true, checkedCount: 0, passedCount: 0, failedCount: 0, results };
+  }
+
+  const storyEntries = fs
+    .readdirSync(storiesRoot, { withFileTypes: true })
+    .filter((d) => d.isDirectory())
+    .sort((a, b) => a.name.localeCompare(b.name));
+
+  for (const storyEntry of storyEntries) {
+    const storyId = storyEntry.name;
+    const storyDir = path.join(storiesRoot, storyId);
+    let foundAnyBundle = false;
+
+    const legacyPath = path.join(storyDir, "story.json");
+    if (fs.existsSync(legacyPath)) {
+      foundAnyBundle = true;
+      const errs = [];
+      let parsed = null;
+      try {
+        parsed = JSON.parse(fs.readFileSync(legacyPath, "utf8"));
+      } catch (e) {
+        errs.push(`Invalid JSON in ${path.relative(resolvedRoot, legacyPath)}: ${e.message}`);
+      }
+      if (parsed !== null) {
+        errs.push(...validateLegacyStoryV1(parsed));
+        verifyLegacyStoryAssets(storyDir, parsed, errs);
+      }
+      results.push({
+        target: path.relative(resolvedRoot, legacyPath),
+        kind: "legacy-v1",
+        ok: errs.length === 0,
+        errors: errs,
+      });
+    }
+
+    const versionsDir = path.join(storyDir, "versions");
+    if (fs.existsSync(versionsDir) && fs.statSync(versionsDir).isDirectory()) {
+      const versionDirs = fs
+        .readdirSync(versionsDir, { withFileTypes: true })
+        .filter((d) => d.isDirectory())
+        .sort((a, b) => a.name.localeCompare(b.name));
+
+      for (const versionEntry of versionDirs) {
+        const bundleDir = path.join(versionsDir, versionEntry.name);
+        const manifestPath = path.join(bundleDir, "manifest.json");
+        const isVersionNamed = /^v\d+$/.test(versionEntry.name);
+        if (!isVersionNamed && !fs.existsSync(manifestPath)) continue;
+
+        foundAnyBundle = true;
+        const errs = [];
+        if (!fs.existsSync(manifestPath)) {
+          errs.push(`Missing manifest.json in ${path.relative(resolvedRoot, bundleDir)}`);
+        } else {
+          let parsed = null;
+          try {
+            parsed = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+          } catch (e) {
+            errs.push(`Invalid JSON in ${path.relative(resolvedRoot, manifestPath)}: ${e.message}`);
+          }
+          if (parsed !== null) {
+            errs.push(...validateManifest(parsed));
+            verifyVersionedBundleAssets(bundleDir, parsed, errs);
+          }
+        }
+        results.push({
+          target: path.relative(resolvedRoot, manifestPath),
+          kind: "versioned-manifest",
+          ok: errs.length === 0,
+          errors: errs,
+        });
+      }
+    }
+
+    if (!foundAnyBundle) {
+      results.push({
+        target: path.relative(resolvedRoot, storyDir),
+        kind: "story-dir",
+        ok: false,
+        errors: [`Story directory ${path.relative(resolvedRoot, storyDir)} contains neither story.json nor any versioned manifest.json.`],
+      });
+    }
+  }
+
+  const passedCount = results.filter((r) => r.ok).length;
+  const failedCount = results.length - passedCount;
+  return {
+    ok: failedCount === 0,
+    checkedCount: results.length,
+    passedCount,
+    failedCount,
+    results,
+  };
+}
+
 if (import.meta.url === `file://${process.argv[1]}`) {
-  const target = process.argv[2];
+  const args = process.argv.slice(2);
+  if (args[0] === "--validate-cdn-repo") {
+    const rootArg = args[1] || ".";
+    const summary = validateCdnRepository(rootArg);
+    for (const item of summary.results) {
+      if (item.ok) {
+        console.log(`PASSED (${item.kind}) ${item.target}`);
+      } else {
+        console.error(`FAILED (${item.kind}) ${item.target}:\n - ${item.errors.join("\n - ")}`);
+      }
+    }
+    console.log(
+      `CDN validation summary: checked=${summary.checkedCount}, passed=${summary.passedCount}, failed=${summary.failedCount}`
+    );
+    process.exit(summary.ok ? 0 : 1);
+  }
+
+  const target = args[0];
   if (!target) {
-    console.error("Usage: node validate-story-bundle.mjs <manifest.json>");
+    console.error("Usage: node validate-story-bundle.mjs <manifest.json> | --validate-cdn-repo [repo-root]");
     process.exit(2);
   }
   const raw = fs.readFileSync(path.resolve(target), "utf8");

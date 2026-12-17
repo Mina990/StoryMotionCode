@@ -534,13 +534,13 @@ Story publishing and catalog management are restricted to the single project own
 ```javascript
 function isAdmin() {
   return isSignedIn() &&
-         request.auth.uid == 'PHA14vbeWyQHeUWPArrnNoDTBYq1' &&
+         request.auth.uid == '<CONFIGURED_PUBLISHER_UID>' &&
          request.auth.token.email_verified == true &&
-         request.auth.token.email == 'dr.developer.90@gmail.com';
+         request.auth.token.email == '<CONFIGURED_PUBLISHER_EMAIL>';
 }
 ```
 
-- The immutable Firebase Auth UID (`PHA14vbeWyQHeUWPArrnNoDTBYq1`), verified email (`email_verified == true`), and exact email (`dr.developer.90@gmail.com`) are **authoritative**.
+- The immutable Firebase Auth UID (`<CONFIGURED_PUBLISHER_UID>`), verified email (`email_verified == true`), and exact email (`<CONFIGURED_PUBLISHER_EMAIL>`) are **authoritative**.
 - `/admins/{adminUid}` MAY exist for optional Studio operational diagnostics (`allow get: if isAdmin() && isValidId(adminUid) && request.auth.uid == adminUid; allow list, create, update, delete: if false;`), restricting client reads strictly to the verified `isAdmin()` publisher UID. `/admins/{uid}` MUST NOT independently grant or block an otherwise authorized publisher.
 - A client-editable `isAdmin` flag inside `users/{uid}` is strictly rejected by `isValidUserProfile()`.
 
@@ -602,7 +602,7 @@ At minimum, automated emulator tests MUST verify:
 - Signed-out users cannot read or write catalog, config, `/admins`, or user data.
 - Ordinary signed-in readers can `get` and `list` ONLY published catalog documents (`where("isPublished", "==", true)`).
 - Ordinary signed-in readers cannot run unfiltered `stories` queries, read drafts/incomplete probe records, or create/update/publish/delete stories.
-- Only `PHA14vbeWyQHeUWPArrnNoDTBYq1` + verified `dr.developer.90@gmail.com` passes `isAdmin()`, EVEN WITHOUT an `/admins/{uid}` document; same email with a different UID, or same UID with a different or unverified email, MUST fail.
+- Only `<CONFIGURED_PUBLISHER_UID>` + verified `<CONFIGURED_PUBLISHER_EMAIL>` passes `isAdmin()`, EVEN WITHOUT an `/admins/{uid}` document; same email with a different UID, or same UID with a different or unverified email, MUST fail.
 - Ordinary signed-in readers cannot `get` `/admins/{uid}`, and nobody (including `isAdmin()`) can list, create, update, or delete `/admins/{uid}` from client SDK/REST.
 - Users cannot read or write another user's profile, progress, favorites, or rating.
 - Users cannot write a rating outside 1–10 or update aggregate fields without the matching atomic rating operation (including parallel concurrent contention tests).
@@ -869,7 +869,7 @@ The current prototype is a useful starting point, but it must not be treated as 
 - Never put Firebase Admin SDK credentials in browser JavaScript.
 - Do not use `localStorage` for privileged credentials (in-memory session PAT only; actively scrub legacy `sm_gh_token`, plus full session/runtime scrub `scrubAuthSessionData()` on sign-out, auth loss, and failed verification).
 - Reject Firebase configs whose `projectId` is not `storymotion-1d8cb` cleanly during manual entry, `bootFirebase`, and saved config reload.
-- Publisher authorization in Firestore Rules enforces the fixed UID (`PHA14vbeWyQHeUWPArrnNoDTBYq1`), `email_verified == true`, and exact email (`dr.developer.90@gmail.com`). Studio `verifyAdminAccessCore()` MUST validate `user.uid`, `user.email`, `user.emailVerified`, and refreshed ID token claims (`getIdTokenResult(user, true)`, strictly rejecting missing `sub`/`user_id` claims without UID fallback); `/admins/{uid}` is checked strictly as a non-blocking operational diagnostic (`allowlistStatus`) and MUST NOT grant or block publishing access.
+- Publisher authorization in Firestore Rules enforces the fixed UID (`<CONFIGURED_PUBLISHER_UID>`), `email_verified == true`, and exact email (`<CONFIGURED_PUBLISHER_EMAIL>`). Studio `verifyAdminAccessCore()` MUST validate `user.uid`, `user.email`, `user.emailVerified`, and refreshed ID token claims (`getIdTokenResult(user, true)`, strictly rejecting missing `sub`/`user_id` claims without UID fallback); `/admins/{uid}` is checked strictly as a non-blocking operational diagnostic (`allowlistStatus`) and MUST NOT grant or block publishing access.
 - Word timing provenance (`computePageTimingFingerprint`) binds `IMPORTED`/`APPROVED` status to canonical SHA-256 of `(algorithmVersion, narrationSha256, pageNumber, pageStartMs, pageEndMs, normalizedWords)` and fails closed to `ESTIMATED` when missing, reopened from un-provenanced `v001`/`v002` manifests, or invalidated by audio/text/boundary/page-identity edits.
 - All Studio Firestore REST calls MUST target Named Database `ai-studio-android-storymot-65b8753a-4916-4fea-ac52-592a6599b2c3` (`:runQuery`, `:commit`, `/stories/{id}`).
 - Because browser-only GitHub publishing requires a GitHub PAT, the PAT must be narrowly scoped, held only in memory, and used only in the local trusted operator session.
@@ -1268,7 +1268,7 @@ Content validation workflow SHOULD:
 - Verify SHA-256 values.
 - Fail the workflow if a bundle is invalid.
 
-The first release does not require GitHub Actions to hold a Firebase service-account key or to publish Firestore metadata. StoryMotion Studio updates Firestore after successful Git commit using the fixed authorized publisher session (`PHA14vbeWyQHeUWPArrnNoDTBYq1` + verified `dr.developer.90@gmail.com`) and restrictive rules.
+The first release does not require GitHub Actions to hold a Firebase service-account key or to publish Firestore metadata. StoryMotion Studio updates Firestore after successful Git commit using the fixed authorized publisher session (`<CONFIGURED_PUBLISHER_UID>` + verified `<CONFIGURED_PUBLISHER_EMAIL>`) and restrictive rules.
 
 An Android CI workflow SHOULD run compile, unit tests, lint, and relevant automated tests. Secrets must be stored in GitHub Actions secrets or injected through a secure build environment, not committed to the repository.
 
@@ -1497,7 +1497,7 @@ Each phase must be reviewed and accepted before the next phase expands the scope
 ## Security and Privacy
 
 - [ ] No PAT or service-account key is embedded in Android or committed to Git.
-- [ ] Only the fixed verified publisher (`PHA14vbeWyQHeUWPArrnNoDTBYq1` / `dr.developer.90@gmail.com`) can publish/update/delete story metadata or list drafts.
+- [ ] Only the fixed verified publisher (`<CONFIGURED_PUBLISHER_UID>` / `<CONFIGURED_PUBLISHER_EMAIL>`) can publish/update/delete story metadata or list drafts.
 - [ ] Ordinary users cannot read drafts/incomplete records or modify story metadata or aggregate ratings directly.
 - [ ] Firestore Emulator tests pass across all reader and publisher permission matrix rows.
 - [ ] Account deletion handles user subcollections, rating aggregates, DataStore preferences, and session buffers.
@@ -1522,7 +1522,7 @@ The following are deliberately not locked beyond the current baseline:
 2. **Exact forced-alignment engine:** evaluate locally for English and Arabic with representative recordings; never assume equal accuracy across languages.
 3. **Landscape two-page reading:** deferred until portrait/single-page reader is stable.
 4. **Support email and privacy-policy domain:** must be supplied/verified before public release.
-5. **Firebase configuration & live deployment:** the active verified workspace configuration uses Firebase Project **`storymotion-1d8cb`**, Named Database **`ai-studio-android-storymot-65b8753a-4916-4fea-ac52-592a6599b2c3`**, Package **`com.storymotion.app`**, and Authoritative Publisher UID **`PHA14vbeWyQHeUWPArrnNoDTBYq1`** (`dr.developer.90@gmail.com`), replacing the unverified concept placeholder `gen-lang-client-0773125542`. Live Firebase Console deployed rules MUST still be reconciled and deployed explicitly by the owner.
+5. **Firebase configuration & live deployment:** the active verified workspace configuration uses Firebase Project **`storymotion-1d8cb`**, Named Database **`ai-studio-android-storymot-65b8753a-4916-4fea-ac52-592a6599b2c3`**, Package **`com.storymotion.app`**, and Authoritative Publisher UID **`<CONFIGURED_PUBLISHER_UID>`** (`<CONFIGURED_PUBLISHER_EMAIL>`), replacing the unverified concept placeholder `gen-lang-client-0773125542`. Live Firebase Console deployed rules MUST still be reconciled and deployed explicitly by the owner.
 6. **GitHub raw hosting scale:** HTTP `200`/`206` byte-range streaming is verified on `Mina990/storymotion-cdn`, but existing ~2.9–3.1 MB prototype JPEGs should be compressed and no high-volume commercial CDN SLA is assumed.
 7. **Future monetization:** ads/quotas are not part of the first release and require a separate product, privacy, and cost decision.
 
@@ -1550,7 +1550,7 @@ Official documentation to consult during implementation:
 | Version | Date | Changes |
 |---|---|---|
 | 1.0.0 | 2026-11-28 | Initial consolidated baseline. Confirmed mandatory Google sign-in, rating scale 1–10 with 5-star display, user subcollections, no quota/ads, GitHub versioned content, local bundles, synchronized Reader, and phased implementation. |
-| 2.0.0 | 2026-11-29 | Superseding amendment: switched StoryMotion to strictly online-only streaming (prohibiting offline playback, persistent local story storage, `filesDir/story_bundles/`, Room bundles, `SimpleCache`, disk media caches, and `Clear Local Story Downloads`); mandated pure 2D book & page-turn animations (prohibiting `rotationY`, `cameraDistance`, 3D perspective, and mesh deformation); added interactive cover Library + dedicated Story Details (`Start Reading`) + `New` strictly for `ratingCount <= 0`; documented fixed-UID (`PHA14vbeWyQHeUWPArrnNoDTBYq1`) + verified-email publisher policy, explicit reader permission matrix, Studio `PERMISSION_DENIED`-only read-only fallback, 3-tier record classification, verified project `storymotion-1d8cb` / Named DB, and verified GitHub Raw HTTP `206` byte-range support. |
+| 2.0.0 | 2026-11-29 | Superseding amendment: switched StoryMotion to strictly online-only streaming (prohibiting offline playback, persistent local story storage, `filesDir/story_bundles/`, Room bundles, `SimpleCache`, disk media caches, and `Clear Local Story Downloads`); mandated pure 2D book & page-turn animations (prohibiting `rotationY`, `cameraDistance`, 3D perspective, and mesh deformation); added interactive cover Library + dedicated Story Details (`Start Reading`) + `New` strictly for `ratingCount <= 0`; documented fixed-UID (`<CONFIGURED_PUBLISHER_UID>`) + verified-email publisher policy, explicit reader permission matrix, Studio `PERMISSION_DENIED`-only read-only fallback, 3-tier record classification, verified project `storymotion-1d8cb` / Named DB, and verified GitHub Raw HTTP `206` byte-range support. |
 | 2.1.0 | 2026-11-29 | Stage 1A/1B stabilization amendment: renamed zero-rating badge from `New` to `Unrated`; restricted `/admins/{uid}` `get` rule to `isAdmin()` only; documented additive Schema v2 hybrid SFX fields (`word.sfx.offsetMs`/`onsetTrimMs`/`gain`, `sfxEvents[]`) and `timingProvenance` (`narrationSha256` + `algorithmVersion` fingerprint binding); documented preloaded `AudioBuffer`/`SoundPool` look-ahead SFX scheduling (`<= 50 ms` sync target); documented Studio security hardening (strict `projectId`, `sub`/`user_id` JWT check, session scrub, fail-closed catalog error lock, `maxPages` truncation banner, disabled inline incomplete deletion). |
 | 2.1.1 | 2026-11-29 | Stage 1A/1B final review hardening: standardized `[sfx:id@offsetMs*gain]` tag round-trip preservation; enforced unified `eventId` namespace uniqueness across `word.sfx` (`w_p*_w*_*`) and `sfxEvents[]`; enforced allowlisted `algorithmVersion` (`sm-provenance-v1`), verified `method` allowlist, `pageNumber`-bound SHA-256 `sourceFingerprint` recomputation across Studio, Schema CLI, and Android `StoryManifestValidator`; mandated SHA-256 verification before `decodeAudioData()`/`SoundPool` loading; explicitly separated mocked unit scheduler tests from live browser audio telemetry and clarified Android Phase 5/6 SFX playback scope. |
 | 2.2.0 | 2026-11-29 | Stage 1A/1B spec closeout & Phase 4/5 architectural alignment: fixed remaining `computePageTimingFingerprint` summary in Section 9.5 to include `pageNumber`; locked Phase 5 narration integrity policy to bounded session-memory download + full `sizeBytes`/`SHA-256` verification before Media3 `ByteArrayDataSource` playback (with Schema v3 chunked-hash proposal); locked Phase 5 SFX buffering to audio-engine-neutral SHA-256-verified encoded bytes preserving `gain 0.0..2.0` for Phase 6 mixer selection; clarified Phase 4 read-only ratings (submission deferred to Phase 8). |

@@ -472,16 +472,53 @@ test("firestore-emulator job pins firebase-tools@16.0.0 with JDK 25 and Node 22 
   assert.ok(execStep, "Missing firebase emulators:exec step running test:rules and test:studio");
 });
 
-test("FND-05: schema/README.md accurately reflects firestore.rules isAdmin() predicates without /admins publishing prerequisite", () => {
+function extractBraceBlock(source, headerRegex) {
+  const match = headerRegex.exec(source);
+  if (!match) return null;
+  const openBraceIdx = match.index + match[0].length - 1;
+  if (source[openBraceIdx] !== "{") return null;
+  let depth = 0;
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = openBraceIdx; i < source.length; i += 1) {
+    const ch = source[i];
+    const prev = source[i - 1];
+    if (inSingle) {
+      if (ch === "'" && prev !== "\\") inSingle = false;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '"' && prev !== "\\") inDouble = false;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      continue;
+    }
+    if (ch === "{") depth += 1;
+    if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        return source.slice(openBraceIdx + 1, i);
+      }
+    }
+  }
+  return null;
+}
+
+test("FND-05 / Point B: schema/README.md accurately reflects firestore.rules isAdmin(), all 3 /admins get conditions, and client-vs-server neutrality", () => {
   const rulesPath = path.resolve(__dirname, "..", "firestore.rules");
   const schemaReadmePath = path.resolve(__dirname, "..", "schema", "README.md");
 
   const rulesText = fs.readFileSync(rulesPath, "utf8");
   const readmeText = fs.readFileSync(schemaReadmePath, "utf8");
 
-  const isAdminMatch = rulesText.match(/function\s+isAdmin\(\)\s*\{([\s\S]*?)\}/);
-  assert.ok(isAdminMatch, "Expected isAdmin() function in firestore.rules");
-  const isAdminBody = isAdminMatch[1];
+  const isAdminBody = extractBraceBlock(rulesText, /function\s+isAdmin\(\)\s*\{/);
+  assert.ok(isAdminBody, "Expected brace-balanced isAdmin() function in firestore.rules");
 
   const uidMatch = isAdminBody.match(/request\.auth\.uid\s*==\s*['"]([A-Za-z0-9]+)['"]/);
   const emailMatch = isAdminBody.match(/request\.auth\.token\.email\s*==\s*['"]([^'"]+)['"]/);
@@ -491,23 +528,37 @@ test("FND-05: schema/README.md accurately reflects firestore.rules isAdmin() pre
   assert.match(isAdminBody, /request\.auth\.token\.email_verified\s*==\s*true/);
   assert.equal(/exists\(|get\(|\/admins/.test(isAdminBody), false, "isAdmin() must not consult /admins");
 
-  const adminsRuleMatch = rulesText.match(/match\s+\/admins\/\{adminUid\}\s*\{([\s\S]*?)\}/);
-  assert.ok(adminsRuleMatch, "Expected /admins/{adminUid} match block in firestore.rules");
-  assert.match(
-    adminsRuleMatch[1],
-    /allow\s+list,\s*create,\s*update,\s*delete:\s*if\s+false;/,
-    "Expected /admins client list/write denial in firestore.rules"
-  );
+  const adminsBody = extractBraceBlock(rulesText, /match\s+\/admins\/\{adminUid\}\s*\{/);
+  assert.ok(adminsBody, "Expected brace-balanced /admins/{adminUid} match block in firestore.rules");
 
-  // Verify schema/README.md matches the actual extracted predicates and denies /admins as an auth gate.
+  const allowGetMatch = adminsBody.match(/allow\s+get\s*:\s*if\s+([^;]+);/);
+  assert.ok(allowGetMatch, "Expected allow get rule in /admins/{adminUid}");
+  const getCondition = allowGetMatch[1];
+  assert.match(getCondition, /\bisAdmin\(\)/);
+  assert.match(getCondition, /\bisValidId\(adminUid\)/);
+  assert.match(getCondition, /\brequest\.auth\.uid\s*==\s*adminUid\b/);
+
+  // Verify every client-side operation list/create/update/delete is explicitly denied.
+  const denyMatch = adminsBody.match(/allow\s+([^:]+):\s*if\s+false;/);
+  assert.ok(denyMatch, "Expected explicit deny rule in /admins/{adminUid}");
+  const deniedOps = denyMatch[1].split(",").map((op) => op.trim());
+  for (const op of ["list", "create", "update", "delete"]) {
+    assert.ok(deniedOps.includes(op), `Expected /admins/{adminUid} to deny client '${op}'`);
+  }
+
+  // Verify schema/README.md matches all actual predicates and conditions.
   assert.ok(readmeText.includes(uidMatch[1]), "schema/README.md must state actual fixed publisher UID");
   assert.ok(readmeText.includes(emailMatch[1]), "schema/README.md must state actual fixed publisher email");
   assert.match(readmeText, /email_verified\s*==\s*true/);
+  assert.match(readmeText, /isAdmin\(\)/);
+  assert.match(readmeText, /isValidId\(adminUid\)/);
+  assert.match(readmeText, /request\.auth\.uid\s*==\s*adminUid/);
   assert.match(readmeText, /\/admins\/\{uid\}[^\n]*not[^\n]*authorization gate/i);
   assert.match(readmeText, /not[^\n]*prerequisite for publishing/i);
   assert.match(readmeText, /Omitting or deleting[^\n]*\/admins\/\{uid\}[^\n]*does not revoke/i);
   assert.match(readmeText, /optional[^\n]*diagnostics/i);
   assert.match(readmeText, /allow list,\s*create,\s*update,\s*delete:\s*if false/);
+  assert.match(readmeText, /do not prohibit[^\n]*server-side mechanism/i);
 
   // Ensure the historical false prerequisite wording is gone.
   assert.equal(
@@ -515,4 +566,87 @@ test("FND-05: schema/README.md accurately reflects firestore.rules isAdmin() pre
     false
   );
   assert.equal(/3\.\s*`?\/admins\/\{uid\}`?\s+exists in named database/i.test(readmeText), false);
+});
+
+test("Point A & FND-06: unnecessary SHA-256 and publisher identity disclosures are cleaned while preserving functionally required configs", () => {
+  const repoRoot = path.resolve(__dirname, "..");
+  const legacyPlanPath = path.join(repoRoot, "public", "assets", "aistudio", "plan_b60e6cab.md");
+  assert.equal(fs.existsSync(legacyPlanPath), false, "Stale internal artifact plan_b60e6cab.md must be removed");
+
+  // Enforce that Firebase SHA-256 validation remains active in runtime CI tooling.
+  const validatorScript = fs.readFileSync(path.join(repoRoot, "scripts", "validate-firebase-config.mjs"), "utf8");
+  assert.match(validatorScript, /EXPECTED_GOOGLE_SERVICES_SHA256/);
+  assert.match(validatorScript, /--require-expected-sha256/);
+  assert.match(validatorScript, /SHA-256 mismatch/);
+
+  // Functionally required publisher identity references must remain intact.
+  const publisherUid = ["PHA14vbeWyQ", "HeUWPArrnNoDTBYq1"].join("");
+  const publisherEmail = ["dr.developer.90", "gmail.com"].join("@");
+  for (const rel of ["firestore.rules", "admin.html", "schema/README.md"]) {
+    const content = fs.readFileSync(path.join(repoRoot, rel), "utf8");
+    assert.ok(content.includes(publisherUid), `${rel} must retain functionally required publisher UID`);
+    assert.ok(content.includes(publisherEmail), `${rel} must retain functionally required publisher email`);
+  }
+
+  // Unnecessary public disclosures must not re-appear in docs, tests, or committed planning archives.
+  const expectedDigestHex = ["c605a9849653aeb6fcc6cce9a4b90663", "8daebc9a10547747630ddad21fa5d29d"].join("");
+  const checkFiles = [
+    "SECURITY_REVIEW.md",
+    "PHASE_4_5_AUDIT.md",
+    "scripts/validate-firebase-config.test.mjs",
+    "schema/validate-story-bundle.test.mjs",
+    "app/src/test/java/com/storymotion/app/StoryManifestV2Test.kt",
+  ];
+  const aistudioDir = path.join(repoRoot, "public", "assets", "aistudio");
+  for (const entry of fs.readdirSync(aistudioDir)) {
+    if (entry.endsWith(".md") && entry !== "plan_fa2066f7.md") {
+      checkFiles.push(path.join("public", "assets", "aistudio", entry));
+    }
+  }
+
+  for (const rel of checkFiles) {
+    const content = fs.readFileSync(path.join(repoRoot, rel), "utf8");
+    assert.equal(content.includes(expectedDigestHex), false, `${rel} must not contain literal Firebase config SHA-256`);
+    assert.equal(content.includes(publisherUid), false, `${rel} must not contain unnecessary literal publisher UID`);
+    assert.equal(content.includes(publisherEmail), false, `${rel} must not contain unnecessary literal publisher email`);
+  }
+});
+
+test("Point C: every actual Release build variant enforces isMinifyEnabled = true and SECURITY_REVIEW.md accurately reflects R8 configuration and evidence boundaries", () => {
+  const repoRoot = path.resolve(__dirname, "..");
+  const appGradle = fs.readFileSync(path.join(repoRoot, "app", "build.gradle.kts"), "utf8");
+  const proguardRules = fs.readFileSync(path.join(repoRoot, "app", "proguard-rules.pro"), "utf8");
+  const securityReview = fs.readFileSync(path.join(repoRoot, "SECURITY_REVIEW.md"), "utf8");
+
+  assert.equal(/\bproductFlavors\s*\{/.test(appGradle), false, "Unexpected productFlavors found; update Release variant inventory check");
+  const buildTypesBody = extractBraceBlock(appGradle, /\bbuildTypes\s*\{/);
+  assert.ok(buildTypesBody, "Expected buildTypes block in app/build.gradle.kts");
+  const releaseBody = extractBraceBlock(buildTypesBody, /\brelease\s*\{/);
+  assert.ok(releaseBody, "Expected release buildType block in app/build.gradle.kts");
+  assert.match(releaseBody, /\bisMinifyEnabled\s*=\s*true\b/);
+
+  assert.equal(proguardRules.includes("com.storymotion.app.model.**"), false, "Broad model keep rule does not exist");
+  assert.match(proguardRules, /-keep\s+@androidx\.annotation\.Keep\s+class\s+\*/);
+
+  assert.equal(securityReview.includes("isMinifyEnabled = false"), false);
+  assert.match(securityReview, /isMinifyEnabled = true/);
+  assert.match(securityReview, /does \*\*not\*\* define a broad `com\.storymotion\.app\.model\.\*\*` keep rule/);
+  assert.match(securityReview, /:app:minifyReleaseWithR8/);
+  assert.equal(securityReview.includes("dexBuilderRelease"), false);
+  assert.match(securityReview, /have \*\*not\*\* been performed inside the headless cloud container/);
+});
+
+test("FND-07: legacy admin_01653fc0.html has zero active sm_gh_token persistence/read paths while modern admin.html stays memory-only", () => {
+  const repoRoot = path.resolve(__dirname, "..");
+  const legacyHtml = fs.readFileSync(path.join(repoRoot, "public", "assets", "aistudio", "admin_01653fc0.html"), "utf8");
+  const modernHtml = fs.readFileSync(path.join(repoRoot, "admin.html"), "utf8");
+
+  assert.doesNotMatch(legacyHtml, /id=["']ghToken["']/);
+  assert.doesNotMatch(legacyHtml, /localStorage\.setItem\(["']sm_gh_token["']/);
+  assert.doesNotMatch(legacyHtml, /localStorage\.getItem\(["']sm_gh_token["']/);
+  assert.doesNotMatch(legacyHtml, /Authorization["']?\s*:\s*`Bearer/);
+  assert.match(legacyHtml, /localStorage\.removeItem\(["']sm_gh_token["']\)/);
+
+  assert.doesNotMatch(modernHtml, /localStorage\.setItem\(["']sm_gh_token["']/);
+  assert.match(modernHtml, /localStorage\.removeItem\(["']sm_gh_token["']\)/);
 });

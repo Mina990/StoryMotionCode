@@ -153,7 +153,7 @@ test("decodeStrictCanonicalBase64 accepts canonical padded Base64 and rejects wh
 });
 
 test("validateExpectedSha256Format enforces strict 64-hex input without trimming", () => {
-  const validLower = "c605a9849653aeb6fcc6cce9a4b906638daebc9a10547747630ddad21fa5d29d";
+  const validLower = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
   const validUpper = validLower.toUpperCase();
   assert.equal(validateExpectedSha256Format(validLower), validLower);
   assert.equal(validateExpectedSha256Format(validUpper), validLower);

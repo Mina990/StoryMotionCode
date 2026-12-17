@@ -44,8 +44,8 @@ Firebase project:
 
 The sole authorized publisher is:
 
-- UID: `PHA14vbeWyQHeUWPArrnNoDTBYq1`
-- Email: `dr.developer.90@gmail.com`
+- UID: `<CONFIGURED_PUBLISHER_UID>`
+- Email: `<CONFIGURED_PUBLISHER_EMAIL>`
 - `email_verified` must be `true`.
 
 The fixed UID, verified email and verified token claims are the authoritative authorization conditions.

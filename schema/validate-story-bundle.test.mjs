@@ -1,11 +1,16 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import {
   validateManifestV2,
   validateManifestV3,
+  validateLegacyStoryV1,
   validateManifest,
+  validateCdnRepository,
   computePageTimingFingerprint,
 } from "./validate-story-bundle.mjs";
 
@@ -118,7 +123,7 @@ test("accepts optional hybrid SFX fields (offsetMs, onsetTrimMs, gain, sfxEvents
         words: p.words,
       }),
       approvedAt: "2026-11-29T15:00:00Z",
-      approvedBy: "PHA14vbeWyQHeUWPArrnNoDTBYq1",
+      approvedBy: "publisher-test-uid",
     })),
   };
   const errors = validateManifestV2(manifest);
@@ -232,4 +237,213 @@ test("story-manifest-v3.schema.json is completely self-contained with zero remot
   assert.ok(parsed.properties.cover.required.includes("role"));
   assert.ok(parsed.definitions.imageAssetDescriptor.required.includes("role"));
   assert.ok(parsed.properties.sfxEvents.items.required.includes("role"));
+});
+
+test("FND-08: validateLegacyStoryV1 accepts valid Schema v1 (with null optional fields) and rejects malformed/unsupported v1", () => {
+  const validLegacy = {
+    pages: [
+      {
+        page_number: 1,
+        start_ms: 0,
+        end_ms: 2500,
+        audio_clip: "page_1_audio.wav",
+        primary_image: "page_1.jpg",
+        secondary_image: null,
+        swap_at_ms: null,
+        words: [
+          { text: "The", start_ms: 0, end_ms: 500, sfx: null },
+          { text: "wind", start_ms: 500, end_ms: 1200, sfx: "wind" },
+        ],
+      },
+    ],
+  };
+  assert.deepEqual(validateLegacyStoryV1(validLegacy), []);
+  assert.deepEqual(validateLegacyStoryV1({ schemaVersion: 1, ...validLegacy }), []);
+
+  const unsupported = { schemaVersion: 99, ...validLegacy };
+  assert.match(validateLegacyStoryV1(unsupported)[0], /Unsupported schemaVersion/);
+
+  const malformed = structuredClone(validLegacy);
+  malformed.pages[0].audio_clip = "../escape.wav";
+  malformed.pages[0].words[1].end_ms = 9999;
+  const errs = validateLegacyStoryV1(malformed);
+  assert.ok(errs.some((e) => e.includes("audio_clip")));
+  assert.ok(errs.some((e) => e.includes("outside page range")));
+});
+
+function writeSizedHashedFile(filePath, content) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const buf = Buffer.isBuffer(content) ? content : Buffer.from(content, "utf8");
+  fs.writeFileSync(filePath, buf);
+  return {
+    fileSize: buf.length,
+    sha256: crypto.createHash("sha256").update(buf).digest("hex"),
+  };
+}
+
+function createSyntheticV3Bundle(repoRoot, storyId, versionDir) {
+  const bundleDir = path.join(repoRoot, "stories", storyId, "versions", versionDir);
+  const coverMeta = writeSizedHashedFile(path.join(bundleDir, "cover.webp"), "synthetic-cover-webp");
+  const narMeta = writeSizedHashedFile(path.join(bundleDir, "narration.mp3"), "synthetic-narration-mp3");
+  const imgMeta = writeSizedHashedFile(path.join(bundleDir, "images", "page_001_a.webp"), "synthetic-page1-webp");
+  const sfxMeta = writeSizedHashedFile(path.join(bundleDir, "sfx", "chime.mp3"), "synthetic-sfx-mp3");
+
+  const manifest = {
+    schemaVersion: 3,
+    storyId,
+    version: 1,
+    title: "Synthetic V3 Bundle",
+    language: "en",
+    totalDurationMs: 2000,
+    narration: {
+      file: "narration.mp3",
+      sha256: narMeta.sha256,
+      sizeBytes: narMeta.fileSize,
+      mimeType: "audio/mpeg",
+      role: "narration",
+    },
+    cover: {
+      file: "cover.webp",
+      sha256: coverMeta.sha256,
+      sizeBytes: coverMeta.fileSize,
+      mimeType: "image/webp",
+      role: "cover",
+      width: 512,
+      height: 512,
+    },
+    pages: [
+      {
+        pageNumber: 1,
+        startTimeMs: 0,
+        endTimeMs: 2000,
+        primaryImage: {
+          file: "images/page_001_a.webp",
+          sha256: imgMeta.sha256,
+          sizeBytes: imgMeta.fileSize,
+          mimeType: "image/webp",
+          role: "page_primary_image",
+        },
+        words: [
+          {
+            text: "Hello",
+            startMs: 0,
+            endMs: 900,
+            sfx: {
+              id: "chime",
+              file: "sfx/chime.mp3",
+              sha256: sfxMeta.sha256,
+              sizeBytes: sfxMeta.fileSize,
+              mimeType: "audio/mpeg",
+              role: "sfx",
+            },
+          },
+          { text: "world", startMs: 900, endMs: 1800 },
+        ],
+      },
+    ],
+  };
+
+  fs.writeFileSync(path.join(bundleDir, "manifest.json"), JSON.stringify(manifest, null, 2));
+  return { bundleDir, manifest };
+}
+
+test("FND-08: validateCdnRepository and CLI cover valid v3, valid legacy v1, incomplete manifest, hash mismatch, and unsupported schemaVersion", () => {
+  const scriptPath = path.resolve("schema/validate-story-bundle.mjs");
+
+  // Scenario 1 + 2: Valid supported-schema (v3) story + valid legacy (v1) story in isolated temp CDN copy
+  const passRoot = fs.mkdtempSync(path.join(os.tmpdir(), "sm-cdn-pass-"));
+  try {
+    createSyntheticV3Bundle(passRoot, "supported_story", "v001");
+
+    const legacyDir = path.join(passRoot, "stories", "legacy_story");
+    writeSizedHashedFile(path.join(legacyDir, "page_1.jpg"), "legacy-page-1-jpg");
+    writeSizedHashedFile(path.join(legacyDir, "page_1_audio.wav"), "legacy-page-1-wav");
+    fs.writeFileSync(
+      path.join(legacyDir, "story.json"),
+      JSON.stringify({
+        pages: [
+          {
+            page_number: 1,
+            start_ms: 0,
+            end_ms: 1500,
+            audio_clip: "page_1_audio.wav",
+            primary_image: "page_1.jpg",
+            secondary_image: null,
+            swap_at_ms: null,
+            words: [{ text: "Once", start_ms: 0, end_ms: 700, sfx: "wind" }],
+          },
+        ],
+      })
+    );
+
+    const res = validateCdnRepository(passRoot);
+    assert.equal(res.ok, true, `Expected valid bundles to pass: ${JSON.stringify(res.results)}`);
+    assert.equal(res.checkedCount, 2);
+
+    const cliPass = spawnSync(process.execPath, [scriptPath, "--validate-cdn-repo", passRoot], { encoding: "utf8" });
+    assert.equal(cliPass.status, 0, cliPass.stderr);
+    assert.match(cliPass.stdout, /PASSED \(legacy-v1\)/);
+    assert.match(cliPass.stdout, /PASSED \(versioned-manifest\)/);
+  } finally {
+    fs.rmSync(passRoot, { recursive: true, force: true });
+  }
+
+  // Scenario 3: Incomplete manifest (missing required fields and missing asset file)
+  const incompleteRoot = fs.mkdtempSync(path.join(os.tmpdir(), "sm-cdn-incomplete-"));
+  try {
+    const { bundleDir, manifest } = createSyntheticV3Bundle(incompleteRoot, "broken_incomplete", "v001");
+    delete manifest.narration.role;
+    fs.unlinkSync(path.join(bundleDir, "images", "page_001_a.webp"));
+    fs.writeFileSync(path.join(bundleDir, "manifest.json"), JSON.stringify(manifest));
+
+    const cliFail = spawnSync(process.execPath, [scriptPath, "--validate-cdn-repo", incompleteRoot], { encoding: "utf8" });
+    assert.equal(cliFail.status, 1);
+    assert.match(cliFail.stderr, /narration\.role/);
+    assert.match(cliFail.stderr, /Missing referenced asset: images\/page_001_a\.webp/);
+  } finally {
+    fs.rmSync(incompleteRoot, { recursive: true, force: true });
+  }
+
+  // Scenario 4: Hash mismatch
+  const hashRoot = fs.mkdtempSync(path.join(os.tmpdir(), "sm-cdn-hash-"));
+  try {
+    const { bundleDir, manifest } = createSyntheticV3Bundle(hashRoot, "tampered_hash", "v001");
+    manifest.cover.sha256 = "f".repeat(64);
+    fs.writeFileSync(path.join(bundleDir, "manifest.json"), JSON.stringify(manifest));
+
+    const cliFail = spawnSync(process.execPath, [scriptPath, "--validate-cdn-repo", hashRoot], { encoding: "utf8" });
+    assert.equal(cliFail.status, 1);
+    assert.match(cliFail.stderr, /SHA-256 mismatch for cover\.webp/);
+  } finally {
+    fs.rmSync(hashRoot, { recursive: true, force: true });
+  }
+
+  // Scenario 5: Unsupported schema version
+  const unsupportedRoot = fs.mkdtempSync(path.join(os.tmpdir(), "sm-cdn-unsupported-"));
+  try {
+    const { bundleDir, manifest } = createSyntheticV3Bundle(unsupportedRoot, "future_schema", "v001");
+    manifest.schemaVersion = 99;
+    fs.writeFileSync(path.join(bundleDir, "manifest.json"), JSON.stringify(manifest));
+
+    const cliFail = spawnSync(process.execPath, [scriptPath, "--validate-cdn-repo", unsupportedRoot], { encoding: "utf8" });
+    assert.equal(cliFail.status, 1);
+    assert.match(cliFail.stderr, /Unsupported schemaVersion \(got 99\)/);
+  } finally {
+    fs.rmSync(unsupportedRoot, { recursive: true, force: true });
+  }
+});
+
+test("FND-08: schema/github-validate-stories.yml enforces least-privilege permissions, triggers, and canonical validator", () => {
+  const workflowText = fs.readFileSync(path.resolve("schema/github-validate-stories.yml"), "utf8");
+  assert.match(workflowText, /^permissions:\s*\n\s+contents:\s*read\b/m);
+  assert.equal(workflowText.includes("pull_request_target"), false);
+  assert.equal(/contents:\s*write|packages:\s*write|id-token:\s*write/.test(workflowText), false);
+  assert.match(workflowText, /\bpush:/);
+  assert.match(workflowText, /\bpull_request:/);
+  assert.match(workflowText, /\bworkflow_dispatch:/);
+  assert.match(workflowText, /'stories\/\*\*'/);
+  assert.match(workflowText, /'schema\/\*\*'/);
+  assert.match(workflowText, /'\.github\/workflows\/validate-stories\.yml'/);
+  assert.match(workflowText, /node schema\/validate-story-bundle\.mjs --validate-cdn-repo \./);
+  assert.equal(/\$\{\{\s*secrets\./.test(workflowText), false);
 });

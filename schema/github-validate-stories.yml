@@ -1,101 +1,33 @@
-name: Validate StoryMotion Story Bundles (Schema v2 & v3)
+name: Validate StoryMotion Story Bundles
 
 on:
   push:
     branches: [main]
     paths:
-      - 'stories/**/versions/**/manifest.json'
+      - 'stories/**'
       - 'schema/**'
+      - '.github/workflows/validate-stories.yml'
   pull_request:
     paths:
-      - 'stories/**/versions/**/manifest.json'
+      - 'stories/**'
       - 'schema/**'
+      - '.github/workflows/validate-stories.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   validate-bundles:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout CDN repository
+        uses: actions/checkout@v4
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: '22'
 
-      - name: Validate Manifests (v2 & v3), Paths, Sizes, and Checksums
-        run: |
-          node -e '
-            import("./schema/validate-story-bundle.mjs").then(async ({ validateManifest }) => {
-              const fs = await import("node:fs");
-              const path = await import("node:path");
-              const crypto = await import("node:crypto");
-
-              function sha256File(filePath) {
-                const hash = crypto.createHash("sha256");
-                hash.update(fs.readFileSync(filePath));
-                return hash.digest("hex");
-              }
-
-              function toAssetEntry(field) {
-                if (!field) return null;
-                if (typeof field === "string") return { path: field };
-                return { path: field.file, sha256: field.sha256, sizeBytes: field.sizeBytes };
-              }
-
-              const storiesRoot = "stories";
-              if (!fs.existsSync(storiesRoot)) process.exit(0);
-
-              let failures = 0;
-              for (const storyId of fs.readdirSync(storiesRoot)) {
-                const versionsDir = path.join(storiesRoot, storyId, "versions");
-                if (!fs.existsSync(versionsDir)) continue;
-                for (const versionDir of fs.readdirSync(versionsDir)) {
-                  if (!/^v\d{3,}$/.test(versionDir)) continue;
-                  const bundleDir = path.join(versionsDir, versionDir);
-                  const manifestPath = path.join(bundleDir, "manifest.json");
-                  if (!fs.existsSync(manifestPath)) continue;
-
-                  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
-                  const errs = validateManifest(manifest);
-
-                  const assets = [
-                    toAssetEntry(manifest.narration),
-                    toAssetEntry(manifest.cover)
-                  ].filter(Boolean);
-                  for (const page of manifest.pages || []) {
-                    if (page.primaryImage) assets.push(toAssetEntry(page.primaryImage));
-                    if (page.secondaryImage) assets.push(toAssetEntry(page.secondaryImage));
-                    for (const word of page.words || []) {
-                      if (word.sfx?.file) assets.push(toAssetEntry(word.sfx));
-                    }
-                  }
-                  for (const evt of manifest.sfxEvents || []) {
-                    if (evt?.file) assets.push(toAssetEntry(evt));
-                  }
-
-                  for (const asset of assets) {
-                    if (!asset.path) continue;
-                    const resolved = path.join(bundleDir, asset.path);
-                    if (!fs.existsSync(resolved)) {
-                      errs.push(`Missing referenced asset: ${asset.path}`);
-                      continue;
-                    }
-                    if (asset.sizeBytes && fs.statSync(resolved).size !== asset.sizeBytes) {
-                      errs.push(`Size mismatch for ${asset.path}`);
-                    }
-                    if (asset.sha256 && sha256File(resolved) !== asset.sha256) {
-                      errs.push(`SHA-256 mismatch for ${asset.path}`);
-                    }
-                  }
-
-                  if (errs.length > 0) {
-                    console.error(`FAILED ${manifestPath}:\n - ${errs.join("\n - ")}`);
-                    failures++;
-                  } else {
-                    console.log(`PASSED ${manifestPath}`);
-                  }
-                }
-              }
-              if (failures > 0) process.exit(1);
-            });
-          '
+      - name: Validate Versioned (v2/v3) & Legacy (v1) Story Bundles, Assets, Sizes, and Checksums
+        run: node schema/validate-story-bundle.mjs --validate-cdn-repo .

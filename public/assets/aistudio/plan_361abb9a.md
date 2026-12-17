@@ -137,8 +137,8 @@ Verify these values against the actual workspace before using them.
 | Application ID | `com.storymotion.app` |
 | Firebase Project ID | `storymotion-1d8cb` |
 | Firestore database | `ai-studio-android-storymot-65b8753a-4916-4fea-ac52-592a6599b2c3` |
-| Authorized publisher UID | `PHA14vbeWyQHeUWPArrnNoDTBYq1` |
-| Authorized publisher email | `dr.developer.90@gmail.com` |
+| Authorized publisher UID | `<CONFIGURED_PUBLISHER_UID>` |
+| Authorized publisher email | `<CONFIGURED_PUBLISHER_EMAIL>` |
 | Required email verification | `email_verified == true` |
 
 The authorized publisher identity must remain consistent with the previously approved security policy:

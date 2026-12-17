@@ -153,7 +153,7 @@ If another stable production-compatible integration is found, document its secur
 
 The ONLY account allowed to publish stories is:
 
-`dr.developer.90@gmail.com`
+`<CONFIGURED_PUBLISHER_EMAIL>`
 
 This restriction must be enforced at multiple levels.
 
@@ -173,7 +173,7 @@ Client-side checks are not security.
 Modify the existing `isAdmin()` authorization logic so that publishing requires:
 
 1. An authenticated user.
-2. The exact verified email `dr.developer.90@gmail.com`.
+2. The exact verified email `<CONFIGURED_PUBLISHER_EMAIL>`.
 3. The existing administrator authorization mechanism, using the appropriate custom claim or `/admins/{uid}` document.
 
 Do not allow a different Google account to publish simply because it is authenticated.
@@ -192,7 +192,7 @@ Do not add an `isAdmin` flag to ordinary user documents as a substitute for prop
 
 Add tests proving that:
 
-- `dr.developer.90@gmail.com` can publish when correctly provisioned.
+- `<CONFIGURED_PUBLISHER_EMAIL>` can publish when correctly provisioned.
 - The same account cannot publish if it is not properly provisioned.
 - An unverified or different email cannot publish.
 - An ordinary authenticated user cannot publish.
@@ -586,7 +586,7 @@ Use a non-production test story or a safe test fixture.
 Verify this complete path:
 
 1. Open the existing local `admin.html`.
-2. Sign in using `dr.developer.90@gmail.com`.
+2. Sign in using `<CONFIGURED_PUBLISHER_EMAIL>`.
 3. Confirm that the authorized account is recognized.
 4. Prepare a valid Schema v2 story.
 5. Upload its assets to the correct GitHub CDN repository.
@@ -643,7 +643,7 @@ The local Studio source has already been provided in the conversation; use it as
 
 The remediation is not complete until:
 
-1. Only `dr.developer.90@gmail.com` can publish.
+1. Only `<CONFIGURED_PUBLISHER_EMAIL>` can publish.
 2. Firebase project and database routing are consistent.
 3. Firestore Security Rules remain secure.
 4. The Studio and Android application use Unified Schema v2.
