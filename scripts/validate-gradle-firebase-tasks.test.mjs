@@ -11,7 +11,8 @@ const REPO_ROOT = path.resolve(__dirname, "..");
 
 function resolveGradleCommand(projectDir) {
   const gradlewPath = path.join(projectDir, "gradlew");
-  const distDir = path.join(os.homedir(), ".gradle", "wrapper", "dists");
+  const gradleUserHome = process.env.GRADLE_USER_HOME || path.join(os.homedir(), ".gradle");
+  const distDir = path.join(gradleUserHome, "wrapper", "dists");
   const hasWrapperCache = fs.existsSync(distDir) && fs.readdirSync(distDir).length > 0;
   if (fs.existsSync(gradlewPath) && (process.env.CI === "true" || hasWrapperCache)) {
     return gradlewPath;

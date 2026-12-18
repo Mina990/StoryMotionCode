@@ -17,16 +17,16 @@
 | **A6** | `ReaderEntryGateScreen` close & offline drop behavior | **Verified Fix** | `ReaderEntryGateScreen` + `StorySessionManager` clean up active session files/jobs, pop directly to `LIBRARY`, preserve search/category/filters, show non-blocking offline notice (`library_session_offline_notice`), and never auto-reopen on reconnect. |
 | **A7** | Admin Studio (`admin.html`) & Rules (`firestore.rules`) Stage 1 parity | **Verified in Emulator** | `firestore.rules` enforces fixed single-publisher gate (configured publisher UID + verified publisher email) and strict named-DB schema rules; `studio/admin-studio.test.mjs` exercises real `admin.html` core logic against Emulator + HTTP GitHub test double. |
 | **A8** | Auto-turn default conflict (`UserPreferences.autoTurn = true` in `FirestoreModels.kt:55` vs Phase 6 preference default) | **Preserved / Deferred Decision** | Existing `UserPreferences.autoTurn = true` was NOT silently mutated so existing stored user preferences remain untouched; flagged for explicit product sign-off prior to Phase 6. |
-| **A9** | Legacy `admin_01653fc0.html` / physical device runtime check / GitHub PR publishing | **Blocked / External** | Physical Android device execution is unavailable in the cloud build container; GitHub branches/PRs cannot be pushed because no `.git` metadata or `gh` CLI exists in the container sandbox; `app/google-services.json` is gitignored and absent locally. |
+| **A9** | Legacy `admin_01653fc0.html`, `sm_gh_token` reassessment, CI/Gradle 9.9.4 hardening, & external/device boundaries | **Partially Remediated / Boundaries Recorded** | `admin_01653fc0.html` `sm_gh_token` persistence/read paths removed (`test:ci` FND-07 passing); historical `plan_fa2066f7.md` references verified as prose (zero credential values) and excluded; `.gitignore` ignores exact `plan_<8hex>.md` while keeping the 11 audited historical docs trackable; Gradle Wrapper upgraded to `9.9.4` (build & local tests verified; `lintDebug` passes with `0` errors and `65` warnings). Gitignored `app/google-services.json` and `debug.keystore` exist locally for sandbox verification. **Remaining external/unverified:** post-Stage-B2 GitHub push-run (`50138287179` ran pre-Stage-B2), GitHub `pull_request` (`android-pr-checks`), remote `storymotion-cdn` validation, and physical device / R8 runtime smoke testing. |
 
 ---
 
-## 2. Modified & Added Files Summary (Stage 1)
+## 2. Modified & Added Files Summary (Stage 1 + Stage B2 Sync)
 
 - **Android Main Code:** `AuthRepository.kt`, `UserDataRepository.kt`, `FirestoreErrorHandler.kt` *(verified)*, `StoryDetailsViewModel.kt`, `StoryDetailsScreen.kt`, `LibraryModels.kt`, `LibraryViewModel.kt`, `LibraryScreen.kt`
 - **Resources & Config:** `res/values/strings.xml`, `res/values-ar/strings.xml`, `res/xml/backup_rules.xml`, `res/xml/data_extraction_rules.xml`, `app/proguard-rules.pro`
-- **Tests:** `UserDataRepositoryTest.kt` *(new)*, `CatalogAndLibraryProcessorTest.kt`, `Phase4And5ComposeUiTest.kt`, `StorySessionManagerTest.kt`, `StoryManifestCompatTest.kt`
-- **CI & Docs:** `.github/workflows/ci.yml`, `PHASE_4_5_AUDIT.md`, `DATABASE_READ_WRITE_STRATEGY.md`, `SCHEMA_COMPATIBILITY.md`, `SECURITY_REVIEW.md`
+- **Tests:** `UserDataRepositoryTest.kt`, `CatalogAndLibraryProcessorTest.kt`, `Phase4And5ComposeUiTest.kt`, `StorySessionManagerTest.kt`, `StoryManifestCompatTest.kt`, `scripts/validate-ci-workflow-security.test.mjs`, `scripts/validate-gradle-firebase-tasks.test.mjs`
+- **CI, Wrapper & Docs:** `.github/workflows/ci.yml` (Node 24 pinned SHAs), `.gitignore`, `gradle/wrapper/*` (`9.9.4` + pinned distribution SHA-256), `schema/github-validate-stories.yml`, `PHASE_4_5_AUDIT.md`, `DATABASE_READ_WRITE_STRATEGY.md`, `SCHEMA_COMPATIBILITY.md`, `SECURITY_REVIEW.md`
 
 ---
 
