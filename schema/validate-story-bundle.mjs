@@ -1015,27 +1015,39 @@ export function validateCdnRepository(repoRoot, { allowEmpty = false } = {}) {
         for (const versionEntry of versionEntries) {
           const bundleDir = path.join(versionsDir, versionEntry.name);
           const manifestPath = path.join(bundleDir, "manifest.json");
-          if (versionEntry.isSymbolicLink()) {
+          const entryLstat = fs.lstatSync(bundleDir);
+          const relEntry = path.relative(resolvedRoot, bundleDir);
+
+          if (entryLstat.isSymbolicLink()) {
             foundAnyBundle = true;
             results.push({
-              target: path.relative(resolvedRoot, bundleDir),
-              kind: "versioned-manifest",
+              target: relEntry,
+              kind: "versions-entry",
               ok: false,
-              errors: [`Symlinked version directory is not permitted: ${path.relative(resolvedRoot, bundleDir)}`],
+              errors: [`Symlink directly inside versions/ is not permitted: ${relEntry}`],
             });
             continue;
           }
-          if (!versionEntry.isDirectory()) continue;
+          if (!entryLstat.isDirectory()) {
+            foundAnyBundle = true;
+            const entryType = entryLstat.isFile() ? "regular file" : "unexpected non-directory entry";
+            results.push({
+              target: relEntry,
+              kind: "versions-entry",
+              ok: false,
+              errors: [
+                `Invalid ${entryType} directly inside versions/: '${relEntry}'. A versions/ directory may contain only canonical vNNN version directories.`,
+              ],
+            });
+            continue;
+          }
 
           const parsedVersionNum = parseCanonicalVersionDirName(versionEntry.name);
-          const looksLikeVersionDir = /^v\d+$/i.test(versionEntry.name);
-          const hasManifestEntry = Boolean(fs.lstatSync(manifestPath, { throwIfNoEntry: false }));
           if (parsedVersionNum === null) {
-            if (!looksLikeVersionDir && !hasManifestEntry) continue;
             foundAnyBundle = true;
             results.push({
-              target: path.relative(resolvedRoot, manifestPath),
-              kind: "versioned-manifest",
+              target: relEntry,
+              kind: "versions-entry",
               ok: false,
               errors: [
                 `Invalid version directory name '${versionEntry.name}' under ${path.relative(resolvedRoot, versionsDir)}; expected canonical vNNN naming (v001..v999, v1000+).`,

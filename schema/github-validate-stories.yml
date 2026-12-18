@@ -3,20 +3,8 @@ name: Validate StoryMotion Story Bundles
 on:
   push:
     branches: [main]
-    paths:
-      - 'stories/**'
-      - 'schema/**'
-      - 'scripts/**'
-      - 'package.json'
-      - '.github/workflows/validate-stories.yml'
   pull_request:
     branches: [main]
-    paths:
-      - 'stories/**'
-      - 'schema/**'
-      - 'scripts/**'
-      - 'package.json'
-      - '.github/workflows/validate-stories.yml'
   workflow_dispatch:
     inputs:
       base_sha:

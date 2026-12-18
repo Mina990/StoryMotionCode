@@ -113,9 +113,17 @@ function parseVersionPath(filePath) {
   return null;
 }
 
+function describeGitEntryType(entry) {
+  if (entry.mode === "120000") return "symlink";
+  if (entry.mode === "160000" || entry.type === "commit") return "unexpected gitlink/submodule entry";
+  if (entry.type === "blob" && (entry.mode === "100644" || entry.mode === "100755")) return "regular file";
+  return `unexpected ${entry.type || "filesystem"} entry (mode ${entry.mode || "unknown"})`;
+}
+
 export function validateStoryVersionImmutability({ repoRoot = ".", baseRef, headRef = "HEAD" } = {}) {
   const resolvedRoot = path.resolve(repoRoot);
   const errors = [];
+  const diagnostics = [];
 
   let baseSha;
   let headSha;
@@ -130,35 +138,46 @@ export function validateStoryVersionImmutability({ repoRoot = ".", baseRef, head
       publishedRootsCount: 0,
       newVersionsChecked: 0,
       changedFilesCount: 0,
+      diagnostics,
       errors: [err.message],
     };
   }
 
   const baseEntries = parseLsTreeZ(runGitBuffer(resolvedRoot, ["ls-tree", "-r", "-z", "--full-tree", baseSha]));
   const basePublishedRoots = new Map();
+  const baseInvalidDirectEntries = new Map();
   const maxVersionByStory = new Map();
 
   for (const entry of baseEntries) {
     const parsed = parseVersionPath(entry.path);
     if (!parsed) continue;
+
+    // Direct entries under stories/<storyId>/versions/<name> (files, symlinks, gitlinks) must NEVER become published version roots.
+    if (parsed.isDirectChildInVersions) {
+      baseInvalidDirectEntries.set(entry.path, entry);
+      continue;
+    }
+
+    const parsedNum = parseCanonicalVersionDirName(parsed.versionDir);
+    if (parsedNum === null) {
+      // Non-canonical base subdirectories (e.g., versions/v1/ or versions/drafts/) are invalid structure, not canonical published roots.
+      continue;
+    }
+
     const key = `${parsed.storyId}/${parsed.versionDir}`;
     const prefix = `stories/${parsed.storyId}/versions/${parsed.versionDir}/`;
     if (!basePublishedRoots.has(key)) {
-      const m = /^v(\d+)$/i.exec(parsed.versionDir);
-      const numeric = m ? Number(m[1]) : null;
       basePublishedRoots.set(key, {
         key,
         storyId: parsed.storyId,
         versionDir: parsed.versionDir,
         prefix,
         exactPath: `stories/${parsed.storyId}/versions/${parsed.versionDir}`,
-        numericVersion: Number.isSafeInteger(numeric) ? numeric : null,
+        numericVersion: parsedNum,
       });
-      if (Number.isSafeInteger(numeric) && numeric >= 1) {
-        const prevMax = maxVersionByStory.get(parsed.storyId) || 0;
-        if (numeric > prevMax) {
-          maxVersionByStory.set(parsed.storyId, numeric);
-        }
+      const prevMax = maxVersionByStory.get(parsed.storyId) || 0;
+      if (parsedNum > prevMax) {
+        maxVersionByStory.set(parsed.storyId, parsedNum);
       }
     }
   }
@@ -166,10 +185,14 @@ export function validateStoryVersionImmutability({ repoRoot = ".", baseRef, head
   const changes = parseDiffNameStatusZ(
     runGitBuffer(resolvedRoot, ["diff", "-z", "--no-renames", "--name-status", baseSha, headSha])
   );
+  const diffStatusByPath = new Map();
 
   for (const change of changes) {
     const candidatePaths = [change.path, change.nextPath].filter(Boolean);
     for (const changedPath of candidatePaths) {
+      if (!diffStatusByPath.has(changedPath)) {
+        diffStatusByPath.set(changedPath, change.status);
+      }
       for (const root of basePublishedRoots.values()) {
         if (changedPath.startsWith(root.prefix) || changedPath === root.exactPath) {
           errors.push(
@@ -177,26 +200,45 @@ export function validateStoryVersionImmutability({ repoRoot = ".", baseRef, head
           );
         }
       }
-
-      const parsed = parseVersionPath(changedPath);
-      if (parsed && parsed.isDirectChildInVersions && !basePublishedRoots.has(`${parsed.storyId}/${parsed.versionDir}`)) {
-        errors.push(
-          `Invalid file directly under versions/ (${change.status}): '${changedPath}'. Files must reside inside canonical vNNN version directories.`
-        );
-      }
     }
   }
 
   const headEntries = parseLsTreeZ(runGitBuffer(resolvedRoot, ["ls-tree", "-r", "-z", "--full-tree", headSha]));
+  const headPathSet = new Set(headEntries.map((e) => e.path));
   const newVersionEntries = new Map();
 
+  for (const [baseInvalidPath, baseEntry] of baseInvalidDirectEntries.entries()) {
+    if (!headPathSet.has(baseInvalidPath)) {
+      diagnostics.push(
+        `Corrective cleanup observed: pre-existing invalid direct entry (${describeGitEntryType(baseEntry)}) in base at '${baseInvalidPath}' was removed in head.`
+      );
+    }
+  }
+
   for (const entry of headEntries) {
-    if (entry.path.startsWith("stories/") && entry.mode === "120000") {
+    const isSymlinkUnderStories = entry.path.startsWith("stories/") && entry.mode === "120000";
+    const parsed = parseVersionPath(entry.path);
+
+    if (parsed && parsed.isDirectChildInVersions) {
+      const entryKind = describeGitEntryType(entry);
+      const baseOrigin = baseInvalidDirectEntries.get(entry.path);
+      const diffStatus = diffStatusByPath.get(entry.path);
+      const context = baseOrigin
+        ? diffStatus
+          ? `pre-existing in base and modified in head (${diffStatus})`
+          : "pre-existing in base and still present in head"
+        : `introduced in head (${diffStatus || "A"})`;
+      errors.push(
+        `Invalid ${entryKind} directly under versions/ (${context}): '${entry.path}'. A versions/ directory may contain only canonical vNNN version directories.`
+      );
+      continue;
+    }
+
+    if (isSymlinkUnderStories) {
       errors.push(`Symlink is not permitted under stories/: '${entry.path}'.`);
     }
 
-    const parsed = parseVersionPath(entry.path);
-    if (!parsed || parsed.isDirectChildInVersions) continue;
+    if (!parsed) continue;
     const key = `${parsed.storyId}/${parsed.versionDir}`;
     if (basePublishedRoots.has(key)) continue;
 
@@ -218,7 +260,7 @@ export function validateStoryVersionImmutability({ repoRoot = ".", baseRef, head
     const parsedNum = parseCanonicalVersionDirName(bundle.versionDir);
     if (parsedNum === null) {
       errors.push(
-        `Invalid new version directory 'stories/${bundle.storyId}/versions/${bundle.versionDir}/': expected canonical vNNN naming (v001..v999, v1000+).`
+        `Invalid version directory 'stories/${bundle.storyId}/versions/${bundle.versionDir}/': expected canonical vNNN naming (v001..v999, v1000+).`
       );
       continue;
     }
@@ -276,6 +318,7 @@ export function validateStoryVersionImmutability({ repoRoot = ".", baseRef, head
     publishedRootsCount: basePublishedRoots.size,
     newVersionsChecked: extractableNewBundles.length,
     changedFilesCount: changes.length,
+    diagnostics,
     errors,
   };
 }
@@ -301,6 +344,9 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   try {
     const opts = parseCliArgs(process.argv.slice(2));
     const report = validateStoryVersionImmutability(opts);
+    for (const note of report.diagnostics) {
+      console.log(`NOTICE: ${note}`);
+    }
     if (report.ok) {
       console.log(
         `IMMUTABILITY CHECK PASSED: base=${report.baseSha} head=${report.headSha} publishedRoots=${report.publishedRootsCount} newVersionsChecked=${report.newVersionsChecked} changedFiles=${report.changedFilesCount}`

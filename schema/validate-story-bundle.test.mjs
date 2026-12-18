@@ -464,11 +464,8 @@ test("FND-08: CDN validation workflow enforces least-privilege permissions, trig
     assert.match(workflowText, /\bpush:/);
     assert.match(workflowText, /\bpull_request:/);
     assert.match(workflowText, /\bworkflow_dispatch:/);
-    assert.match(workflowText, /'stories\/\*\*'/);
-    assert.match(workflowText, /'schema\/\*\*'/);
-    assert.match(workflowText, /'scripts\/\*\*'/);
-    assert.match(workflowText, /'package\.json'/);
-    assert.match(workflowText, /'\.github\/workflows\/validate-stories\.yml'/);
+    assert.equal(/^\s*paths\s*:/m.test(workflowText), false, "CDN workflow must not use restrictive paths filters that leave required PR checks pending");
+    assert.equal(/^\s*paths-ignore\s*:/m.test(workflowText), false, "CDN workflow must not use paths-ignore filters that skip required checks");
     assert.match(workflowText, /fetch-depth:\s*0\b/);
     assert.match(workflowText, /npm run test:schema/);
     assert.match(workflowText, /npm run test:immutability/);
@@ -586,7 +583,7 @@ test("Stage C1 (6.4): fails closed on missing/empty stories/ by default, support
     assert.ok(alphaV1.errors.some((e) => e.includes("does not match parent story directory")));
     assert.ok(alphaV1.errors.some((e) => e.includes("does not match version directory")));
 
-    const nonCanonical = res.results.find((r) => r.target.endsWith(path.join("alpha_story", "versions", "v1", "manifest.json")));
+    const nonCanonical = res.results.find((r) => r.target.endsWith(path.join("alpha_story", "versions", "v1")));
     assert.ok(nonCanonical && !nonCanonical.ok);
     assert.ok(nonCanonical.errors.some((e) => e.includes("Invalid version directory name 'v1'")));
 
@@ -594,5 +591,54 @@ test("Stage C1 (6.4): fails closed on missing/empty stories/ by default, support
     assert.ok(v1000 && v1000.ok, `Expected v1000 canonical bundle to pass, got: ${JSON.stringify(v1000)}`);
   } finally {
     fs.rmSync(mismatchRoot, { recursive: true, force: true });
+  }
+});
+
+test("Stage C Finding A: validateCdnRepository rejects direct files, symlinks, non-canonical dirs, and unexpected entry types under versions/", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "sm-versions-direct-"));
+  try {
+    createSyntheticV3Bundle(root, "example_story", "v001", 1);
+    const versionsDir = path.join(root, "stories", "example_story", "versions");
+
+    // 1. Direct regular file inside versions/ (must NOT be silently ignored even alongside valid v001)
+    const directFile = path.join(versionsDir, "README.md");
+    fs.writeFileSync(directFile, "# Stray file in versions\n", "utf8");
+    const fileRes = spawnSync(process.execPath, [VALIDATOR_SCRIPT, "--validate-cdn-repo", root], { encoding: "utf8" });
+    assert.equal(fileRes.status, 1, "Expected direct file under versions/ to fail validation");
+    assert.match(fileRes.stderr, /Invalid regular file directly inside versions\/.*README\.md/);
+    fs.unlinkSync(directFile);
+
+    // 2. Direct symlink inside versions/
+    const directSymlink = path.join(versionsDir, "v002");
+    fs.symlinkSync("v001", directSymlink);
+    const symRes = spawnSync(process.execPath, [VALIDATOR_SCRIPT, "--validate-cdn-repo", root], { encoding: "utf8" });
+    assert.equal(symRes.status, 1, "Expected direct symlink under versions/ to fail validation");
+    assert.match(symRes.stderr, /Symlink directly inside versions\/ is not permitted.*v002/);
+    fs.unlinkSync(directSymlink);
+
+    // 3. Non-canonical subdirectory (even without manifest.json inside)
+    const nonCanonDir = path.join(versionsDir, "drafts");
+    fs.mkdirSync(nonCanonDir, { recursive: true });
+    const dirRes = spawnSync(process.execPath, [VALIDATOR_SCRIPT, "--validate-cdn-repo", root], { encoding: "utf8" });
+    assert.equal(dirRes.status, 1, "Expected non-canonical subdirectory under versions/ to fail validation");
+    assert.match(dirRes.stderr, /Invalid version directory name 'drafts'/);
+    fs.rmSync(nonCanonDir, { recursive: true, force: true });
+
+    // 4. Unexpected non-directory filesystem entry (POSIX FIFO) when supported by container
+    if (process.platform !== "win32") {
+      const fifoPath = path.join(versionsDir, "stray_pipe");
+      const mkfifo = spawnSync("mkfifo", [fifoPath], { encoding: "utf8" });
+      assert.equal(mkfifo.status, 0, `mkfifo failed: ${mkfifo.stderr}`);
+      const fifoRes = spawnSync(process.execPath, [VALIDATOR_SCRIPT, "--validate-cdn-repo", root], { encoding: "utf8" });
+      assert.equal(fifoRes.status, 1, "Expected FIFO inside versions/ to fail validation");
+      assert.match(fifoRes.stderr, /Invalid unexpected non-directory entry directly inside versions\/.*stray_pipe/);
+      fs.unlinkSync(fifoPath);
+    }
+
+    // 5. After cleaning unexpected entries, valid canonical v001 passes
+    const cleanRes = spawnSync(process.execPath, [VALIDATOR_SCRIPT, "--validate-cdn-repo", root], { encoding: "utf8" });
+    assert.equal(cleanRes.status, 0, cleanRes.stderr);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });

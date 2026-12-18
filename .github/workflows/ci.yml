@@ -192,6 +192,9 @@ jobs:
       - name: Run Schema v2/v3 validator tests
         run: npm run test:schema
 
+      - name: Run Immutable published-version Git-diff tests
+        run: npm run test:immutability
+
       - name: Run CI Firebase, keystore, and workflow security tests
         run: npm run test:ci
 

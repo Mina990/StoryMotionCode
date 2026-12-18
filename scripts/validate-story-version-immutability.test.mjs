@@ -434,3 +434,105 @@ test("Stage C3 (17/17): rejects new version with SHA-256 hash mismatch", () => {
     fs.rmSync(repoRoot, { recursive: true, force: true });
   }
 });
+
+test("Stage C Finding A: rejects newly added, pre-existing, modified, symlinked, or gitlink direct entries under versions/ while allowing corrective deletion of pre-existing invalid direct entries", () => {
+  // Part 1: Newly added direct file, symlink, and unexpected gitlink (160000) directly under versions/
+  const { repoRoot, baseSha } = initSeedRepo();
+  try {
+    // A1: Newly added regular file directly under versions/
+    const strayPath = path.join(repoRoot, "stories/lighthouse_signal/versions/README.md");
+    fs.writeFileSync(strayPath, "# Stray file directly in versions/\n", "utf8");
+    const addDirectHead = commitChange(repoRoot, "add direct file under versions");
+    const cliAdd = spawnSync(
+      process.execPath,
+      [SCRIPT_PATH, "--repo", repoRoot, "--base", baseSha, "--head", addDirectHead],
+      { encoding: "utf8" }
+    );
+    assert.equal(cliAdd.status, 1);
+    assert.match(cliAdd.stderr, /Invalid regular file directly under versions\/ \(introduced in head \(A\)\): 'stories\/lighthouse_signal\/versions\/README\.md'/);
+    fs.unlinkSync(strayPath);
+
+    // A2: Newly added symlink directly under versions/
+    const directSymlink = path.join(repoRoot, "stories/lighthouse_signal/versions/v003");
+    fs.symlinkSync("v002", directSymlink);
+    const symHead = commitChange(repoRoot, "add direct symlink under versions");
+    const cliSym = spawnSync(
+      process.execPath,
+      [SCRIPT_PATH, "--repo", repoRoot, "--base", baseSha, "--head", symHead],
+      { encoding: "utf8" }
+    );
+    assert.equal(cliSym.status, 1);
+    assert.match(cliSym.stderr, /Invalid symlink directly under versions\/ \(introduced in head/);
+    fs.unlinkSync(directSymlink);
+
+    // A3: Unexpected non-file, non-symlink entry type in Git (160000 gitlink directly under versions/)
+    git(repoRoot, ["rm", "-q", "-f", "stories/lighthouse_signal/versions/v003"]);
+    git(repoRoot, [
+      "update-index",
+      "--add",
+      "--cacheinfo",
+      `160000,${baseSha},stories/lighthouse_signal/versions/submod_entry`,
+    ]);
+    git(repoRoot, ["commit", "-q", "-m", "add gitlink entry directly under versions"]);
+    const gitlinkHead = git(repoRoot, ["rev-parse", "HEAD"]);
+    const cliGitlink = spawnSync(
+      process.execPath,
+      [SCRIPT_PATH, "--repo", repoRoot, "--base", baseSha, "--head", gitlinkHead],
+      { encoding: "utf8" }
+    );
+    assert.equal(cliGitlink.status, 1);
+    assert.match(cliGitlink.stderr, /Invalid unexpected gitlink\/submodule entry directly under versions\/.*submod_entry/);
+  } finally {
+    fs.rmSync(repoRoot, { recursive: true, force: true });
+  }
+
+  // Part 2: Pre-existing direct file in base (untouched in head, modified in head, and cleanly deleted by corrective PR)
+  const { repoRoot: dirtyRoot } = initSeedRepo([{ storyId: "example_story", dir: "v001", num: 1 }]);
+  try {
+    const baseStray = path.join(dirtyRoot, "stories/example_story/versions/README.md");
+    fs.writeFileSync(baseStray, "# Pre-existing stray file\n", "utf8");
+    const dirtyBaseSha = commitChange(dirtyRoot, "seed base with pre-existing invalid direct file under versions/");
+
+    // A4: Pre-existing direct file remains untouched while unrelated root README changes -> must FAIL and NOT count as published root
+    fs.writeFileSync(path.join(dirtyRoot, "README.md"), "# Updated top README\n", "utf8");
+    const untouchedHead = commitChange(dirtyRoot, "unrelated doc change leaving stray direct file");
+    const untouchedReport = validateStoryVersionImmutability({
+      repoRoot: dirtyRoot,
+      baseRef: dirtyBaseSha,
+      headRef: untouchedHead,
+    });
+    assert.equal(untouchedReport.ok, false);
+    assert.equal(untouchedReport.publishedRootsCount, 1, "Invalid direct file must never become a published version root");
+    assert.ok(
+      untouchedReport.errors.some((e) => e.includes("pre-existing in base and still present in head") && e.includes("versions/README.md")),
+      `Unexpected errors: ${untouchedReport.errors.join("; ")}`
+    );
+
+    // A5: Pre-existing direct file modified in head -> must FAIL as invalid direct entry, NOT published-version immutability
+    fs.writeFileSync(baseStray, "# Modified stray file\n", "utf8");
+    const modifiedHead = commitChange(dirtyRoot, "modify pre-existing stray direct file");
+    const cliModified = spawnSync(
+      process.execPath,
+      [SCRIPT_PATH, "--repo", dirtyRoot, "--base", dirtyBaseSha, "--head", modifiedHead],
+      { encoding: "utf8" }
+    );
+    assert.equal(cliModified.status, 1);
+    assert.match(cliModified.stderr, /Invalid regular file directly under versions\/ \(pre-existing in base and modified in head \(M\)\)/);
+    assert.doesNotMatch(cliModified.stderr, /Immutable published version violation/);
+
+    // A6: Deleting pre-existing invalid direct file as part of a corrective change (plus optionally adding valid v002) -> MUST SUCCEED with notice
+    fs.unlinkSync(baseStray);
+    createV3Bundle(dirtyRoot, "example_story", "v002", 2);
+    const cleanupHead = commitChange(dirtyRoot, "corrective removal of stray versions/README.md and add valid v002");
+    const cliCleanup = spawnSync(
+      process.execPath,
+      [SCRIPT_PATH, "--repo", dirtyRoot, "--base", dirtyBaseSha, "--head", cleanupHead],
+      { encoding: "utf8" }
+    );
+    assert.equal(cliCleanup.status, 0, cliCleanup.stderr);
+    assert.match(cliCleanup.stdout, /NOTICE: Corrective cleanup observed: pre-existing invalid direct entry \(regular file\) in base at 'stories\/example_story\/versions\/README\.md' was removed in head\./);
+    assert.match(cliCleanup.stdout, /IMMUTABILITY CHECK PASSED: .* publishedRoots=1 newVersionsChecked=1/);
+  } finally {
+    fs.rmSync(dirtyRoot, { recursive: true, force: true });
+  }
+});

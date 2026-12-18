@@ -849,3 +849,41 @@ test("FND-07: legacy admin_01653fc0.html has zero active sm_gh_token persistence
   assert.doesNotMatch(modernHtml, /localStorage\.setItem\(["']sm_gh_token["']/);
   assert.match(modernHtml, /localStorage\.removeItem\(["']sm_gh_token["']\)/);
 });
+
+test("Stage C Finding B & C: ci.yml schema job invokes npm run test:immutability and CDN workflow omits restrictive path filters", () => {
+  const repoRoot = path.resolve(__dirname, "..");
+
+  // Finding C: Android CI schema job executes test:schema, test:immutability, and test:ci using existing Node 22 setup.
+  const ciWorkflow = parseWorkflowYaml(fs.readFileSync(WORKFLOW_PATH, "utf8"));
+  const schemaJob = ciWorkflow.jobs?.schema;
+  assert.ok(schemaJob, "Expected schema job in .github/workflows/ci.yml");
+  assert.equal(schemaJob.environment, undefined, "schema job must stay environment/secret-free");
+
+  const nodeSetupSteps = schemaJob.steps.filter(
+    (s) => typeof s.uses === "string" && s.uses.startsWith("actions/setup-node@")
+  );
+  assert.equal(nodeSetupSteps.length, 1, "schema job must reuse a single Node.js setup");
+  assert.equal(nodeSetupSteps[0].with?.["node-version"], "22");
+
+  const runCommands = schemaJob.steps.map((s) => (typeof s.run === "string" ? s.run.trim() : "")).filter(Boolean);
+  const schemaIdx = runCommands.findIndex((cmd) => cmd.includes("npm run test:schema"));
+  const immutIdx = runCommands.findIndex((cmd) => cmd.includes("npm run test:immutability"));
+  const ciIdx = runCommands.findIndex((cmd) => cmd.includes("npm run test:ci"));
+  assert.ok(schemaIdx !== -1, "Expected npm run test:schema in ci.yml schema job");
+  assert.ok(immutIdx !== -1, "Expected npm run test:immutability in ci.yml schema job");
+  assert.ok(ciIdx !== -1, "Expected npm run test:ci in ci.yml schema job");
+  assert.ok(schemaIdx < immutIdx && immutIdx < ciIdx, "Expected schema -> immutability -> ci execution order in schema job");
+
+  // Finding B: CDN workflow template runs on all main push/PR events without restrictive paths filters.
+  const cdnWorkflowPath = path.join(repoRoot, "schema", "github-validate-stories.yml");
+  const cdnWorkflow = parseWorkflowYaml(fs.readFileSync(cdnWorkflowPath, "utf8"));
+  assert.deepEqual(cdnWorkflow.permissions, { contents: "read" });
+  assert.equal("pull_request_target" in cdnWorkflow.on, false);
+  assert.deepEqual(cdnWorkflow.on.push.branches, ["main"]);
+  assert.deepEqual(cdnWorkflow.on.pull_request.branches, ["main"]);
+  assert.equal(cdnWorkflow.on.push.paths, undefined, "CDN push trigger must not use restrictive paths filters");
+  assert.equal(cdnWorkflow.on.push["paths-ignore"], undefined);
+  assert.equal(cdnWorkflow.on.pull_request.paths, undefined, "CDN pull_request trigger must not leave required checks pending via paths filters");
+  assert.equal(cdnWorkflow.on.pull_request["paths-ignore"], undefined);
+  assert.ok(cdnWorkflow.on.workflow_dispatch?.inputs?.base_sha, "Expected optional base_sha input on workflow_dispatch");
+});

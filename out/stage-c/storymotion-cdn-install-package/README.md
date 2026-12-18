@@ -40,11 +40,13 @@ stories/
         ...
 ```
 
-### Canonical Version Directory Naming
+### Canonical Version Directory & Direct-Entry Policy
 
-- Versions `1` through `999` use zero-padded three digits: `v001`, `v002`, ..., `v999`.
-- Versions `1000` and above use unpadded digits: `v1000`, `v1001`, ...
-- Non-canonical names such as `v1`, `v01`, `v000`, or `v01000` are rejected.
+- Every entry directly inside `stories/<story_id>/versions/` **must** be a valid version directory in canonical `vNNN` format:
+  - Versions `1` through `999` use zero-padded three digits: `v001`, `v002`, ..., `v999`.
+  - Versions `1000` and above use unpadded digits: `v1000`, `v1001`, ...
+- Regular files (e.g. `versions/README.md`), symbolic links, unexpected filesystem entries (e.g. FIFOs/gitlinks), and non-canonical subdirectories (such as `v1`, `v01`, `v000`, `v01000`, or `drafts/`) directly under `versions/` are **rejected**.
+- Pre-existing invalid direct entries in a base commit are **never** treated as valid published version roots; leaving or modifying them in a head commit fails validation, while cleanly deleting them in a corrective PR is allowed (and logged explicitly).
 - Inside every versioned `manifest.json`:
   - `storyId` must match the parent `<story_id>` directory name.
   - `version` must equal the integer parsed from its `vNNN` directory.
@@ -67,13 +69,13 @@ stories/
 2. Create `stories/<story_id>/versions/v001/`.
 3. Place `cover.*`, `narration.*`, `images/...`, optional `sfx/...`, and `manifest.json` using **Schema v3** (`schemaVersion: 3`, `storyId: "<story_id>"`, `version: 1`).
 4. Ensure every asset's `sha256` (lowercase 64-char hex) and `sizeBytes` (exact byte count) match the files in `v001/`.
-5. Do not use symbolic links or `..` path traversal segments anywhere inside `stories/`.
+5. Do not place files directly under `versions/` or use symbolic links or `..` path traversal segments anywhere inside `stories/`.
 
 ---
 
 ## 4. Creating a New Immutable Version
 
-Published version directories present on `main` are **permanently immutable**.
+Published canonical version directories present on `main` are **permanently immutable**.
 
 To publish an update to an existing story:
 
@@ -86,7 +88,7 @@ To publish an update to an existing story:
 
 ## 5. Running Validation Locally
 
-Run all checks from the repository root:
+Run all checks from the repository root (`Node.js 20+` and `Git` required; zero third-party npm packages needed):
 
 ```bash
 # Run both schema/manifest tests and Git immutability unit tests
@@ -122,23 +124,25 @@ node scripts/validate-story-version-immutability.mjs --repo . --base <base-commi
 
 `.github/workflows/validate-stories.yml` runs automatically on:
 
-- **`push`** to `main` touching `stories/**`, `schema/**`, `scripts/**`, `package.json`, or `.github/workflows/validate-stories.yml`.
-- **`pull_request`** targeting `main` touching those same paths.
+- **`push`** to `main` (unfiltered across all repository files).
+- **`pull_request`** targeting `main` (unfiltered across all repository files, so documentation-only PRs still report a real status check rather than leaving a future required check pending).
 - **`workflow_dispatch`** (manual trigger with an optional `base_sha` input for immutability range checks).
 
-Security and execution properties:
+Security, execution, and governance properties:
 
 - Runs with **`permissions: contents: read`** only, zero secrets, zero deployment environments, and without `pull_request_target`.
-- Checks out full Git history (`fetch-depth: 0`) and ensures both PR base and head commits are available before comparing trees.
-- Uses Node 24-compatible SHA-pinned actions and **Node.js 22** for scripts.
+- Checks out full Git history (`fetch-depth: 0`) and ensures both PR base and head commits are available locally before comparing trees.
+- Uses Node 24-compatible SHA-pinned actions and **Node.js 22** for project scripts.
 - Executes in order: `npm run test:schema` -> `npm run test:immutability` -> published-version Git immutability guard -> full `--validate-cdn-repo .` bundle and checksum validation.
-- If `workflow_dispatch` is run without `base_sha`, repository validation still runs and the job summary explicitly states that no base/head immutability diff range was checked. If a `push` event has an unusable/all-zero base commit, the guard fails closed rather than bypassing immutability checks.
+- **Manual dispatch limitation:** If `workflow_dispatch` is run without `base_sha`, repository snapshot validation (`--validate-cdn-repo .`) still executes, while the workflow prints a notice and records in `GITHUB_STEP_SUMMARY` that the base-to-head immutability diff range check was **not** run. Snapshot-only validation must not be treated as complete immutability verification. If a `push` event has an unusable/all-zero base commit, the immutability guard fails closed.
+- **Preventive vs. detective control:** A `push` workflow only detects violations after a commit reaches `main`. True preventive enforcement requires opening Pull Requests against `main` combined with GitHub branch/ruleset protections requiring PRs and the observed `pull_request` validation check before merging.
 
 ---
 
 ## 7. Interpreting Failures
 
 - **`Immutable published version violation`**: A file inside an already-published `stories/<story>/versions/vNNN/` directory on the base branch was modified, deleted, renamed, added, or replaced by a symlink. Revert changes to the published directory and create a new `vNNN` instead.
+- **`Invalid <type> directly under versions/`**: A file, symlink, or unexpected filesystem entry exists directly inside `versions/` instead of inside a canonical `vNNN` directory. Remove the stray entry (or move it out of `versions/`).
 - **`Version rollback/reuse violation`**: A new version directory uses a version number `<=` the highest published version on `main`. Use a strictly higher version number.
 - **`does not match parent story directory` / `does not match version directory`**: Fix `manifest.storyId` or `manifest.version` to match its folder path.
 - **`Missing referenced asset` / `Size mismatch` / `SHA-256 mismatch`**: Recompute exact byte sizes and SHA-256 digests (`sha256sum <file>`) and ensure every asset path exists as a regular file inside the bundle folder.
@@ -150,11 +154,11 @@ Security and execution properties:
 
 This package does **not** alter existing `stories/` content. To install manually in a local checkout of `Mina990/storymotion-cdn`:
 
-1. Copy `README.md`, `package.json`, `schema/`, `scripts/`, and `.github/workflows/validate-stories.yml` from this package into the root of `Mina990/storymotion-cdn`.
+1. Copy `README.md`, `package.json`, `schema/`, `scripts/`, and `.github/workflows/validate-stories.yml` from the extracted package into the root of `Mina990/storymotion-cdn`.
 2. Preserve all existing `stories/` files (such as `story.json`, `versions/v001/`, and `versions/v002/`) unmodified.
 3. Run locally in the CDN checkout:
    ```bash
    npm test
    npm run validate:stories
    ```
-4. Review `git status` and commit/open a Pull Request on a branch so the workflow can be verified on a real PR before adding any branch protection status checks.
+4. Commit on a branch and open a Pull Request targeting `main` so `.github/workflows/validate-stories.yml` executes on a real PR and reports its exact GitHub check name before configuring any required status checks.
