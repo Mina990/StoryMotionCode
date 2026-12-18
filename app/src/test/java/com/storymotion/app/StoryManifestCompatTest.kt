@@ -344,4 +344,74 @@ class StoryManifestCompatTest {
             norm.requiredAssets.count { it.role == AssetRole.PAGE_AUDIO_CLIP }
         )
     }
+
+    @Test
+    fun `legacy v1 accepts valid sfx ID and safe relative sfx file path while currently ignoring invalid non-empty sfx string`() {
+        val summary = StorySummary(
+            id = "legacy_sfx_probe",
+            title = "Legacy SFX Probe",
+            language = "en",
+            version = 1L
+        )
+
+        // 1. Valid SFX ID + Valid safe relative SFX path
+        val validPathAndIdJson = """
+            {
+              "pages": [
+                {
+                  "page_number": 1,
+                  "start_ms": 0,
+                  "end_ms": 3000,
+                  "audio_clip": "page_1_audio.wav",
+                  "primary_image": "page_1.jpg",
+                  "words": [
+                    { "text": "Wind", "start_ms": 0, "end_ms": 900, "sfx": "wind" },
+                    { "text": "Creak", "start_ms": 900, "end_ms": 1800, "sfx": "sfx/door_creak.wav" }
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+        val validRes = StoryManifestCompatParser.parseAndClassify(validPathAndIdJson, summary)
+        assertTrue(validRes is ManifestClassification.ValidLegacyV1)
+        val validNorm = validRes.normalizedOrNull!!
+        assertEquals(2, validNorm.sfxEvents.size)
+        assertEquals("wind", validNorm.sfxEvents[0].sfxId)
+        assertEquals("", validNorm.sfxEvents[0].file)
+        assertEquals("sfx/door_creak.wav", validNorm.sfxEvents[1].sfxId)
+        assertEquals("sfx/door_creak.wav", validNorm.sfxEvents[1].file)
+        assertTrue(
+            validNorm.requiredAssets.any {
+                it.role == AssetRole.SFX && it.relativePath == "sfx/door_creak.wav"
+            }
+        )
+
+        // 2. Observed Stage C1 discrepancy: non-empty invalid v1 SFX strings are silently ignored on Android
+        // (no else-branch error in parseLegacyV1), whereas the Node validator rejects them.
+        val invalidSfxJson = """
+            {
+              "pages": [
+                {
+                  "page_number": 1,
+                  "start_ms": 0,
+                  "end_ms": 3000,
+                  "audio_clip": "page_1_audio.wav",
+                  "primary_image": "page_1.jpg",
+                  "words": [
+                    { "text": "Bad1", "start_ms": 0, "end_ms": 900, "sfx": "../escape.wav" },
+                    { "text": "Bad2", "start_ms": 900, "end_ms": 1800, "sfx": "Invalid Sound!" }
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+        val observedInvalidRes = StoryManifestCompatParser.parseAndClassify(invalidSfxJson, summary)
+        assertTrue(
+            "Observed Android behavior: parseLegacyV1 returns ValidLegacyV1 and drops unrecognized SFX",
+            observedInvalidRes is ManifestClassification.ValidLegacyV1
+        )
+        val observedNorm = observedInvalidRes.normalizedOrNull!!
+        assertTrue(observedNorm.sfxEvents.isEmpty())
+        assertFalse(observedNorm.requiredAssets.any { it.role == AssetRole.SFX })
+    }
 }

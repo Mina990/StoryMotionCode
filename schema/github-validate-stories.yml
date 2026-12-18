@@ -6,13 +6,23 @@ on:
     paths:
       - 'stories/**'
       - 'schema/**'
+      - 'scripts/**'
+      - 'package.json'
       - '.github/workflows/validate-stories.yml'
   pull_request:
+    branches: [main]
     paths:
       - 'stories/**'
       - 'schema/**'
+      - 'scripts/**'
+      - 'package.json'
       - '.github/workflows/validate-stories.yml'
   workflow_dispatch:
+    inputs:
+      base_sha:
+        description: 'Optional base commit SHA for published-version immutability diff comparison'
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -21,13 +31,75 @@ jobs:
   validate-bundles:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout CDN repository
+      - name: Checkout CDN repository with full history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
 
-      - name: Setup Node.js
+      - name: Setup Node.js 22
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
 
+      - name: Run schema and manifest validator unit tests
+        run: npm run test:schema
+
+      - name: Run immutable published-version Git-diff unit tests
+        run: npm run test:immutability
+
+      - name: Ensure PR base and head commits are present locally
+        if: github.event_name == 'pull_request'
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if ! git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+            git fetch --no-tags origin "${PR_BASE_SHA}"
+          fi
+          if ! git cat-file -e "${PR_HEAD_SHA}^{commit}" 2>/dev/null; then
+            git fetch --no-tags origin "${PR_HEAD_SHA}"
+          fi
+          git rev-parse --verify --quiet --end-of-options "${PR_BASE_SHA}^{commit}" >/dev/null
+          git rev-parse --verify --quiet --end-of-options "${PR_HEAD_SHA}^{commit}" >/dev/null
+
+      - name: Enforce published story version immutability
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          EVENT_SHA: ${{ github.sha }}
+          DISPATCH_BASE_SHA: ${{ inputs.base_sha }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "pull_request" ]; then
+            node scripts/validate-story-version-immutability.mjs --base "${PR_BASE_SHA}" --head "${PR_HEAD_SHA}"
+          elif [ "${EVENT_NAME}" = "push" ]; then
+            node scripts/validate-story-version-immutability.mjs --base "${PUSH_BEFORE_SHA}" --head "${EVENT_SHA}"
+          elif [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            if [ -n "${DISPATCH_BASE_SHA}" ]; then
+              node scripts/validate-story-version-immutability.mjs --base "${DISPATCH_BASE_SHA}" --head "${EVENT_SHA}"
+            else
+              echo "NOTICE: workflow_dispatch invoked without 'base_sha'; immutability range check skipped (repository snapshot validation still runs below)."
+              if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+                echo "### Published-Version Immutability Range Check" >> "${GITHUB_STEP_SUMMARY}"
+                echo "Not executed: \`workflow_dispatch\` ran without an explicit \`base_sha\` input." >> "${GITHUB_STEP_SUMMARY}"
+              fi
+            fi
+          else
+            echo "ERROR: Unsupported GitHub event '${EVENT_NAME}'." >&2
+            exit 1
+          fi
+
       - name: Validate Versioned (v2/v3) & Legacy (v1) Story Bundles, Assets, Sizes, and Checksums
-        run: node schema/validate-story-bundle.mjs --validate-cdn-repo .
+        run: |
+          set -euo pipefail
+          OUTPUT="$(node schema/validate-story-bundle.mjs --validate-cdn-repo .)"
+          echo "${OUTPUT}"
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            echo "### Story Bundle Repository Validation" >> "${GITHUB_STEP_SUMMARY}"
+            echo '```text' >> "${GITHUB_STEP_SUMMARY}"
+            echo "${OUTPUT}" >> "${GITHUB_STEP_SUMMARY}"
+            echo '```' >> "${GITHUB_STEP_SUMMARY}"
+          fi

@@ -5,16 +5,22 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   validateManifestV2,
   validateManifestV3,
   validateLegacyStoryV1,
   validateManifest,
   validateCdnRepository,
+  canonicalVersionDirName,
+  parseCanonicalVersionDirName,
   computePageTimingFingerprint,
 } from "./validate-story-bundle.mjs";
 
-const FIXTURES_DIR = path.resolve("schema/fixtures");
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PACKAGE_ROOT = path.resolve(__dirname, "..");
+const FIXTURES_DIR = path.join(__dirname, "fixtures");
+const VALIDATOR_SCRIPT = path.join(__dirname, "validate-story-bundle.mjs");
 
 function loadFixture(name) {
   return JSON.parse(fs.readFileSync(path.join(FIXTURES_DIR, name), "utf8"));
@@ -228,7 +234,7 @@ test("Schema v3 rejects missing role, missing sizeBytes, mismatched mimeType, an
 });
 
 test("story-manifest-v3.schema.json is completely self-contained with zero remote $ref URLs and enforces role", () => {
-  const schemaText = fs.readFileSync(path.resolve("schema/story-manifest-v3.schema.json"), "utf8");
+  const schemaText = fs.readFileSync(path.join(__dirname, "story-manifest-v3.schema.json"), "utf8");
   const parsed = JSON.parse(schemaText);
   assert.equal(schemaText.includes("raw.githubusercontent.com") && schemaText.includes('"$ref": "https://'), false);
   assert.ok(parsed.definitions?.timingProvenance, "timingProvenance definition must be inlined");
@@ -281,7 +287,7 @@ function writeSizedHashedFile(filePath, content) {
   };
 }
 
-function createSyntheticV3Bundle(repoRoot, storyId, versionDir) {
+function createSyntheticV3Bundle(repoRoot, storyId, versionDir, manifestVersion = 1) {
   const bundleDir = path.join(repoRoot, "stories", storyId, "versions", versionDir);
   const coverMeta = writeSizedHashedFile(path.join(bundleDir, "cover.webp"), "synthetic-cover-webp");
   const narMeta = writeSizedHashedFile(path.join(bundleDir, "narration.mp3"), "synthetic-narration-mp3");
@@ -291,7 +297,7 @@ function createSyntheticV3Bundle(repoRoot, storyId, versionDir) {
   const manifest = {
     schemaVersion: 3,
     storyId,
-    version: 1,
+    version: manifestVersion,
     title: "Synthetic V3 Bundle",
     language: "en",
     totalDurationMs: 2000,
@@ -348,7 +354,7 @@ function createSyntheticV3Bundle(repoRoot, storyId, versionDir) {
 }
 
 test("FND-08: validateCdnRepository and CLI cover valid v3, valid legacy v1, incomplete manifest, hash mismatch, and unsupported schemaVersion", () => {
-  const scriptPath = path.resolve("schema/validate-story-bundle.mjs");
+  const scriptPath = VALIDATOR_SCRIPT;
 
   // Scenario 1 + 2: Valid supported-schema (v3) story + valid legacy (v1) story in isolated temp CDN copy
   const passRoot = fs.mkdtempSync(path.join(os.tmpdir(), "sm-cdn-pass-"));
@@ -433,27 +439,160 @@ test("FND-08: validateCdnRepository and CLI cover valid v3, valid legacy v1, inc
   }
 });
 
-test("FND-08: schema/github-validate-stories.yml enforces least-privilege permissions, triggers, Node 24 pinned actions, and canonical validator", () => {
-  const workflowText = fs.readFileSync(path.resolve("schema/github-validate-stories.yml"), "utf8");
-  assert.match(workflowText, /^permissions:\s*\n\s+contents:\s*read\b/m);
-  assert.equal(workflowText.includes("pull_request_target"), false);
-  assert.equal(/contents:\s*write|packages:\s*write|id-token:\s*write/.test(workflowText), false);
-  assert.equal(/@v[1-4]\b/.test(workflowText), false, "Deprecated pre-Node24 action tags must not remain");
-  assert.match(
-    workflowText,
-    /uses:\s*actions\/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\b/
-  );
-  assert.match(
-    workflowText,
-    /uses:\s*actions\/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce\b/
-  );
-  assert.match(workflowText, /node-version:\s*['"]?22['"]?/);
-  assert.match(workflowText, /\bpush:/);
-  assert.match(workflowText, /\bpull_request:/);
-  assert.match(workflowText, /\bworkflow_dispatch:/);
-  assert.match(workflowText, /'stories\/\*\*'/);
-  assert.match(workflowText, /'schema\/\*\*'/);
-  assert.match(workflowText, /'\.github\/workflows\/validate-stories\.yml'/);
-  assert.match(workflowText, /node schema\/validate-story-bundle\.mjs --validate-cdn-repo \./);
-  assert.equal(/\$\{\{\s*secrets\./.test(workflowText), false);
+test("FND-08: CDN validation workflow enforces least-privilege permissions, triggers, Node 24 pinned actions, and canonical validator", () => {
+  const workflowCandidates = [
+    path.join(PACKAGE_ROOT, ".github", "workflows", "validate-stories.yml"),
+    path.join(__dirname, "github-validate-stories.yml"),
+  ].filter((p) => fs.existsSync(p));
+  assert.ok(workflowCandidates.length >= 1, "Expected CDN workflow file in .github/workflows/validate-stories.yml or schema/github-validate-stories.yml");
+
+  for (const workflowPath of workflowCandidates) {
+    const workflowText = fs.readFileSync(workflowPath, "utf8");
+    assert.match(workflowText, /^permissions:\s*\n\s+contents:\s*read\b/m);
+    assert.equal(workflowText.includes("pull_request_target"), false);
+    assert.equal(/contents:\s*write|packages:\s*write|id-token:\s*write/.test(workflowText), false);
+    assert.equal(/@v[1-4]\b/.test(workflowText), false, "Deprecated pre-Node24 action tags must not remain");
+    assert.match(
+      workflowText,
+      /uses:\s*actions\/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\b/
+    );
+    assert.match(
+      workflowText,
+      /uses:\s*actions\/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce\b/
+    );
+    assert.match(workflowText, /node-version:\s*['"]?22['"]?/);
+    assert.match(workflowText, /\bpush:/);
+    assert.match(workflowText, /\bpull_request:/);
+    assert.match(workflowText, /\bworkflow_dispatch:/);
+    assert.match(workflowText, /'stories\/\*\*'/);
+    assert.match(workflowText, /'schema\/\*\*'/);
+    assert.match(workflowText, /'scripts\/\*\*'/);
+    assert.match(workflowText, /'package\.json'/);
+    assert.match(workflowText, /'\.github\/workflows\/validate-stories\.yml'/);
+    assert.match(workflowText, /fetch-depth:\s*0\b/);
+    assert.match(workflowText, /npm run test:schema/);
+    assert.match(workflowText, /npm run test:immutability/);
+    assert.match(workflowText, /node scripts\/validate-story-version-immutability\.mjs/);
+    assert.match(workflowText, /node schema\/validate-story-bundle\.mjs --validate-cdn-repo \./);
+    assert.equal(workflowText.includes("--allow-empty"), false, "Production workflow must never pass --allow-empty");
+    assert.equal(/\$\{\{\s*secrets\./.test(workflowText), false);
+    assert.equal(/^\s*environment:/m.test(workflowText), false);
+  }
+});
+
+test("Stage C1 (6.3): legacy v1 SFX accepts valid SFX ID and safe relative file path while rejecting invalid SFX strings", () => {
+  const baseV1 = {
+    pages: [
+      {
+        page_number: 1,
+        start_ms: 0,
+        end_ms: 2500,
+        audio_clip: "page_1_audio.wav",
+        primary_image: "page_1.jpg",
+        secondary_image: null,
+        swap_at_ms: null,
+        words: [
+          { text: "Wind", start_ms: 0, end_ms: 800, sfx: "wind" },
+          { text: "Door", start_ms: 800, end_ms: 1600, sfx: "sfx/door_creak.wav" },
+        ],
+      },
+    ],
+  };
+  assert.deepEqual(validateLegacyStoryV1(baseV1), []);
+
+  // Verify on-disk legacy SFX path presence and rejection of unsafe/invalid SFX values
+  const v1Root = fs.mkdtempSync(path.join(os.tmpdir(), "sm-v1-sfx-"));
+  try {
+    const storyDir = path.join(v1Root, "stories", "legacy_sfx");
+    writeSizedHashedFile(path.join(storyDir, "page_1.jpg"), "img");
+    writeSizedHashedFile(path.join(storyDir, "page_1_audio.wav"), "wav");
+    writeSizedHashedFile(path.join(storyDir, "sfx", "door_creak.wav"), "sfx-wav");
+    fs.writeFileSync(path.join(storyDir, "story.json"), JSON.stringify(baseV1));
+    assert.equal(validateCdnRepository(v1Root).ok, true);
+  } finally {
+    fs.rmSync(v1Root, { recursive: true, force: true });
+  }
+
+  for (const badSfx of ["../escape.wav", "Invalid Sound!", "sfx/unsupported.txt"]) {
+    const bad = structuredClone(baseV1);
+    bad.pages[0].words[1].sfx = badSfx;
+    const errs = validateLegacyStoryV1(bad);
+    assert.ok(
+      errs.some((e) => e.includes("invalid sfx reference")),
+      `Expected legacy v1 SFX '${badSfx}' to be rejected, got: ${errs.join("; ")}`
+    );
+  }
+});
+
+test("Stage C1 (6.4): fails closed on missing/empty stories/ by default, supports --allow-empty, enforces storyId/version dir match and v1000+ naming", () => {
+  assert.equal(canonicalVersionDirName(1), "v001");
+  assert.equal(canonicalVersionDirName(999), "v999");
+  assert.equal(canonicalVersionDirName(1000), "v1000");
+  assert.equal(parseCanonicalVersionDirName("v001"), 1);
+  assert.equal(parseCanonicalVersionDirName("v1000"), 1000);
+  assert.equal(parseCanonicalVersionDirName("v1"), null);
+  assert.equal(parseCanonicalVersionDirName("v000"), null);
+  assert.equal(parseCanonicalVersionDirName("v01000"), null);
+
+  // Absent stories/ fails closed by default and passes only with allowEmpty / --allow-empty
+  const missingRoot = fs.mkdtempSync(path.join(os.tmpdir(), "sm-missing-stories-"));
+  try {
+    const defaultRes = validateCdnRepository(missingRoot);
+    assert.equal(defaultRes.ok, false);
+    assert.equal(defaultRes.failedCount, 1);
+
+    const cliDefault = spawnSync(process.execPath, [VALIDATOR_SCRIPT, "--validate-cdn-repo", missingRoot], { encoding: "utf8" });
+    assert.equal(cliDefault.status, 1);
+
+    const allowEmptyRes = validateCdnRepository(missingRoot, { allowEmpty: true });
+    assert.equal(allowEmptyRes.ok, true);
+    assert.equal(allowEmptyRes.checkedCount, 0);
+
+    const cliAllowEmpty = spawnSync(
+      process.execPath,
+      [VALIDATOR_SCRIPT, "--validate-cdn-repo", missingRoot, "--allow-empty"],
+      { encoding: "utf8" }
+    );
+    assert.equal(cliAllowEmpty.status, 0, cliAllowEmpty.stderr);
+  } finally {
+    fs.rmSync(missingRoot, { recursive: true, force: true });
+  }
+
+  // Empty stories/ dir fails closed by default
+  const emptyStoriesRoot = fs.mkdtempSync(path.join(os.tmpdir(), "sm-empty-stories-"));
+  try {
+    fs.mkdirSync(path.join(emptyStoriesRoot, "stories"), { recursive: true });
+    assert.equal(validateCdnRepository(emptyStoriesRoot).ok, false);
+    assert.equal(validateCdnRepository(emptyStoriesRoot, { allowEmpty: true }).ok, true);
+  } finally {
+    fs.rmSync(emptyStoriesRoot, { recursive: true, force: true });
+  }
+
+  // storyId vs dir mismatch, version vs dir mismatch, non-canonical v1 rejected, and v1000 accepted
+  const mismatchRoot = fs.mkdtempSync(path.join(os.tmpdir(), "sm-dir-mismatch-"));
+  try {
+    const { bundleDir: b1, manifest: m1 } = createSyntheticV3Bundle(mismatchRoot, "alpha_story", "v001", 1);
+    m1.storyId = "different_story";
+    m1.version = 2;
+    fs.writeFileSync(path.join(b1, "manifest.json"), JSON.stringify(m1));
+
+    createSyntheticV3Bundle(mismatchRoot, "alpha_story", "v1", 1);
+    createSyntheticV3Bundle(mismatchRoot, "beta_story", "v1000", 1000);
+
+    const res = validateCdnRepository(mismatchRoot);
+    assert.equal(res.ok, false);
+    const alphaV1 = res.results.find((r) => r.target.endsWith(path.join("alpha_story", "versions", "v001", "manifest.json")));
+    assert.ok(alphaV1 && !alphaV1.ok);
+    assert.ok(alphaV1.errors.some((e) => e.includes("does not match parent story directory")));
+    assert.ok(alphaV1.errors.some((e) => e.includes("does not match version directory")));
+
+    const nonCanonical = res.results.find((r) => r.target.endsWith(path.join("alpha_story", "versions", "v1", "manifest.json")));
+    assert.ok(nonCanonical && !nonCanonical.ok);
+    assert.ok(nonCanonical.errors.some((e) => e.includes("Invalid version directory name 'v1'")));
+
+    const v1000 = res.results.find((r) => r.target.endsWith(path.join("beta_story", "versions", "v1000", "manifest.json")));
+    assert.ok(v1000 && v1000.ok, `Expected v1000 canonical bundle to pass, got: ${JSON.stringify(v1000)}`);
+  } finally {
+    fs.rmSync(mismatchRoot, { recursive: true, force: true });
+  }
 });

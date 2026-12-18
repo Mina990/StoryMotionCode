@@ -1,0 +1,15 @@
+{
+  "name": "storymotion-cdn-validation",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Self-contained manifest schema validator and immutable published-version Git guard for StoryMotion CDN.",
+  "scripts": {
+    "test": "npm run test:schema && npm run test:immutability",
+    "test:schema": "node --test schema/validate-story-bundle.test.mjs",
+    "test:immutability": "node --test scripts/validate-story-version-immutability.test.mjs",
+    "validate:stories": "node schema/validate-story-bundle.mjs --validate-cdn-repo"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

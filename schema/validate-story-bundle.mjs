@@ -885,38 +885,108 @@ function verifyLegacyStoryAssets(storyDir, manifest, errors) {
   }
 }
 
-export function validateCdnRepository(repoRoot) {
+export function canonicalVersionDirName(versionNumber) {
+  if (!Number.isSafeInteger(versionNumber) || versionNumber < 1) {
+    return null;
+  }
+  return versionNumber < 1000
+    ? `v${String(versionNumber).padStart(3, "0")}`
+    : `v${String(versionNumber)}`;
+}
+
+export function parseCanonicalVersionDirName(dirName) {
+  if (typeof dirName !== "string") return null;
+  const match = /^v(\d+)$/.exec(dirName);
+  if (!match) return null;
+  const num = Number(match[1]);
+  if (!Number.isSafeInteger(num) || num < 1) return null;
+  if (canonicalVersionDirName(num) !== dirName) return null;
+  return num;
+}
+
+export function validateCdnRepository(repoRoot, { allowEmpty = false } = {}) {
   const resolvedRoot = path.resolve(repoRoot || ".");
   const storiesRoot = path.join(resolvedRoot, "stories");
   const results = [];
 
   if (!fs.existsSync(storiesRoot)) {
-    return { ok: true, checkedCount: 0, passedCount: 0, failedCount: 0, results };
+    if (allowEmpty) {
+      return { ok: true, checkedCount: 0, passedCount: 0, failedCount: 0, results };
+    }
+    return {
+      ok: false,
+      checkedCount: 1,
+      passedCount: 0,
+      failedCount: 1,
+      results: [
+        {
+          target: "stories",
+          kind: "cdn-root",
+          ok: false,
+          errors: [
+            "Missing required 'stories/' directory (pass --allow-empty only for intentionally empty bootstrap repositories).",
+          ],
+        },
+      ],
+    };
+  }
+
+  const storiesLstat = fs.lstatSync(storiesRoot);
+  if (storiesLstat.isSymbolicLink() || !storiesLstat.isDirectory()) {
+    return {
+      ok: false,
+      checkedCount: 1,
+      passedCount: 0,
+      failedCount: 1,
+      results: [
+        {
+          target: "stories",
+          kind: "cdn-root",
+          ok: false,
+          errors: ["'stories/' must be a regular directory (not a symlink or file)."],
+        },
+      ],
+    };
   }
 
   const storyEntries = fs
     .readdirSync(storiesRoot, { withFileTypes: true })
-    .filter((d) => d.isDirectory())
     .sort((a, b) => a.name.localeCompare(b.name));
 
   for (const storyEntry of storyEntries) {
+    if (storyEntry.isSymbolicLink()) {
+      results.push({
+        target: path.join("stories", storyEntry.name),
+        kind: "story-dir",
+        ok: false,
+        errors: [`Symlinked story directory is not permitted: stories/${storyEntry.name}`],
+      });
+      continue;
+    }
+    if (!storyEntry.isDirectory()) continue;
+
     const storyId = storyEntry.name;
     const storyDir = path.join(storiesRoot, storyId);
     let foundAnyBundle = false;
 
     const legacyPath = path.join(storyDir, "story.json");
-    if (fs.existsSync(legacyPath)) {
+    if (fs.existsSync(legacyPath) || fs.lstatSync(legacyPath, { throwIfNoEntry: false })) {
       foundAnyBundle = true;
       const errs = [];
-      let parsed = null;
-      try {
-        parsed = JSON.parse(fs.readFileSync(legacyPath, "utf8"));
-      } catch (e) {
-        errs.push(`Invalid JSON in ${path.relative(resolvedRoot, legacyPath)}: ${e.message}`);
-      }
-      if (parsed !== null) {
-        errs.push(...validateLegacyStoryV1(parsed));
-        verifyLegacyStoryAssets(storyDir, parsed, errs);
+      const legacyLstat = fs.lstatSync(legacyPath);
+      if (legacyLstat.isSymbolicLink() || !legacyLstat.isFile()) {
+        errs.push(`Legacy manifest must be a regular file (not a symlink): ${path.relative(resolvedRoot, legacyPath)}`);
+      } else {
+        let parsed = null;
+        try {
+          parsed = JSON.parse(fs.readFileSync(legacyPath, "utf8"));
+        } catch (e) {
+          errs.push(`Invalid JSON in ${path.relative(resolvedRoot, legacyPath)}: ${e.message}`);
+        }
+        if (parsed !== null) {
+          errs.push(...validateLegacyStoryV1(parsed));
+          verifyLegacyStoryAssets(storyDir, parsed, errs);
+        }
       }
       results.push({
         target: path.relative(resolvedRoot, legacyPath),
@@ -927,40 +997,89 @@ export function validateCdnRepository(repoRoot) {
     }
 
     const versionsDir = path.join(storyDir, "versions");
-    if (fs.existsSync(versionsDir) && fs.statSync(versionsDir).isDirectory()) {
-      const versionDirs = fs
-        .readdirSync(versionsDir, { withFileTypes: true })
-        .filter((d) => d.isDirectory())
-        .sort((a, b) => a.name.localeCompare(b.name));
-
-      for (const versionEntry of versionDirs) {
-        const bundleDir = path.join(versionsDir, versionEntry.name);
-        const manifestPath = path.join(bundleDir, "manifest.json");
-        const isVersionNamed = /^v\d+$/.test(versionEntry.name);
-        if (!isVersionNamed && !fs.existsSync(manifestPath)) continue;
-
+    const versionsLstat = fs.lstatSync(versionsDir, { throwIfNoEntry: false });
+    if (versionsLstat) {
+      if (versionsLstat.isSymbolicLink() || !versionsLstat.isDirectory()) {
         foundAnyBundle = true;
-        const errs = [];
-        if (!fs.existsSync(manifestPath)) {
-          errs.push(`Missing manifest.json in ${path.relative(resolvedRoot, bundleDir)}`);
-        } else {
-          let parsed = null;
-          try {
-            parsed = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
-          } catch (e) {
-            errs.push(`Invalid JSON in ${path.relative(resolvedRoot, manifestPath)}: ${e.message}`);
-          }
-          if (parsed !== null) {
-            errs.push(...validateManifest(parsed));
-            verifyVersionedBundleAssets(bundleDir, parsed, errs);
-          }
-        }
         results.push({
-          target: path.relative(resolvedRoot, manifestPath),
-          kind: "versioned-manifest",
-          ok: errs.length === 0,
-          errors: errs,
+          target: path.relative(resolvedRoot, versionsDir),
+          kind: "versions-dir",
+          ok: false,
+          errors: [`Versions container must be a regular directory: ${path.relative(resolvedRoot, versionsDir)}`],
         });
+      } else {
+        const versionEntries = fs
+          .readdirSync(versionsDir, { withFileTypes: true })
+          .sort((a, b) => a.name.localeCompare(b.name));
+
+        for (const versionEntry of versionEntries) {
+          const bundleDir = path.join(versionsDir, versionEntry.name);
+          const manifestPath = path.join(bundleDir, "manifest.json");
+          if (versionEntry.isSymbolicLink()) {
+            foundAnyBundle = true;
+            results.push({
+              target: path.relative(resolvedRoot, bundleDir),
+              kind: "versioned-manifest",
+              ok: false,
+              errors: [`Symlinked version directory is not permitted: ${path.relative(resolvedRoot, bundleDir)}`],
+            });
+            continue;
+          }
+          if (!versionEntry.isDirectory()) continue;
+
+          const parsedVersionNum = parseCanonicalVersionDirName(versionEntry.name);
+          const looksLikeVersionDir = /^v\d+$/i.test(versionEntry.name);
+          const hasManifestEntry = Boolean(fs.lstatSync(manifestPath, { throwIfNoEntry: false }));
+          if (parsedVersionNum === null) {
+            if (!looksLikeVersionDir && !hasManifestEntry) continue;
+            foundAnyBundle = true;
+            results.push({
+              target: path.relative(resolvedRoot, manifestPath),
+              kind: "versioned-manifest",
+              ok: false,
+              errors: [
+                `Invalid version directory name '${versionEntry.name}' under ${path.relative(resolvedRoot, versionsDir)}; expected canonical vNNN naming (v001..v999, v1000+).`,
+              ],
+            });
+            continue;
+          }
+
+          foundAnyBundle = true;
+          const errs = [];
+          const manifestLstat = fs.lstatSync(manifestPath, { throwIfNoEntry: false });
+          if (!manifestLstat) {
+            errs.push(`Missing manifest.json in ${path.relative(resolvedRoot, bundleDir)}`);
+          } else if (manifestLstat.isSymbolicLink() || !manifestLstat.isFile()) {
+            errs.push(`Manifest must be a regular file (not a symlink): ${path.relative(resolvedRoot, manifestPath)}`);
+          } else {
+            let parsed = null;
+            try {
+              parsed = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+            } catch (e) {
+              errs.push(`Invalid JSON in ${path.relative(resolvedRoot, manifestPath)}: ${e.message}`);
+            }
+            if (parsed !== null) {
+              errs.push(...validateManifest(parsed));
+              if (typeof parsed.storyId === "string" && parsed.storyId !== storyId) {
+                errs.push(
+                  `Versioned manifest storyId '${parsed.storyId}' does not match parent story directory '${storyId}'.`
+                );
+              }
+              if (Number.isInteger(parsed.version) && parsed.version !== parsedVersionNum) {
+                errs.push(
+                  `Versioned manifest version (${parsed.version}) does not match version directory '${versionEntry.name}' (expected ${parsedVersionNum}).`
+                );
+              }
+              verifyVersionedBundleAssets(bundleDir, parsed, errs);
+            }
+          }
+          results.push({
+            target: path.relative(resolvedRoot, manifestPath),
+            kind: "versioned-manifest",
+            ok: errs.length === 0,
+            errors: errs,
+          });
+        }
       }
     }
 
@@ -972,6 +1091,28 @@ export function validateCdnRepository(repoRoot) {
         errors: [`Story directory ${path.relative(resolvedRoot, storyDir)} contains neither story.json nor any versioned manifest.json.`],
       });
     }
+  }
+
+  if (results.length === 0) {
+    if (allowEmpty) {
+      return { ok: true, checkedCount: 0, passedCount: 0, failedCount: 0, results };
+    }
+    return {
+      ok: false,
+      checkedCount: 1,
+      passedCount: 0,
+      failedCount: 1,
+      results: [
+        {
+          target: "stories",
+          kind: "cdn-root",
+          ok: false,
+          errors: [
+            "Directory 'stories/' contains no story bundles (pass --allow-empty only for intentionally empty bootstrap repositories).",
+          ],
+        },
+      ],
+    };
   }
 
   const passedCount = results.filter((r) => r.ok).length;
@@ -987,9 +1128,28 @@ export function validateCdnRepository(repoRoot) {
 
 if (import.meta.url === `file://${process.argv[1]}`) {
   const args = process.argv.slice(2);
-  if (args[0] === "--validate-cdn-repo") {
-    const rootArg = args[1] || ".";
-    const summary = validateCdnRepository(rootArg);
+  if (args.includes("--validate-cdn-repo")) {
+    let allowEmpty = false;
+    const positional = [];
+    for (const arg of args) {
+      if (arg === "--validate-cdn-repo") continue;
+      if (arg === "--allow-empty") {
+        allowEmpty = true;
+      } else if (arg.startsWith("-")) {
+        console.error(`Unknown option: ${arg}`);
+        console.error("Usage: node validate-story-bundle.mjs <manifest.json> | --validate-cdn-repo [repo-root] [--allow-empty]");
+        process.exit(2);
+      } else {
+        positional.push(arg);
+      }
+    }
+    if (positional.length > 1) {
+      console.error(`Unexpected extra arguments: ${positional.slice(1).join(" ")}`);
+      console.error("Usage: node validate-story-bundle.mjs <manifest.json> | --validate-cdn-repo [repo-root] [--allow-empty]");
+      process.exit(2);
+    }
+    const rootArg = positional[0] || ".";
+    const summary = validateCdnRepository(rootArg, { allowEmpty });
     for (const item of summary.results) {
       if (item.ok) {
         console.log(`PASSED (${item.kind}) ${item.target}`);
@@ -1005,7 +1165,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
 
   const target = args[0];
   if (!target) {
-    console.error("Usage: node validate-story-bundle.mjs <manifest.json> | --validate-cdn-repo [repo-root]");
+    console.error("Usage: node validate-story-bundle.mjs <manifest.json> | --validate-cdn-repo [repo-root] [--allow-empty]");
     process.exit(2);
   }
   const raw = fs.readFileSync(path.resolve(target), "utf8");
