@@ -118,6 +118,7 @@
     <string name="reader_gate_blocked_title">تم حظر الدخول إلى القارئ</string>
     <string name="reader_gate_blocked_body">لا توجد جلسة READY موثّقة أو فُقدت ملفات الجلسة المؤقتة.</string>
     <string name="reader_gate_close_story">إغلاق القصة وتنظيف الجلسة</string>
+    <string name="reader_gate_offline_continuation">وضع دون اتصال: يمكنك متابعة هذه القصة النشطة الموثّقة دون اتصال. فتح قصص جديدة أو التنزيل أو العمليات الشبكية معطّل حتى عودة الاتصال.</string>
     <string name="reader_gate_integrity_full">موثّق: بصمة SHA-256 كاملة لكل ملف (Schema v3)</string>
     <string name="reader_gate_integrity_v2">موثّق: Schema v2 قديم (SHA-256 للغلاف والسرد والمؤثرات + فحص صيغة الصفحات)</string>
     <string name="reader_gate_integrity_v1">موثّق: بنية v1 القديمة (فحص المسارات والصيغ بدون بصمات SHA-256)</string>

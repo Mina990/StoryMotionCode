@@ -118,6 +118,7 @@
     <string name="reader_gate_blocked_title">Reader Entry Blocked</string>
     <string name="reader_gate_blocked_body">No verified READY story session is active, or temporary session files are missing.</string>
     <string name="reader_gate_close_story">Close Story &amp; Clean Session</string>
+    <string name="reader_gate_offline_continuation">Offline mode active: continuing this verified active story offline. Opening new stories, downloads, and network actions are disabled until reconnected.</string>
     <string name="reader_gate_integrity_full">Verified: Full per-asset SHA-256 integrity hash (Schema v3)</string>
     <string name="reader_gate_integrity_v2">Verified: Schema v2 legacy partial integrity hash (SHA-256 on cover, narration, SFX; format-checked pages)</string>
     <string name="reader_gate_integrity_v1">Verified: Legacy v1 format &amp; path validation (unhashed legacy bundle)</string>

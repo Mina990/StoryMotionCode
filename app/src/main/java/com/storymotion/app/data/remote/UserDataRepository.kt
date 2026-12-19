@@ -268,7 +268,6 @@ open class UserDataRepository(
                     "displayName" to safeDisplayName,
                     "email" to safeEmail,
                     "photoUrl" to safePhotoUrl,
-                    "preferences" to UserPreferences().toMap(),
                     "createdAt" to FieldValue.serverTimestamp(),
                     "updatedAt" to FieldValue.serverTimestamp()
                 ).filterValues { it != null }
@@ -553,20 +552,25 @@ open class UserDataRepository(
         currentPage: Long,
         positionMs: Long,
         durationMs: Long,
-        completed: Boolean
+        completed: Boolean,
+        storyPageCount: Long? = null
     ): Result<Unit> {
         val uid = auth.currentUser?.uid ?: "unauthenticated"
         val docPath = "users/$uid/progress/$storyId"
         return try {
             val activeUid = requireUserId()
-            require(storyId.isNotBlank()) { "storyId must not be blank" }
-            val safeDuration = durationMs.coerceAtLeast(1L)
-            val safePosition = positionMs.coerceIn(0L, safeDuration)
-            val safePage = currentPage.coerceAtLeast(1L)
+            validateProgressInputs(
+                storyId = storyId,
+                currentPage = currentPage,
+                positionMs = positionMs,
+                durationMs = durationMs,
+                completed = completed,
+                storyPageCount = storyPageCount
+            )
             val payload = mapOf(
-                "currentPage" to safePage,
-                "positionMs" to safePosition,
-                "durationMs" to safeDuration,
+                "currentPage" to currentPage,
+                "positionMs" to positionMs,
+                "durationMs" to durationMs,
                 "completed" to completed,
                 "updatedAt" to FieldValue.serverTimestamp()
             )
@@ -578,9 +582,9 @@ open class UserDataRepository(
                 activeUid,
                 ReadingProgress(
                     storyId = storyId,
-                    currentPage = safePage,
-                    positionMs = safePosition,
-                    durationMs = safeDuration,
+                    currentPage = currentPage,
+                    positionMs = positionMs,
+                    durationMs = durationMs,
                     completed = completed
                 )
             )
@@ -719,5 +723,28 @@ open class UserDataRepository(
     companion object {
         const val MAX_USER_SUBCOLLECTION_DOCS = 200L
         const val MAX_USER_SUBCOLLECTION_DOCS_INT = 200
+
+        internal fun validateProgressInputs(
+            storyId: String,
+            currentPage: Long,
+            positionMs: Long,
+            durationMs: Long,
+            completed: Boolean,
+            storyPageCount: Long? = null
+        ) {
+            require(storyId.isNotBlank()) { "storyId must not be blank" }
+            require(durationMs >= 1L) { "durationMs must be >= 1" }
+            require(currentPage >= 1L) { "currentPage must be >= 1" }
+            if (storyPageCount != null) {
+                require(storyPageCount >= 1L) { "storyPageCount must be >= 1" }
+                require(currentPage <= storyPageCount) { "currentPage must not exceed storyPageCount" }
+            }
+            require(positionMs in 0L..durationMs) { "positionMs must be within 0..durationMs" }
+            if (completed && storyPageCount != null) {
+                require(currentPage == storyPageCount || positionMs == durationMs) {
+                    "completed progress must reach storyPageCount or durationMs"
+                }
+            }
+        }
     }
 }

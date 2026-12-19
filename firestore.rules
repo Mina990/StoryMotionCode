@@ -128,12 +128,12 @@ service cloud.firestore {
     }
 
     function isValidUserProfile(data) {
-      return data.keys().hasAll(['displayName', 'email', 'preferences', 'createdAt', 'updatedAt']) &&
+      return data.keys().hasAll(['displayName', 'email', 'createdAt', 'updatedAt']) &&
              data.keys().hasOnly(['displayName', 'email', 'photoUrl', 'preferences', 'createdAt', 'updatedAt']) &&
              data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100 &&
              data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
              (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 500)) &&
-             isValidPreferences(data.preferences) &&
+             (!('preferences' in data) || isValidPreferences(data.preferences)) &&
              isValidTimestamp(data.createdAt) &&
              isValidTimestamp(data.updatedAt);
     }
@@ -153,6 +153,16 @@ service cloud.firestore {
              data.positionMs <= data.durationMs &&
              data.completed is bool &&
              isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidProgressForStory(data, storyId) {
+      let sPath = storyPath(storyId);
+      return exists(sPath) &&
+             get(sPath).data.get('pageCount', 0) is int &&
+             get(sPath).data.get('durationMs', 0) is int &&
+             data.currentPage <= get(sPath).data.pageCount &&
+             data.durationMs == get(sPath).data.durationMs &&
+             (!data.completed || data.currentPage == get(sPath).data.pageCount || data.positionMs == data.durationMs);
     }
 
     function isValidUserRating(data) {
@@ -214,6 +224,7 @@ service cloud.firestore {
       allow create: if isOwner(userId) && isValidId(userId) && isValidUserProfile(incoming());
       allow update: if isOwner(userId) && isValidId(userId) &&
                        isValidUserProfile(incoming()) &&
+                       (!('preferences' in existing()) || ('preferences' in incoming())) &&
                        incoming().createdAt == existing().createdAt &&
                        incoming().diff(existing()).affectedKeys().hasOnly([
                          'displayName', 'email', 'photoUrl', 'preferences', 'updatedAt'
@@ -236,10 +247,11 @@ service cloud.firestore {
         allow list: if isOwner(userId);
         allow create: if isOwner(userId) && isValidId(storyId) &&
                          isValidProgress(incoming()) &&
-                         exists(storyPath(storyId)) &&
+                         isValidProgressForStory(incoming(), storyId) &&
                          get(storyPath(storyId)).data.get('isPublished', false) == true;
         allow update: if isOwner(userId) && isValidId(storyId) &&
                          isValidProgress(incoming()) &&
+                         isValidProgressForStory(incoming(), storyId) &&
                          incoming().diff(existing()).affectedKeys().hasOnly([
                            'currentPage', 'positionMs', 'durationMs', 'completed', 'updatedAt'
                          ]);

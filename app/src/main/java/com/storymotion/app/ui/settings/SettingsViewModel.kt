@@ -130,7 +130,13 @@ class SettingsViewModel(
         if (isSigningOut.value) return
         isSigningOut.value = true
         viewModelScope.launch {
-            storySessionManager.onSignOutCleanup(currentUserId)
+            val clearResult = storySessionManager.onSignOutCleanup(currentUserId)
+            if (!clearResult.allCleaned) {
+                Log.w(
+                    TAG,
+                    "Sign-out session cleanup incomplete; retry flagged (${clearResult.failedPaths.size} entries)."
+                )
+            }
             preferencesDataStore.clear()
             authRepository.signOut(context)
             isSigningOut.value = false

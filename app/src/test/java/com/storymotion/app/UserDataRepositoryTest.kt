@@ -309,4 +309,60 @@ class UserDataRepositoryTest {
             assertEquals(context.getString(resId).trim().ifEmpty { null }, resolved)
         }
     }
+
+    @Test
+    fun `validateProgressInputs enforces story pageCount durationMs and completion bounds`() {
+        UserDataRepository.validateProgressInputs(
+            storyId = "lighthouse_signal",
+            currentPage = 2L,
+            positionMs = 8400L,
+            durationMs = 8400L,
+            completed = true,
+            storyPageCount = 3L
+        )
+        UserDataRepository.validateProgressInputs(
+            storyId = "lighthouse_signal",
+            currentPage = 3L,
+            positionMs = 4000L,
+            durationMs = 8400L,
+            completed = true,
+            storyPageCount = 3L
+        )
+        assertTrue(
+            runCatching {
+                UserDataRepository.validateProgressInputs(
+                    storyId = "lighthouse_signal",
+                    currentPage = 4L,
+                    positionMs = 1000L,
+                    durationMs = 8400L,
+                    completed = false,
+                    storyPageCount = 3L
+                )
+            }.isFailure
+        )
+        assertTrue(
+            runCatching {
+                UserDataRepository.validateProgressInputs(
+                    storyId = "lighthouse_signal",
+                    currentPage = 1L,
+                    positionMs = 1000L,
+                    durationMs = 8400L,
+                    completed = true,
+                    storyPageCount = 3L
+                )
+            }.isFailure
+        )
+        assertTrue(
+            runCatching {
+                UserDataRepository.validateProgressInputs(
+                    storyId = "lighthouse_signal",
+                    currentPage = 1L,
+                    positionMs = 9000L,
+                    durationMs = 8400L,
+                    completed = false,
+                    storyPageCount = 3L
+                )
+            }.isFailure
+        )
+    }
 }

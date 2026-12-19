@@ -48,50 +48,53 @@ data class ReadyStorySession(
     val totalVerifiedBytes: Long,
     val verifiedAssets: Map<String, VerifiedAssetRecord> = emptyMap()
 ) {
-    fun findLeftoverPartFiles(): List<String> {
-        if (!sessionDir.exists()) return emptyList()
-        return sessionDir.walkTopDown()
-            .filter { it.isFile && it.name.endsWith(".part") }
-            .map { it.relativeTo(sessionDir).path }
-            .toList()
-    }
+    fun findLeftoverPartFiles(fileOps: SessionFileOperations = DEFAULT_FILE_OPS): List<String> =
+        fileOps.findLeftoverPartFilesNoFollow(sessionDir)
 
-    fun verifyRequiredFilesPresent(): List<String> {
+    fun verifyRequiredFilesPresent(fileOps: SessionFileOperations = DEFAULT_FILE_OPS): List<String> {
         val missing = mutableListOf<String>()
-        if (!sessionDir.exists() || !sessionDir.isDirectory) {
+        if (!fileOps.isDirectoryNoFollow(sessionDir)) {
             return listOf("session_dir_missing")
         }
-        val leftoverParts = findLeftoverPartFiles()
+        val leftoverParts = findLeftoverPartFiles(fileOps)
         if (leftoverParts.isNotEmpty()) {
             missing += leftoverParts.map { "leftover_part:$it" }
         }
-        coverFile?.let { if (!it.exists() || !it.isFile || it.length() <= 0L) missing += it.name }
-        narrationFile?.let { if (!it.exists() || !it.isFile || it.length() <= 0L) missing += it.name }
+        coverFile?.let {
+            if (!fileOps.verifyRegularFileNoFollow(it, sessionDir)) missing += it.name
+        }
+        narrationFile?.let {
+            if (!fileOps.verifyRegularFileNoFollow(it, sessionDir)) missing += it.name
+        }
         manifest.pages.forEach { page ->
             val primary = pagePrimaryFiles[page.pageNumber]
-            if (primary == null || !primary.exists() || !primary.isFile || primary.length() <= 0L) {
+            if (primary == null || !fileOps.verifyRegularFileNoFollow(primary, sessionDir)) {
                 missing += page.primaryImagePath
             }
             if (page.secondaryImagePath != null) {
                 val sec = pageSecondaryFiles[page.pageNumber]
-                if (sec == null || !sec.exists() || !sec.isFile || sec.length() <= 0L) {
+                if (sec == null || !fileOps.verifyRegularFileNoFollow(sec, sessionDir)) {
                     missing += page.secondaryImagePath
                 }
             }
             if (page.audioClipPath != null) {
                 val clip = pageAudioFiles[page.pageNumber]
-                if (clip == null || !clip.exists() || !clip.isFile || clip.length() <= 0L) {
+                if (clip == null || !fileOps.verifyRegularFileNoFollow(clip, sessionDir)) {
                     missing += page.audioClipPath
                 }
             }
         }
         manifest.sfxEvents.filter { it.file.isNotBlank() }.forEach { evt ->
             val sfxFile = sfxFiles[evt.file]
-            if (sfxFile == null || !sfxFile.exists() || !sfxFile.isFile || sfxFile.length() <= 0L) {
+            if (sfxFile == null || !fileOps.verifyRegularFileNoFollow(sfxFile, sessionDir)) {
                 missing += evt.file
             }
         }
         return missing.distinct()
+    }
+
+    private companion object {
+        val DEFAULT_FILE_OPS: SessionFileOperations = NioSessionFileOperations()
     }
 }
 
@@ -146,7 +149,8 @@ sealed interface SessionPreparationState {
 
     data class Closed(
         val sessionId: String,
-        val storyId: String
+        val storyId: String,
+        val allCleaned: Boolean = true
     ) : SessionPreparationState
 
     data class Cancelled(
@@ -189,5 +193,7 @@ data class SessionCacheStats(
 data class SessionClearResult(
     val stats: SessionCacheStats,
     val allCleaned: Boolean,
-    val failedPaths: List<String> = emptyList()
+    val failedPaths: List<String> = emptyList(),
+    val legacyDatabaseCleaned: Boolean = true,
+    val pendingRetry: Boolean = !allCleaned
 )

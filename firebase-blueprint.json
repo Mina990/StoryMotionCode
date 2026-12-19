@@ -62,7 +62,7 @@
     },
     "UserProfile": {
       "title": "UserProfile",
-      "description": "Authenticated reader profile and preferences.",
+      "description": "Authenticated reader profile (with optional reader preferences deferred to Phase 6).",
       "type": "object",
       "properties": {
         "displayName": { "type": "string" },
@@ -72,7 +72,7 @@
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["displayName", "email", "preferences", "createdAt", "updatedAt"]
+      "required": ["displayName", "email", "createdAt", "updatedAt"]
     },
     "Favorite": {
       "title": "Favorite",

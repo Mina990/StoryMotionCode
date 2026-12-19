@@ -61,6 +61,7 @@ data class StoryDetailsUiState(
     val isOnline: Boolean = true,
     val isFavoriteUpdating: Boolean = false,
     val favoriteErrorMessage: String? = null,
+    val offlineActionBlocked: Boolean = false,
     val preparationState: SessionPreparationState = SessionPreparationState.Idle
 )
 
@@ -79,6 +80,7 @@ class StoryDetailsViewModel(
     private val progressRetryTrigger = MutableStateFlow(0)
     private val favoriteMutationPending = MutableStateFlow(false)
     private val favoriteError = MutableStateFlow<String?>(null)
+    private val offlineActionBlocked = MutableStateFlow(false)
 
     private val _enterReaderGateEvents = Channel<String>(Channel.BUFFERED)
     val enterReaderGateEvents = _enterReaderGateEvents.receiveAsFlow()
@@ -117,6 +119,14 @@ class StoryDetailsViewModel(
                         awaitingGateEntryForThisLaunch = false
                     }
                     else -> Unit
+                }
+            }
+        }
+        viewModelScope.launch {
+            storySessionManager.offlineBlockedEvents.collect { blockedStoryId ->
+                if (blockedStoryId == storyId) {
+                    awaitingGateEntryForThisLaunch = false
+                    offlineActionBlocked.value = true
                 }
             }
         }
@@ -196,9 +206,10 @@ class StoryDetailsViewModel(
         favoritesFlow,
         progressFlow,
         favoriteMutationPending,
-        favoriteError
-    ) { favLookup, progState, updating, favErr ->
-        UserStoryMeta(favLookup, progState, updating, favErr)
+        favoriteError,
+        offlineActionBlocked
+    ) { favLookup, progState, updating, favErr, offlineBlocked ->
+        UserStoryMeta(favLookup, progState, updating, favErr) to offlineBlocked
     }
 
     val uiState: StateFlow<StoryDetailsUiState> = combine(
@@ -206,7 +217,11 @@ class StoryDetailsViewModel(
         userStoryMetaFlow,
         connectivityChecker.observeConnectivity(),
         storySessionManager.state
-    ) { lookup, meta, isOnline, prepState ->
+    ) { lookup, metaPair, isOnline, prepState ->
+        val (meta, offlineBlocked) = metaPair
+        if (isOnline && offlineActionBlocked.value) {
+            offlineActionBlocked.value = false
+        }
         val loadState = when (lookup) {
             StoryLookup.Loading -> StoryDetailsLoadState.Loading
             is StoryLookup.Failed -> StoryDetailsLoadState.Error(lookup.message)
@@ -240,6 +255,7 @@ class StoryDetailsViewModel(
             isOnline = isOnline,
             isFavoriteUpdating = meta.isFavUpdating,
             favoriteErrorMessage = meta.favError,
+            offlineActionBlocked = offlineBlocked && !isOnline,
             preparationState = relevantPrepState
         )
     }.stateIn(
@@ -259,10 +275,15 @@ class StoryDetailsViewModel(
 
     fun toggleFavorite() {
         val current = (uiState.value.loadState as? StoryDetailsLoadState.Available) ?: return
+        if (!connectivityChecker.isOnlineNow()) {
+            offlineActionBlocked.value = true
+            return
+        }
         if (favoriteMutationPending.value) return
         val makeFav = !current.isFavorite
         favoriteMutationPending.value = true
         favoriteError.value = null
+        offlineActionBlocked.value = false
         viewModelScope.launch {
             val result = withContext(Dispatchers.IO) {
                 userDataRepositoryProvider().toggleFavorite(storyId, makeFav)
@@ -277,23 +298,36 @@ class StoryDetailsViewModel(
 
     fun dismissFavoriteError() {
         favoriteError.value = null
+        offlineActionBlocked.value = false
     }
 
     fun startReading() {
         val current = (uiState.value.loadState as? StoryDetailsLoadState.Available) ?: return
         val currentPrep = storySessionManager.state.value
-        if (currentPrep is SessionPreparationState.Ready &&
+        val online = connectivityChecker.isOnlineNow()
+        if (currentPrep is SessionPreparationState.Active &&
             currentPrep.session.ownerUid == currentUserId &&
             currentPrep.session.storySummary.id == current.summary.id &&
             currentPrep.session.storySummary.version == current.summary.version &&
-            connectivityChecker.isOnlineNow() &&
             currentPrep.session.verifyRequiredFilesPresent().isEmpty()
         ) {
             awaitingGateEntryForThisLaunch = false
             _enterReaderGateEvents.trySend(currentPrep.session.sessionId)
             return
         }
-        awaitingGateEntryForThisLaunch = true
+        if (currentPrep is SessionPreparationState.Ready &&
+            currentPrep.session.ownerUid == currentUserId &&
+            currentPrep.session.storySummary.id == current.summary.id &&
+            currentPrep.session.storySummary.version == current.summary.version &&
+            online &&
+            currentPrep.session.verifyRequiredFilesPresent().isEmpty()
+        ) {
+            awaitingGateEntryForThisLaunch = false
+            _enterReaderGateEvents.trySend(currentPrep.session.sessionId)
+            return
+        }
+        offlineActionBlocked.value = false
+        awaitingGateEntryForThisLaunch = online
         storySessionManager.startOrAttachPreparation(current.summary, currentUserId)
     }
 

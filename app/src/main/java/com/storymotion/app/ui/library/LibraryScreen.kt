@@ -120,6 +120,7 @@ fun LibraryScreen(
                     LibraryTopBar(
                         favoritesOnly = uiState.favoritesOnly,
                         isRefreshing = uiState.isRefreshing,
+                        isOnline = uiState.isOnline,
                         onRefresh = viewModel::refreshCatalog,
                         onToggleFavorites = viewModel::onToggleFavoritesFilter,
                         onOpenSettings = onOpenSettings
@@ -382,6 +383,7 @@ fun LibraryScreen(
                         item(key = "load_more_button") {
                             OutlinedButton(
                                 onClick = viewModel::loadMore,
+                                enabled = uiState.isOnline,
                                 border = BorderStroke(1.dp, SubtleBorder),
                                 shape = RoundedCornerShape(14.dp),
                                 modifier = Modifier
@@ -406,6 +408,7 @@ fun LibraryScreen(
 private fun LibraryTopBar(
     favoritesOnly: Boolean,
     isRefreshing: Boolean,
+    isOnline: Boolean,
     onRefresh: () -> Unit,
     onToggleFavorites: () -> Unit,
     onOpenSettings: () -> Unit
@@ -442,7 +445,7 @@ private fun LibraryTopBar(
 
         IconButton(
             onClick = onRefresh,
-            enabled = !isRefreshing,
+            enabled = isOnline && !isRefreshing,
             modifier = Modifier
                 .size(48.dp)
                 .clip(CircleShape)

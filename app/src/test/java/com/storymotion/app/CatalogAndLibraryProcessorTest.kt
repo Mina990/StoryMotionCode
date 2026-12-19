@@ -168,12 +168,18 @@ class CatalogAndLibraryProcessorTest {
     fun `userPreferences default schema map satisfies firestore rules schema contract`() {
         val prefsMap = UserPreferences().toMap()
         assertEquals(setOf("autoTurn", "narrationVolume", "sfxEnabled", "textScale"), prefsMap.keys)
-        assertEquals(true, prefsMap["autoTurn"])
+        assertEquals(false, prefsMap["autoTurn"])
         assertEquals(true, prefsMap["sfxEnabled"])
         val vol = prefsMap["narrationVolume"] as Double
         val scale = prefsMap["textScale"] as Double
         assertTrue(vol in 0.0..1.0)
         assertTrue(scale in 0.8..2.0)
+
+        val defaultProfile = com.storymotion.app.model.UserProfile(uid = "u1", displayName = "Reader", email = "r@example.com")
+        assertFalse(defaultProfile.preferences.autoTurn)
+        assertEquals(1.0, defaultProfile.preferences.narrationVolume, 0.0)
+        assertTrue(defaultProfile.preferences.sfxEnabled)
+        assertEquals(1.0, defaultProfile.preferences.textScale, 0.0)
     }
 
     @Test

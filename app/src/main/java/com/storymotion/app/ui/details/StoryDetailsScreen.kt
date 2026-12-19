@@ -432,7 +432,7 @@ fun StoryDetailsScreen(
                         // Favorite toggle
                         OutlinedButton(
                             onClick = viewModel::toggleFavorite,
-                            enabled = !uiState.isFavoriteUpdating,
+                            enabled = uiState.isOnline && !uiState.isFavoriteUpdating,
                             border = BorderStroke(1.dp, if (state.isFavorite) RoyalGold else SubtleBorder),
                             shape = RoundedCornerShape(14.dp),
                             modifier = Modifier
@@ -482,6 +482,26 @@ fun StoryDetailsScreen(
                                 text = stringResource(R.string.details_start_reading),
                                 style = MaterialTheme.typography.labelLarge
                             )
+                        }
+
+                        if (uiState.offlineActionBlocked && uiState.preparationState == SessionPreparationState.Idle) {
+                            Card(
+                                colors = CardDefaults.cardColors(
+                                    containerColor = MaterialTheme.colorScheme.error.copy(alpha = 0.14f)
+                                ),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.55f)),
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("details_offline_action_blocked_banner")
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.prep_error_offline),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.padding(14.dp)
+                                )
+                            }
                         }
 
                         PreparationStatusCard(

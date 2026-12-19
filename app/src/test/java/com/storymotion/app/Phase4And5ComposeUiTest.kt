@@ -32,6 +32,9 @@ import com.storymotion.app.data.remote.CatalogPage
 import com.storymotion.app.data.remote.NetworkConnectivityChecker
 import com.storymotion.app.data.remote.StoryCatalogSource
 import com.storymotion.app.data.remote.UserDataSource
+import com.storymotion.app.data.session.NioSessionFileOperations
+import com.storymotion.app.data.session.SafeDeleteOutcome
+import com.storymotion.app.data.session.SessionFileOperations
 import com.storymotion.app.data.session.SessionPreparationState
 import com.storymotion.app.data.session.StorySessionManager
 import com.storymotion.app.model.CatalogRecord
@@ -485,7 +488,7 @@ class Phase4And5ComposeUiTest {
     }
 
     @Test
-    fun `connectivity loss at active gate cleans session returns to Library preserves filters and does not auto-reopen`() {
+    fun `connectivity loss during preparation gate cleans session returns to Library preserves filters and does not auto-reopen`() {
         val sessionsDir = tempFolder.newFolder("gate_sessions_offline")
         val connectivity = FakeConnectivity(true)
         val manager = StorySessionManager(
@@ -496,7 +499,8 @@ class Phase4And5ComposeUiTest {
             availableBytesProvider = { 512L * 1024L * 1024L },
             allowLocalHttpForTests = true
         )
-        val moon = registerV3Story("/off_moon", "off_moon", "Moon Harbor", "Mystery")
+        // Slow narration download so connectivity loss strikes while in the Gate preparation phase (before Active).
+        val moon = registerV3Story("/off_moon", "off_moon", "Moon Harbor", "Mystery", narrationDelayMs = 1500L)
         val sun = registerV3Story("/off_sun", "off_sun", "Sun Valley", "Adventure")
         val catalog = FakeStoryCatalog(listOf(moon, sun))
         val userData = FakeUserData()
@@ -592,16 +596,21 @@ class Phase4And5ComposeUiTest {
             composeRule.onAllNodesWithTag("start_reading_button").fetchSemanticsNodes().isNotEmpty()
         }
         composeRule.onNodeWithTag("start_reading_button").performScrollTo().performClick()
-        composeRule.waitUntil(8000L) {
-            composeRule.onAllNodesWithTag("reader_gate_ready_card").fetchSemanticsNodes().isNotEmpty()
+        composeRule.waitUntil(5000L) {
+            composeRule.onAllNodesWithTag("prep_progress_card").fetchSemanticsNodes().isNotEmpty()
         }
 
-        // Lose internet while at ReaderEntryGateScreen
+        // Lose internet during Gate preparation -> cancels download, wipes temp files, shows offline banner
         connectivity.state.value = false
         composeRule.waitUntil(5000L) {
-            composeRule.onAllNodesWithTag("library_session_offline_notice").fetchSemanticsNodes().isNotEmpty()
+            manager.state.value is SessionPreparationState.ConnectivityLost &&
+                composeRule.onAllNodesWithTag("prep_error_banner").fetchSemanticsNodes().isNotEmpty()
         }
-        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("details_back_button").performScrollTo().performClick()
+        composeRule.waitUntil(5000L) {
+            ShadowLooper.idleMainLooper()
+            composeRule.onAllNodesWithTag("library_list").fetchSemanticsNodes().isNotEmpty()
+        }
         assertEquals(StoryMotionRoutes.LIBRARY, currentRoute)
         assertEquals("Moon", libraryVm.uiState.value.searchQuery)
         assertEquals("Mystery", libraryVm.uiState.value.selectedCategory)
@@ -611,7 +620,67 @@ class Phase4And5ComposeUiTest {
         connectivity.state.value = true
         composeRule.waitForIdle()
         assertEquals(StoryMotionRoutes.LIBRARY, currentRoute)
+        assertTrue(manager.state.value is SessionPreparationState.Idle || manager.state.value is SessionPreparationState.ConnectivityLost)
         assertEquals(0, composeRule.onAllNodesWithTag("reader_gate_ready_card").fetchSemanticsNodes().size)
+    }
+
+    @Test
+    fun `connectivity loss after Active Reader entry preserves session offline with notice banner and cleans on manual close`() {
+        val sessionsDir = tempFolder.newFolder("active_offline_ui")
+        val connectivity = FakeConnectivity(true)
+        val manager = StorySessionManager(
+            sessionsRootDir = sessionsDir,
+            legacyFilesRootDir = null,
+            okHttpClient = OkHttpClient(),
+            connectivityChecker = connectivity,
+            availableBytesProvider = { 512L * 1024L * 1024L },
+            allowLocalHttpForTests = true
+        )
+        val moon = registerV3Story("/act_moon", "act_moon", "Moon Active", "Mystery")
+        manager.startOrAttachPreparation(moon, "uid_1")
+        val deadline = System.currentTimeMillis() + 6000L
+        while (manager.state.value !is SessionPreparationState.Ready && System.currentTimeMillis() < deadline) {
+            Thread.sleep(20L)
+        }
+        val ready = manager.state.value as SessionPreparationState.Ready
+        var closedToLibrary = false
+        var offlineLostTriggered = false
+
+        composeRule.setContent {
+            StoryMotionTheme {
+                ReaderEntryGateScreen(
+                    sessionId = ready.session.sessionId,
+                    currentUserId = "uid_1",
+                    sessionManager = manager,
+                    connectivityChecker = connectivity,
+                    onCloseAndReturn = { closedToLibrary = true },
+                    onConnectivityLostToLibrary = { offlineLostTriggered = true }
+                )
+            }
+        }
+
+        composeRule.waitUntil(5000L) {
+            manager.state.value is SessionPreparationState.Active &&
+                composeRule.onAllNodesWithTag("reader_gate_ready_card").fetchSemanticsNodes().isNotEmpty()
+        }
+
+        // Drop internet AFTER Active state is reached -> Reader continues offline cleanly with notice banner
+        connectivity.state.value = false
+        composeRule.waitUntil(5000L) {
+            composeRule.onAllNodesWithTag("reader_gate_offline_continuation_banner").fetchSemanticsNodes().isNotEmpty()
+        }
+        assertFalse("Active session must NOT auto-close on connectivity loss", offlineLostTriggered)
+        assertTrue("Active session dir must stay intact offline", ready.session.sessionDir.exists())
+        assertTrue(manager.state.value is SessionPreparationState.Active)
+
+        // Manual Close while STILL offline must clean temp files and close cleanly
+        composeRule.onNodeWithTag("reader_gate_close_button").performScrollTo().performClick()
+        composeRule.waitUntil(5000L) {
+            ShadowLooper.idleMainLooper()
+            closedToLibrary
+        }
+        assertTrue(manager.state.value is SessionPreparationState.Closed)
+        assertFalse(ready.session.sessionDir.exists())
     }
 
     @Test
@@ -1057,5 +1126,65 @@ class Phase4And5ComposeUiTest {
         assertEquals(1, vm.telemetrySnapshot.value.refreshRequests)
         composeRule.onNodeWithTag("library_list").performScrollToNode(hasTestTag("story_card_lib_ref"))
         composeRule.onNodeWithTag("story_card_lib_ref").assertIsDisplayed()
+    }
+
+    @Test
+    fun `settingsScreen shows cache error feedback banner when inactive cache deletion fails`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val sessionsDir = tempFolder.newFolder("settings_err_sessions")
+        File(sessionsDir, "locked_stale").apply {
+            mkdirs()
+            File(this, "stale.bin").writeText("123456")
+        }
+        val failingFileOps = object : SessionFileOperations by NioSessionFileOperations() {
+            override fun deleteTreeSafely(target: File, boundaryRoot: File?): SafeDeleteOutcome {
+                return if (target.name == "locked_stale") {
+                    SafeDeleteOutcome(allCleaned = false, failedEntries = listOf("locked_stale/stale.bin"))
+                } else {
+                    NioSessionFileOperations().deleteTreeSafely(target, boundaryRoot)
+                }
+            }
+        }
+        val manager = StorySessionManager(
+            sessionsRootDir = sessionsDir,
+            legacyFilesRootDir = null,
+            okHttpClient = OkHttpClient(),
+            connectivityChecker = FakeConnectivity(true),
+            availableBytesProvider = { 512L * 1024L * 1024L },
+            allowLocalHttpForTests = true,
+            fileOps = failingFileOps
+        )
+        val settingsVm = SettingsViewModel(
+            currentUserId = "uid_1",
+            fallbackName = "Reader",
+            fallbackEmail = "reader@example.com",
+            fallbackPhotoUrl = null,
+            authRepository = FakeAuthPort(),
+            userDataRepositoryProvider = { FakeUserData() },
+            preferencesDataStore = UserPreferencesDataStore(context),
+            storySessionManager = manager
+        )
+
+        composeRule.setContent {
+            StoryMotionTheme {
+                SettingsScreen(
+                    viewModel = settingsVm,
+                    onBack = {},
+                    onLocaleChanged = {}
+                )
+            }
+        }
+
+        composeRule.waitUntil(5000L) {
+            composeRule.onAllNodesWithTag("clear_inactive_cache_button").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag("clear_inactive_cache_button").performScrollTo().performClick()
+        composeRule.waitUntil(5000L) {
+            composeRule.onAllNodesWithTag("settings_feedback_banner").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag("settings_feedback_banner").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("could not be removed", substring = true)
+            .performScrollTo()
+            .assertIsDisplayed()
     }
 }

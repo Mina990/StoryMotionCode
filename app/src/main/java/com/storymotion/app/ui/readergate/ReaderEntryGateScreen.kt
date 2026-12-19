@@ -22,6 +22,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.Button
@@ -105,7 +106,8 @@ fun ReaderEntryGateScreen(
     LaunchedEffect(isOnline, prepState, isClosing) {
         if (isClosing) return@LaunchedEffect
         val isConnectivityLostState = prepState is SessionPreparationState.ConnectivityLost
-        if (!isOnline || isConnectivityLostState) {
+        val activeSessionOfflineAllowed = prepState is SessionPreparationState.Active
+        if (isConnectivityLostState || (!isOnline && !activeSessionOfflineAllowed)) {
             triggerUnifiedClose(offlineLost = true)
         }
     }
@@ -230,6 +232,34 @@ fun ReaderEntryGateScreen(
                             style = MaterialTheme.typography.displaySmall,
                             color = MaterialTheme.colorScheme.onSurface
                         )
+
+                        if (!isOnline && prepState is SessionPreparationState.Active) {
+                            Card(
+                                colors = CardDefaults.cardColors(containerColor = RoyalGold.copy(alpha = 0.14f)),
+                                border = BorderStroke(1.dp, RoyalGold.copy(alpha = 0.55f)),
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("reader_gate_offline_continuation_banner")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(14.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.CloudOff,
+                                        contentDescription = null,
+                                        tint = RoyalGold
+                                    )
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Text(
+                                        text = stringResource(R.string.reader_gate_offline_continuation),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                            }
+                        }
 
                         Card(
                             colors = CardDefaults.cardColors(containerColor = CardSurface),

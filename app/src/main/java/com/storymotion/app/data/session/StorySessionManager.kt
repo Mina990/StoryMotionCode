@@ -23,8 +23,11 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -58,7 +61,7 @@ import kotlin.coroutines.resumeWithException
 class StorySessionManager(
     private val sessionsRootDir: File,
     private val legacyFilesRootDir: File?,
-    private val legacyDatabaseDeleter: () -> Unit = {},
+    private val legacyDatabaseDeleter: () -> Boolean = { true },
     okHttpClient: OkHttpClient,
     private val connectivityChecker: NetworkConnectivityChecker,
     private val availableBytesProvider: (File) -> Long = { dir ->
@@ -70,7 +73,9 @@ class StorySessionManager(
     private val minStorageHeadroomBytes: Long = DEFAULT_MIN_HEADROOM_BYTES,
     private val maxConcurrentDownloads: Int = DEFAULT_CONCURRENCY,
     private val allowLocalHttpForTests: Boolean = false,
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val fileOps: SessionFileOperations = NioSessionFileOperations(),
+    private val onBeforeAssetReVerify: suspend (String) -> Unit = {}
 ) {
     private val safeHttpClient: OkHttpClient = okHttpClient.newBuilder()
         .followRedirects(false)
@@ -88,6 +93,15 @@ class StorySessionManager(
 
     private val _cacheStats = MutableStateFlow(SessionCacheStats())
     val cacheStats: StateFlow<SessionCacheStats> = _cacheStats.asStateFlow()
+
+    private val _cleanupNeedsRetry = MutableStateFlow(false)
+    val cleanupNeedsRetry: StateFlow<Boolean> = _cleanupNeedsRetry.asStateFlow()
+
+    private val _lastCleanupResult = MutableStateFlow<SessionClearResult?>(null)
+    val lastCleanupResult: StateFlow<SessionClearResult?> = _lastCleanupResult.asStateFlow()
+
+    private val _offlineBlockedEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    val offlineBlockedEvents: SharedFlow<String> = _offlineBlockedEvents.asSharedFlow()
 
     @Volatile
     private var currentJob: Job? = null
@@ -129,10 +143,55 @@ class StorySessionManager(
                     return@withLock
                 }
 
+                val online = connectivityChecker.isOnlineNow()
                 val requestKey = Triple(currentUid, story.id, story.version)
-                val existingSession = when (val existingState = _state.value) {
-                    is SessionPreparationState.Ready -> existingState.session
-                    is SessionPreparationState.Active -> existingState.session
+                val currentState = _state.value
+
+                if (!online) {
+                    if (currentState is SessionPreparationState.Active &&
+                        currentState.session.ownerUid == currentUid &&
+                        currentState.session.sessionId in activeRegistry &&
+                        currentState.session.verifyRequiredFilesPresent(fileOps).isEmpty()
+                    ) {
+                        if (currentState.session.storySummary.id == story.id &&
+                            currentState.session.storySummary.version == story.version
+                        ) {
+                            // Allow re-entering the already-Active verified offline story without network.
+                            return@withLock
+                        } else {
+                            // Finding H: Offline continuation must never permit opening a new story or
+                            // disrupting the currently Active verified offline session.
+                            _offlineBlockedEvents.tryEmit(story.id)
+                            return@withLock
+                        }
+                    }
+
+                    if (currentState is SessionPreparationState.Ready &&
+                        currentState.session.ownerUid == currentUid
+                    ) {
+                        // Finding H: Ready (not-yet-Active) sessions cancel and clean up when offline.
+                        val outcome = cleanupSessionLocked(
+                            currentState.session.sessionId,
+                            currentState.session.sessionDir
+                        )
+                        recordCleanupOutcomeLocked(outcome)
+                        _state.value = SessionPreparationState.ConnectivityLost(
+                            storyId = currentState.session.storySummary.id,
+                            sessionId = currentState.session.sessionId
+                        )
+                        refreshCacheStatsInternal()
+                        return@withLock
+                    }
+
+                    cancelCurrentInternalLocked(clearReadySession = true)
+                    _state.value = SessionPreparationState.Error(story.id, SessionPreparationError.Offline)
+                    refreshCacheStatsInternal()
+                    return@withLock
+                }
+
+                val existingSession = when (currentState) {
+                    is SessionPreparationState.Ready -> currentState.session
+                    is SessionPreparationState.Active -> currentState.session
                     else -> null
                 }
                 if (existingSession != null &&
@@ -140,13 +199,8 @@ class StorySessionManager(
                     existingSession.storySummary.id == story.id &&
                     existingSession.storySummary.version == story.version &&
                     existingSession.sessionId in activeRegistry &&
-                    existingSession.verifyRequiredFilesPresent().isEmpty()
+                    existingSession.verifyRequiredFilesPresent(fileOps).isEmpty()
                 ) {
-                    if (!connectivityChecker.isOnlineNow()) {
-                        cleanupSessionLocked(existingSession.sessionId, existingSession.sessionDir)
-                        _state.value = SessionPreparationState.ConnectivityLost(story.id, existingSession.sessionId)
-                        refreshCacheStatsInternal()
-                    }
                     return@withLock
                 }
 
@@ -208,45 +262,244 @@ class StorySessionManager(
         }
     }
 
+    private sealed interface ActivateCandidate {
+        data class AlreadyActive(val session: ReadyStorySession) : ActivateCandidate
+        data class NeedsVerification(val session: ReadyStorySession, val generation: Long) : ActivateCandidate
+        data object Failed : ActivateCandidate
+    }
+
     suspend fun activateSession(sessionId: String, currentUid: String?): ReadyStorySession? =
-        withContext(NonCancellable + ioDispatcher) {
-            requestMutex.withLock {
-                val candidate = _state.value.sessionForIdOrNull(sessionId) ?: return@withLock null
+        withContext(ioDispatcher) {
+            val gateCandidate = requestMutex.withLock {
+                val currentState = _state.value
+                val candidate = currentState.sessionForIdOrNull(sessionId) ?: return@withLock null
                 if (currentUid.isNullOrBlank() || candidate.ownerUid != currentUid) {
                     return@withLock null
                 }
                 if (sessionId !in activeRegistry) {
                     return@withLock null
                 }
+
+                if (currentState is SessionPreparationState.Active) {
+                    // Already Active (e.g. configuration change / rotation): fast-path regular-file check,
+                    // allow offline continuation, and do NOT re-hash all assets on recompositions/rotations.
+                    val missing = candidate.verifyRequiredFilesPresent(fileOps)
+                    if (missing.isNotEmpty()) {
+                        val outcome = cleanupSessionLocked(sessionId, candidate.sessionDir)
+                        recordCleanupOutcomeLocked(outcome)
+                        _state.value = SessionPreparationState.Error(
+                            storyId = candidate.storySummary.id,
+                            error = SessionPreparationError.CacheEvicted(missing)
+                        )
+                        refreshCacheStatsInternal()
+                        return@withLock ActivateCandidate.Failed
+                    }
+                    return@withLock ActivateCandidate.AlreadyActive(candidate)
+                }
+
+                // State is Ready (entering Reader): reject and clean up if offline (Finding H).
                 if (!connectivityChecker.isOnlineNow()) {
-                    cleanupSessionLocked(sessionId, candidate.sessionDir)
+                    val outcome = cleanupSessionLocked(sessionId, candidate.sessionDir)
+                    recordCleanupOutcomeLocked(outcome)
                     _state.value = SessionPreparationState.ConnectivityLost(candidate.storySummary.id, sessionId)
                     refreshCacheStatsInternal()
-                    return@withLock null
+                    return@withLock ActivateCandidate.Failed
                 }
-                val missing = candidate.verifyRequiredFilesPresent()
-                if (missing.isNotEmpty()) {
-                    cleanupSessionLocked(sessionId, candidate.sessionDir)
-                    _state.value = SessionPreparationState.Error(
-                        storyId = candidate.storySummary.id,
-                        error = SessionPreparationError.CacheEvicted(missing)
-                    )
-                    refreshCacheStatsInternal()
-                    return@withLock null
+
+                ActivateCandidate.NeedsVerification(candidate, generationCounter.get())
+            } ?: return@withContext null
+
+            val candidate = when (gateCandidate) {
+                is ActivateCandidate.AlreadyActive -> return@withContext gateCandidate.session
+                ActivateCandidate.Failed -> return@withContext null
+                is ActivateCandidate.NeedsVerification -> gateCandidate.session
+            }
+            val capturedGeneration = gateCandidate.generation
+
+            try {
+                reVerifySessionAssetsAtReaderEntry(candidate)
+            } catch (e: CancellationException) {
+                withContext(NonCancellable) {
+                    requestMutex.withLock {
+                        val stillTracked = sessionId in activeRegistry ||
+                            _state.value.sessionForIdOrNull(sessionId) != null
+                        if (stillTracked) {
+                            val outcome = cleanupSessionLocked(sessionId, candidate.sessionDir)
+                            recordCleanupOutcomeLocked(outcome)
+                            val cur = _state.value
+                            if (cur is SessionPreparationState.Ready && cur.session.sessionId == sessionId) {
+                                _state.value = SessionPreparationState.Cancelled(candidate.storySummary.id)
+                            }
+                            refreshCacheStatsInternal()
+                        }
+                    }
                 }
-                if (_state.value !is SessionPreparationState.Active) {
+                throw e
+            } catch (e: SessionFailureException) {
+                withContext(NonCancellable) {
+                    requestMutex.withLock {
+                        val stillTracked = sessionId in activeRegistry ||
+                            _state.value.sessionForIdOrNull(sessionId) != null
+                        if (stillTracked || _state.value is SessionPreparationState.Ready) {
+                            val outcome = cleanupSessionLocked(sessionId, candidate.sessionDir)
+                            recordCleanupOutcomeLocked(outcome)
+                            _state.value = SessionPreparationState.Error(candidate.storySummary.id, e.error)
+                            refreshCacheStatsInternal()
+                        }
+                    }
+                }
+                return@withContext null
+            } catch (e: Exception) {
+                withContext(NonCancellable) {
+                    requestMutex.withLock {
+                        val stillTracked = sessionId in activeRegistry ||
+                            _state.value.sessionForIdOrNull(sessionId) != null
+                        if (stillTracked) {
+                            val outcome = cleanupSessionLocked(sessionId, candidate.sessionDir)
+                            recordCleanupOutcomeLocked(outcome)
+                            _state.value = SessionPreparationState.Error(
+                                candidate.storySummary.id,
+                                SessionPreparationError.StorageFailure(
+                                    e.message ?: "Reader-entry asset verification failed."
+                                )
+                            )
+                            refreshCacheStatsInternal()
+                        }
+                    }
+                }
+                return@withContext null
+            }
+
+            withContext(NonCancellable) {
+                requestMutex.withLock {
+                    if (generationCounter.get() != capturedGeneration) return@withLock null
+                    val currentState = _state.value
+                    if (currentState !is SessionPreparationState.Ready ||
+                        currentState.session.sessionId != sessionId ||
+                        currentState.session.ownerUid != currentUid ||
+                        sessionId !in activeRegistry
+                    ) {
+                        return@withLock null
+                    }
+                    if (!connectivityChecker.isOnlineNow()) {
+                        val outcome = cleanupSessionLocked(sessionId, candidate.sessionDir)
+                        recordCleanupOutcomeLocked(outcome)
+                        _state.value = SessionPreparationState.ConnectivityLost(candidate.storySummary.id, sessionId)
+                        refreshCacheStatsInternal()
+                        return@withLock null
+                    }
+                    val missingAfterHash = candidate.verifyRequiredFilesPresent(fileOps)
+                    if (missingAfterHash.isNotEmpty()) {
+                        val outcome = cleanupSessionLocked(sessionId, candidate.sessionDir)
+                        recordCleanupOutcomeLocked(outcome)
+                        _state.value = SessionPreparationState.Error(
+                            storyId = candidate.storySummary.id,
+                            error = SessionPreparationError.CacheEvicted(missingAfterHash)
+                        )
+                        refreshCacheStatsInternal()
+                        return@withLock null
+                    }
                     _state.value = SessionPreparationState.Active(candidate)
+                    refreshCacheStatsInternal()
+                    candidate
                 }
-                candidate
             }
         }
 
-    suspend fun closeSession(sessionId: String, expectedOwnerUid: String? = null) {
+    private suspend fun reVerifySessionAssetsAtReaderEntry(candidate: ReadyStorySession) {
+        val missing = candidate.verifyRequiredFilesPresent(fileOps)
+        if (missing.isNotEmpty()) {
+            throw SessionFailureException(SessionPreparationError.CacheEvicted(missing))
+        }
+
+        for (req in candidate.manifest.requiredAssets) {
+            kotlin.coroutines.coroutineContext.ensureActive()
+            onBeforeAssetReVerify(req.relativePath)
+            kotlin.coroutines.coroutineContext.ensureActive()
+
+            val targetFile = resolveCanonicalSessionChild(candidate.sessionDir, req.relativePath)
+            if (!fileOps.verifyRegularFileNoFollow(targetFile, candidate.sessionDir)) {
+                throw SessionFailureException(
+                    SessionPreparationError.IntegrityVerificationFailed(
+                        req.relativePath,
+                        "Required session asset is missing or failed NOFOLLOW regular-file safety check."
+                    )
+                )
+            }
+
+            val (actualSize, actualSha256) = computeStreamingSizeAndSha256Cancellable(targetFile)
+            if (actualSize <= 0L) {
+                throw SessionFailureException(
+                    SessionPreparationError.IntegrityVerificationFailed(
+                        req.relativePath,
+                        "Verified session asset was 0 bytes at Reader entry."
+                    )
+                )
+            }
+            req.expectedSizeBytes?.let { expectedSize ->
+                if (actualSize != expectedSize) {
+                    throw SessionFailureException(
+                        SessionPreparationError.IntegrityVerificationFailed(
+                            req.relativePath,
+                            "Reader-entry size mismatch: expected $expectedSize, got $actualSize."
+                        )
+                    )
+                }
+            }
+
+            val recorded = candidate.verifiedAssets[req.relativePath]
+            if (recorded != null && recorded.actualSizeBytes != actualSize) {
+                throw SessionFailureException(
+                    SessionPreparationError.IntegrityVerificationFailed(
+                        req.relativePath,
+                        "Reader-entry file size drifted from verified download (${recorded.actualSizeBytes} != $actualSize)."
+                    )
+                )
+            }
+
+            req.expectedSha256?.let { expectedSha ->
+                if (!actualSha256.equals(expectedSha, ignoreCase = true)) {
+                    throw SessionFailureException(
+                        SessionPreparationError.IntegrityVerificationFailed(
+                            req.relativePath,
+                            "Reader-entry SHA-256 mismatch against manifest digest."
+                        )
+                    )
+                }
+            }
+
+            if (recorded != null && recorded.actualSha256.isNotBlank() &&
+                !actualSha256.equals(recorded.actualSha256, ignoreCase = true)
+            ) {
+                throw SessionFailureException(
+                    SessionPreparationError.IntegrityVerificationFailed(
+                        req.relativePath,
+                        "Reader-entry SHA-256 mismatch against downloaded session digest."
+                    )
+                )
+            }
+
+            when (val sniff = MediaFormatSniffer.verifyFileFormat(targetFile, req.relativePath, req.expectedMimeType)) {
+                is MediaFormatSniffer.SniffResult.Valid -> Unit
+                is MediaFormatSniffer.SniffResult.Invalid -> {
+                    throw SessionFailureException(
+                        SessionPreparationError.InvalidMediaFormat(req.relativePath, sniff.reason)
+                    )
+                }
+            }
+        }
+    }
+
+    suspend fun closeSession(sessionId: String, expectedOwnerUid: String? = null): SessionClearResult =
         withContext(NonCancellable + ioDispatcher) {
             requestMutex.withLock {
                 val existing = _state.value.sessionForIdOrNull(sessionId)
                 if (existing != null && expectedOwnerUid != null && existing.ownerUid != expectedOwnerUid) {
-                    return@withLock
+                    val stats = refreshCacheStatsInternal()
+                    return@withLock SessionClearResult(
+                        stats = stats,
+                        allCleaned = true
+                    )
                 }
 
                 val storyId = existing?.storySummary?.id ?: when (val s = _state.value) {
@@ -261,20 +514,33 @@ class StorySessionManager(
                     _state.value = SessionPreparationState.Closing(sessionId, storyId)
                 }
 
-                if (pendingSessionDir?.name == sessionId) {
+                val cancelOutcome = if (pendingSessionDir?.name == sessionId) {
                     cancelCurrentInternalLocked(clearReadySession = false)
+                } else {
+                    SafeDeleteOutcome(allCleaned = true)
                 }
 
                 val targetDir = existing?.sessionDir ?: File(sessionsRootDir, sessionId)
-                cleanupSessionLocked(sessionId, targetDir)
+                val closeOutcome = cleanupSessionLocked(sessionId, targetDir)
 
-                refreshCacheStatsInternal()
-                _state.value = SessionPreparationState.Closed(sessionId, storyId)
+                val allFailed = (cancelOutcome.failedEntries + closeOutcome.failedEntries).distinct()
+                val allCleaned = cancelOutcome.allCleaned && closeOutcome.allCleaned && allFailed.isEmpty()
+
+                val stats = refreshCacheStatsInternal()
+                val result = SessionClearResult(
+                    stats = stats,
+                    allCleaned = allCleaned,
+                    failedPaths = allFailed,
+                    legacyDatabaseCleaned = true,
+                    pendingRetry = !allCleaned
+                )
+                recordClearResultLocked(result)
+                _state.value = SessionPreparationState.Closed(sessionId, storyId, allCleaned = allCleaned)
+                result
             }
         }
-    }
 
-    suspend fun onSignOutCleanup(signedOutUid: String? = null) {
+    suspend fun onSignOutCleanup(signedOutUid: String? = null): SessionClearResult =
         withContext(NonCancellable + ioDispatcher) {
             requestMutex.withLock {
                 val activeOwnerUid = when (val s = _state.value) {
@@ -283,80 +549,89 @@ class StorySessionManager(
                     else -> lastAttemptedUid
                 }
                 if (signedOutUid != null && activeOwnerUid != null && activeOwnerUid != signedOutUid) {
-                    // Protect another user's active/pending session; clean only unreferenced dirs
-                    if (sessionsRootDir.exists() && sessionsRootDir.isDirectory) {
-                        sessionsRootDir.listFiles()?.forEach { child ->
-                            if (child.isDirectory && child.name !in activeRegistry) {
-                                deleteDirectoryVerified(child)
-                            }
-                        }
-                    }
-                    refreshCacheStatsInternal()
-                    return@withLock
+                    // Protect another user's active/pending session; clean only unreferenced dirs safely.
+                    val outcome = cleanUnreferencedSessionChildrenLocked()
+                    val stats = refreshCacheStatsInternal()
+                    val result = SessionClearResult(
+                        stats = stats,
+                        allCleaned = outcome.allCleaned,
+                        failedPaths = outcome.failedEntries,
+                        legacyDatabaseCleaned = true,
+                        pendingRetry = !outcome.allCleaned
+                    )
+                    recordClearResultLocked(result)
+                    return@withLock result
                 }
-                cancelCurrentInternalLocked(clearReadySession = true)
+                val cancelOutcome = cancelCurrentInternalLocked(clearReadySession = true)
                 activeRegistry.clear()
-                deleteDirectoryVerified(sessionsRootDir)
+                val rootOutcome = fileOps.deleteTreeSafely(sessionsRootDir, boundaryRoot = sessionsRootDir)
                 _state.value = SessionPreparationState.Idle
                 lastAttemptedStory = null
                 lastAttemptedUid = null
-                refreshCacheStatsInternal()
+
+                val allFailed = (cancelOutcome.failedEntries + rootOutcome.failedEntries).distinct()
+                val allCleaned = cancelOutcome.allCleaned && rootOutcome.allCleaned && allFailed.isEmpty()
+                val stats = refreshCacheStatsInternal()
+                val result = SessionClearResult(
+                    stats = stats,
+                    allCleaned = allCleaned,
+                    failedPaths = allFailed,
+                    legacyDatabaseCleaned = true,
+                    pendingRetry = !allCleaned
+                )
+                recordClearResultLocked(result)
+                result
             }
         }
-    }
 
     suspend fun cleanupStaleAndLegacyStorage(): SessionClearResult = withContext(ioDispatcher) {
         requestMutex.withLock {
-            val failedPaths = mutableListOf<String>()
-            if (sessionsRootDir.exists() && sessionsRootDir.isDirectory) {
-                sessionsRootDir.listFiles()?.forEach { child ->
-                    if (child.isDirectory && child.name !in activeRegistry) {
-                        val (ok, failures) = deleteDirectoryVerified(child)
-                        if (!ok) failedPaths += failures
-                    } else if (child.isFile) {
-                        if (!child.delete() && child.exists()) {
-                            failedPaths += child.absolutePath
-                        }
-                    }
-                }
+            val failedEntries = mutableListOf<String>()
+            val sessionsOutcome = cleanUnreferencedSessionChildrenLocked()
+            if (!sessionsOutcome.allCleaned) {
+                failedEntries += sessionsOutcome.failedEntries
             }
+
             legacyFilesRootDir?.let { legacy ->
-                if (legacy.exists()) {
-                    val (ok, failures) = deleteDirectoryVerified(legacy)
-                    if (!ok) failedPaths += failures
+                val legacyOutcome = fileOps.deleteTreeSafely(legacy, boundaryRoot = null)
+                if (!legacyOutcome.allCleaned) {
+                    failedEntries += legacyOutcome.failedEntries
                 }
             }
-            runCatching { legacyDatabaseDeleter() }
+
+            val legacyDbCleaned = runCatching { legacyDatabaseDeleter() }.getOrElse { false }
+            if (!legacyDbCleaned) {
+                failedEntries += "legacy_db:$LEGACY_ROOM_DB_NAME"
+            }
+
+            val distinctFailed = failedEntries.distinct()
+            val allCleaned = sessionsOutcome.allCleaned && legacyDbCleaned && distinctFailed.isEmpty()
             val stats = refreshCacheStatsInternal()
-            SessionClearResult(
+            val result = SessionClearResult(
                 stats = stats,
-                allCleaned = failedPaths.isEmpty(),
-                failedPaths = failedPaths.distinct()
+                allCleaned = allCleaned,
+                failedPaths = distinctFailed,
+                legacyDatabaseCleaned = legacyDbCleaned,
+                pendingRetry = !allCleaned
             )
+            recordClearResultLocked(result)
+            result
         }
     }
 
     suspend fun clearInactiveCache(): SessionClearResult = withContext(ioDispatcher) {
         requestMutex.withLock {
-            val failedPaths = mutableListOf<String>()
-            if (sessionsRootDir.exists() && sessionsRootDir.isDirectory) {
-                sessionsRootDir.listFiles()?.forEach { child ->
-                    if (child.isDirectory && child.name !in activeRegistry) {
-                        val (ok, failures) = deleteDirectoryVerified(child)
-                        if (!ok) failedPaths += failures
-                    } else if (child.isFile) {
-                        if (!child.delete() && child.exists()) {
-                            failedPaths += child.absolutePath
-                        }
-                    }
-                }
-            }
+            val outcome = cleanUnreferencedSessionChildrenLocked()
             val stats = refreshCacheStatsInternal()
-            SessionClearResult(
+            val result = SessionClearResult(
                 stats = stats,
-                allCleaned = failedPaths.isEmpty(),
-                failedPaths = failedPaths.distinct()
+                allCleaned = outcome.allCleaned,
+                failedPaths = outcome.failedEntries,
+                legacyDatabaseCleaned = true,
+                pendingRetry = !outcome.allCleaned
             )
+            recordClearResultLocked(result)
+            result
         }
     }
 
@@ -368,11 +643,12 @@ class StorySessionManager(
 
     fun verifyActiveSessionIntegrityOrFail(sessionId: String, currentUid: String? = null): List<String> {
         val session = activeSessionOrNull(sessionId, currentUid) ?: return listOf("Session $sessionId is not active.")
-        val missing = session.verifyRequiredFilesPresent()
+        val missing = session.verifyRequiredFilesPresent(fileOps)
         if (missing.isNotEmpty()) {
             scope.launch {
                 requestMutex.withLock {
-                    cleanupSessionLocked(sessionId, session.sessionDir)
+                    val outcome = cleanupSessionLocked(sessionId, session.sessionDir)
+                    recordCleanupOutcomeLocked(outcome)
                     _state.value = SessionPreparationState.Error(
                         storyId = session.storySummary.id,
                         error = SessionPreparationError.CacheEvicted(missing)
@@ -393,29 +669,34 @@ class StorySessionManager(
             requestMutex.withLock {
                 when (val current = _state.value) {
                     is SessionPreparationState.Created -> {
-                        cancelCurrentInternalLocked(clearReadySession = false)
+                        val outcome = cancelCurrentInternalLocked(clearReadySession = false)
+                        recordCleanupOutcomeLocked(outcome)
                         _state.value = SessionPreparationState.ConnectivityLost(current.storyId, current.sessionId)
                         refreshCacheStatsInternal()
                     }
                     is SessionPreparationState.Validating -> {
-                        cancelCurrentInternalLocked(clearReadySession = false)
+                        val outcome = cancelCurrentInternalLocked(clearReadySession = false)
+                        recordCleanupOutcomeLocked(outcome)
                         _state.value = SessionPreparationState.ConnectivityLost(current.storyId, null)
                         refreshCacheStatsInternal()
                     }
                     is SessionPreparationState.Downloading -> {
                         val pendingId = pendingSessionDir?.name
-                        cancelCurrentInternalLocked(clearReadySession = false)
+                        val outcome = cancelCurrentInternalLocked(clearReadySession = false)
+                        recordCleanupOutcomeLocked(outcome)
                         _state.value = SessionPreparationState.ConnectivityLost(current.storyId, pendingId)
                         refreshCacheStatsInternal()
                     }
                     is SessionPreparationState.Verifying -> {
                         val pendingId = pendingSessionDir?.name
-                        cancelCurrentInternalLocked(clearReadySession = false)
+                        val outcome = cancelCurrentInternalLocked(clearReadySession = false)
+                        recordCleanupOutcomeLocked(outcome)
                         _state.value = SessionPreparationState.ConnectivityLost(current.storyId, pendingId)
                         refreshCacheStatsInternal()
                     }
                     is SessionPreparationState.Ready -> {
-                        cleanupSessionLocked(current.session.sessionId, current.session.sessionDir)
+                        val outcome = cleanupSessionLocked(current.session.sessionId, current.session.sessionDir)
+                        recordCleanupOutcomeLocked(outcome)
                         _state.value = SessionPreparationState.ConnectivityLost(
                             storyId = current.session.storySummary.id,
                             sessionId = current.session.sessionId
@@ -423,12 +704,18 @@ class StorySessionManager(
                         refreshCacheStatsInternal()
                     }
                     is SessionPreparationState.Active -> {
-                        cleanupSessionLocked(current.session.sessionId, current.session.sessionDir)
-                        _state.value = SessionPreparationState.ConnectivityLost(
-                            storyId = current.session.storySummary.id,
-                            sessionId = current.session.sessionId
-                        )
-                        refreshCacheStatsInternal()
+                        // Finding H: Preserve an Active, integrity-verified session across connectivity loss
+                        // so the current story can continue offline. Still fail closed if files are evicted/symlinked.
+                        val missing = current.session.verifyRequiredFilesPresent(fileOps)
+                        if (missing.isNotEmpty()) {
+                            val outcome = cleanupSessionLocked(current.session.sessionId, current.session.sessionDir)
+                            recordCleanupOutcomeLocked(outcome)
+                            _state.value = SessionPreparationState.Error(
+                                storyId = current.session.storySummary.id,
+                                error = SessionPreparationError.CacheEvicted(missing)
+                            )
+                            refreshCacheStatsInternal()
+                        }
                     }
                     else -> Unit
                 }
@@ -436,19 +723,82 @@ class StorySessionManager(
         }
     }
 
-    private fun cleanupSessionLocked(sessionId: String, sessionDir: File) {
-        activeRegistry.remove(sessionId)
-        deleteDirectoryVerified(sessionDir)
+    private fun cleanUnreferencedSessionChildrenLocked(): SafeDeleteOutcome {
+        if (fileOps.isSymbolicLink(sessionsRootDir)) {
+            return SafeDeleteOutcome(
+                allCleaned = false,
+                failedEntries = listOf("root_boundary_invalid"),
+                securityBlocked = true
+            )
+        }
+        val rootExists = java.nio.file.Files.exists(sessionsRootDir.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)
+        if (!rootExists) {
+            return SafeDeleteOutcome(allCleaned = true)
+        }
+        if (!fileOps.isDirectoryNoFollow(sessionsRootDir)) {
+            return SafeDeleteOutcome(
+                allCleaned = false,
+                failedEntries = listOf("root_boundary_invalid"),
+                securityBlocked = true
+            )
+        }
+
+        val failed = mutableListOf<String>()
+        var allOk = true
+        fileOps.listDirectChildren(sessionsRootDir).forEach { child ->
+            if (fileOps.isDirectoryNoFollow(child)) {
+                if (child.name !in activeRegistry) {
+                    val outcome = fileOps.deleteTreeSafely(child, boundaryRoot = sessionsRootDir)
+                    if (!outcome.allCleaned) {
+                        allOk = false
+                        failed += outcome.failedEntries
+                    }
+                }
+            } else {
+                // Non-directory entries (regular files, symlinks, special files) never belong unreferenced at root.
+                val outcome = fileOps.deleteSingleFileSafely(child, boundaryRoot = sessionsRootDir)
+                if (!outcome.allCleaned) {
+                    allOk = false
+                    failed += outcome.failedEntries
+                }
+            }
+        }
+        return SafeDeleteOutcome(
+            allCleaned = allOk && failed.isEmpty(),
+            failedEntries = failed.distinct()
+        )
     }
 
-    private suspend fun cancelCurrentInternalLocked(clearReadySession: Boolean) {
+    private fun cleanupSessionLocked(sessionId: String, sessionDir: File): SafeDeleteOutcome {
+        activeRegistry.remove(sessionId)
+        return fileOps.deleteTreeSafely(sessionDir, boundaryRoot = sessionsRootDir)
+    }
+
+    private fun recordCleanupOutcomeLocked(outcome: SafeDeleteOutcome) {
+        if (!outcome.allCleaned) {
+            _cleanupNeedsRetry.value = true
+        }
+    }
+
+    private fun recordClearResultLocked(result: SessionClearResult) {
+        _lastCleanupResult.value = result
+        _cleanupNeedsRetry.value = !result.allCleaned
+    }
+
+    private suspend fun cancelCurrentInternalLocked(clearReadySession: Boolean): SafeDeleteOutcome {
         generationCounter.incrementAndGet()
         cancelAllInFlightCalls()
         currentJob?.cancel()
         currentJob = null
         inFlightKey = null
+        val failed = mutableListOf<String>()
+        var allCleaned = true
         pendingSessionDir?.let { dir ->
-            cleanupSessionLocked(dir.name, dir)
+            val outcome = cleanupSessionLocked(dir.name, dir)
+            if (!outcome.allCleaned) {
+                allCleaned = false
+                failed += outcome.failedEntries
+            }
             pendingSessionDir = null
         }
         if (clearReadySession) {
@@ -458,9 +808,19 @@ class StorySessionManager(
                 else -> null
             }
             existingReady?.let { session ->
-                cleanupSessionLocked(session.sessionId, session.sessionDir)
+                val outcome = cleanupSessionLocked(session.sessionId, session.sessionDir)
+                if (!outcome.allCleaned) {
+                    allCleaned = false
+                    failed += outcome.failedEntries
+                }
             }
         }
+        val combined = SafeDeleteOutcome(
+            allCleaned = allCleaned && failed.isEmpty(),
+            failedEntries = failed.distinct()
+        )
+        recordCleanupOutcomeLocked(combined)
+        return combined
     }
 
     private fun registerCall(generation: Long, call: Call) {
@@ -589,9 +949,26 @@ class StorySessionManager(
                 return
             }
 
+            if (fileOps.isSymbolicLink(sessionsRootDir)) {
+                emitFailureIfCurrent(
+                    generation,
+                    story.id,
+                    SessionPreparationError.StorageFailure("Unsafe symlink detected at session cache root.")
+                )
+                return
+            }
+
             val baseDirUrl = story.manifestUrl.substringBeforeLast('/')
             val sessionId = "${story.id}_v${story.version}_${UUID.randomUUID().toString().replace("-", "").take(8)}"
             sessionDir = File(sessionsRootDir, sessionId).apply { mkdirs() }
+            if (fileOps.isSymbolicLink(sessionDir) || !fileOps.isDirectoryNoFollow(sessionDir)) {
+                emitFailureIfCurrent(
+                    generation,
+                    story.id,
+                    SessionPreparationError.StorageFailure("Unable to initialize safe session directory.")
+                )
+                return
+            }
             pendingSessionDir = sessionDir
             activeRegistry.add(sessionId)
             if (generation == generationCounter.get()) {
@@ -711,7 +1088,7 @@ class StorySessionManager(
                     return@withLock
                 }
 
-                val missingFiles = readySession.verifyRequiredFilesPresent()
+                val missingFiles = readySession.verifyRequiredFilesPresent(fileOps)
                 if (missingFiles.isNotEmpty()) {
                     throw SessionFailureException(
                         SessionPreparationError.IntegrityVerificationFailed(
@@ -1178,7 +1555,7 @@ class StorySessionManager(
                 )
             }
             if (usedNonAtomicFallback || requirement.expectedSha256 != null) {
-                val finalSha256 = computeSha256Hex(finalFile)
+                val (_, finalSha256) = computeStreamingSizeAndSha256Cancellable(finalFile)
                 if (!finalSha256.equals(actualPartSha256, ignoreCase = true)) {
                     finalFile.delete()
                     throw SessionFailureException(
@@ -1215,6 +1592,35 @@ class StorySessionManager(
     }
 
     private fun resolveCanonicalSessionChild(sessionDir: File, relativePath: String): File {
+        if (fileOps.isSymbolicLink(sessionsRootDir) || fileOps.isSymbolicLink(sessionDir)) {
+            throw SessionFailureException(
+                SessionPreparationError.ManifestValidationFailed(
+                    listOf("Unsafe symlink detected at session boundary.")
+                )
+            )
+        }
+        val rootPath = sessionDir.toPath().toAbsolutePath().normalize()
+        val rawTargetPath = rootPath.resolve(relativePath).normalize()
+        if (!rawTargetPath.startsWith(rootPath) || rawTargetPath == rootPath) {
+            throw SessionFailureException(
+                SessionPreparationError.ManifestValidationFailed(
+                    listOf("Unsafe asset path traversal rejected: $relativePath")
+                )
+            )
+        }
+        // Reject any symlink on intermediate parent components or target itself.
+        val rel = rootPath.relativize(rawTargetPath)
+        var cursor = rootPath
+        for (i in 0 until rel.nameCount) {
+            cursor = cursor.resolve(rel.getName(i))
+            if (Files.isSymbolicLink(cursor)) {
+                throw SessionFailureException(
+                    SessionPreparationError.ManifestValidationFailed(
+                        listOf("Unsafe symlink asset path rejected: $relativePath")
+                    )
+                )
+            }
+        }
         val rootCanonical = sessionDir.canonicalFile
         val target = File(rootCanonical, relativePath).canonicalFile
         val rootPrefix = rootCanonical.path + File.separator
@@ -1302,17 +1708,21 @@ class StorySessionManager(
         }
     }
 
-    private fun computeSha256Hex(file: File): String {
+    private suspend fun computeStreamingSizeAndSha256Cancellable(file: File): Pair<Long, String> {
         val digest = MessageDigest.getInstance("SHA-256")
         val buffer = ByteArray(16 * 1024)
+        var totalBytes = 0L
         FileInputStream(file).use { input ->
             while (true) {
+                kotlin.coroutines.coroutineContext.ensureActive()
                 val n = input.read(buffer)
                 if (n == -1) break
                 digest.update(buffer, 0, n)
+                totalBytes += n
             }
         }
-        return digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
+        val hex = digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
+        return totalBytes to hex
     }
 
     private fun isNoSpaceIoError(error: Throwable, dir: File): Boolean {
@@ -1323,9 +1733,13 @@ class StorySessionManager(
         return availableBytesProvider(dir) <= 0L
     }
 
-    private fun cleanupAbortedDir(sessionId: String, dir: File) {
+    private fun cleanupAbortedDir(sessionId: String, dir: File): SafeDeleteOutcome {
         activeRegistry.remove(sessionId)
-        deleteDirectoryVerified(dir)
+        val outcome = fileOps.deleteTreeSafely(dir, boundaryRoot = sessionsRootDir)
+        if (!outcome.allCleaned) {
+            _cleanupNeedsRetry.value = true
+        }
+        return outcome
     }
 
     private fun emitFailureIfCurrent(
@@ -1347,14 +1761,20 @@ class StorySessionManager(
         var activeBytes = 0L
         var inactiveBytes = 0L
         var inactiveCount = 0
-        if (sessionsRootDir.exists() && sessionsRootDir.isDirectory) {
-            sessionsRootDir.listFiles()?.forEach { child ->
-                val size = computeDirSize(child)
-                if (child.isDirectory && child.name == activeId) {
-                    activeBytes += size
+        if (fileOps.isDirectoryNoFollow(sessionsRootDir)) {
+            fileOps.listDirectChildren(sessionsRootDir).forEach { child ->
+                if (fileOps.isSymbolicLink(child)) {
+                    // Never follow or attribute symlink target bytes.
+                    inactiveCount += 1
                 } else {
-                    inactiveBytes += size
-                    if (child.isDirectory) inactiveCount += 1
+                    val isDir = fileOps.isDirectoryNoFollow(child)
+                    val size = fileOps.computeDirectorySize(child)
+                    if (isDir && child.name == activeId) {
+                        activeBytes += size
+                    } else {
+                        inactiveBytes += size
+                        if (isDir) inactiveCount += 1
+                    }
                 }
             }
         }
@@ -1366,30 +1786,6 @@ class StorySessionManager(
         )
         _cacheStats.value = stats
         return stats
-    }
-
-    private fun computeDirSize(file: File): Long {
-        if (!file.exists()) return 0L
-        if (file.isFile) return file.length()
-        return file.listFiles()?.sumOf { computeDirSize(it) } ?: 0L
-    }
-
-    private fun deleteDirectoryVerified(file: File): Pair<Boolean, List<String>> {
-        if (!file.exists()) return true to emptyList()
-        val failed = mutableListOf<String>()
-        fun deleteRec(node: File) {
-            if (node.isDirectory) {
-                node.listFiles()?.forEach { deleteRec(it) }
-            }
-            if (node.exists() && !node.delete() && node.exists()) {
-                failed += node.absolutePath
-            }
-        }
-        runCatching { deleteRec(file) }
-            .onFailure {
-                if (file.exists()) failed += file.absolutePath
-            }
-        return (!file.exists() && failed.isEmpty()) to failed
     }
 
     private class SessionFailureException(val error: SessionPreparationError) : RuntimeException()

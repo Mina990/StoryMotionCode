@@ -41,7 +41,7 @@ class LibraryViewModel(
     private val currentUserId: String,
     private val storyRepositoryProvider: () -> StoryCatalogSource,
     private val userDataRepositoryProvider: () -> UserDataSource,
-    connectivityChecker: NetworkConnectivityChecker,
+    private val connectivityChecker: NetworkConnectivityChecker,
     private val pageSize: Int = PAGE_SIZE,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val defaultDispatcher: CoroutineDispatcher = Dispatchers.Default
@@ -383,6 +383,7 @@ class LibraryViewModel(
     }
 
     fun loadMore() {
+        if (!connectivityChecker.isOnlineNow()) return
         loadMoreJob = viewModelScope.launch {
             val requestParams = pagingMutex.withLock {
                 val cur = catalogState.value
@@ -463,6 +464,7 @@ class LibraryViewModel(
     }
 
     fun retryCatalog() {
+        if (!connectivityChecker.isOnlineNow()) return
         loadCatalogFromStart(preserveExistingOnFailure = false)
         loadProgressSnapshotOnce(forceRefresh = true)
         if (uiState.value.favoritesLoadFailed) {
@@ -471,12 +473,14 @@ class LibraryViewModel(
     }
 
     fun refreshCatalog() {
+        if (!connectivityChecker.isOnlineNow()) return
         loadCatalogFromStart(preserveExistingOnFailure = true)
         loadProgressSnapshotOnce(forceRefresh = true)
         favoritesRetryTrigger.update { it + 1 }
     }
 
     fun retryProgressSnapshot() {
+        if (!connectivityChecker.isOnlineNow()) return
         loadProgressSnapshotOnce(forceRefresh = true)
     }
 

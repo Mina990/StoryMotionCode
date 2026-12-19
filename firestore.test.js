@@ -193,7 +193,7 @@ function validUserPayload(overrides = {}) {
     email: "alice@example.com",
     photoUrl: "https://example.com/alice.png",
     preferences: {
-      autoTurn: true,
+      autoTurn: false,
       narrationVolume: 1.0,
       sfxEnabled: true,
       textScale: 1.0,
@@ -202,6 +202,12 @@ function validUserPayload(overrides = {}) {
     updatedAt: pastTime(10000),
     ...overrides,
   };
+}
+
+function validUserPayloadWithoutPreferences(overrides = {}) {
+  const payload = validUserPayload(overrides);
+  delete payload.preferences;
+  return payload;
 }
 
 // --- Firebase Auth Emulator Client Helpers (scoped ownership & loopback-guarded) ---
@@ -978,22 +984,69 @@ test("User profile, favorites, and reading progress enforce strict owner isolati
     await alice.setDoc(`users/${ALICE_UID}`, validUserPayload({ createdAt: new Date(Date.now() + 60000) })),
     "user future createdAt rejected"
   );
+  // Reject invalid preferences when explicitly provided
+  assertRestDenied(
+    await bob.setDoc(
+      `users/${BOB_UID}`,
+      validUserPayload({
+        displayName: "Bob Reader",
+        email: "bob@example.com",
+        preferences: { autoTurn: false, narrationVolume: 1.0, sfxEnabled: true, textScale: 5.0 },
+      })
+    ),
+    "user invalid preferences.textScale rejected"
+  );
+
+  // Bob can create and update a profile WITHOUT preferences (deferred Phase 6 schema)
+  assertRestSucceeds(
+    await bob.setDoc(
+      `users/${BOB_UID}`,
+      validUserPayloadWithoutPreferences({ displayName: "Bob Reader", email: "bob@example.com" })
+    ),
+    "bob profile create without preferences"
+  );
+  assertRestSucceeds(
+    await bob.updateDoc(`users/${BOB_UID}`, {
+      displayName: "Bob Updated",
+      updatedAt: pastTime(300),
+    }),
+    "bob profile update without preferences"
+  );
+
+  // Alice can also create an existing-format profile WITH valid preferences
   assertRestSucceeds(
     await alice.setDoc(`users/${ALICE_UID}`, validUserPayload()),
     "alice valid profile create"
   );
 
-  // Partial update on Alice's profile succeeds; createdAt mutation fails
+  // Partial update on Alice's profile succeeds & preserves existing preferences; createdAt mutation fails
   assertRestSucceeds(
     await alice.updateDoc(
       `users/${ALICE_UID}`,
       {
-        "preferences.autoTurn": false,
+        "preferences.autoTurn": true,
         updatedAt: pastTime(500),
       },
       ["preferences.autoTurn", "updatedAt"]
     ),
     "alice partial preferences update"
+  );
+  assertRestSucceeds(
+    await alice.updateDoc(`users/${ALICE_UID}`, {
+      displayName: "Alice Renamed",
+      updatedAt: pastTime(400),
+    }),
+    "alice unrelated displayName update preserves preferences"
+  );
+  const aliceAfterRename = fromFsFields(
+    assertRestSucceeds(await alice.getDoc(`users/${ALICE_UID}`), "alice profile read after rename").fields
+  );
+  assert.equal(aliceAfterRename.preferences.autoTurn, true);
+
+  // Full document overwrite attempting to strip existing preferences must be denied
+  assertRestDenied(
+    await alice.setDoc(`users/${ALICE_UID}`, validUserPayloadWithoutPreferences()),
+    "alice overwrite stripping existing preferences denied"
   );
   assertRestDenied(
     await alice.updateDoc(`users/${ALICE_UID}`, {
@@ -1028,7 +1081,7 @@ test("User profile, favorites, and reading progress enforce strict owner isolati
     "alice favorite delete"
   );
 
-  // Progress: valid create & update succeed; invalid position > duration fails; Bob cannot read/write
+  // Progress: valid create & update succeed against story pageCount=2 & durationMs=8400
   assertRestSucceeds(
     await alice.setDoc(`users/${ALICE_UID}/progress/clockmaker_lanterne`, {
       currentPage: 1,
@@ -1044,7 +1097,77 @@ test("User profile, favorites, and reading progress enforce strict owner isolati
       positionMs: 99999,
       updatedAt: pastTime(200),
     }),
-    "alice progress out-of-bounds rejected"
+    "alice progress out-of-bounds position rejected"
+  );
+  // Reject currentPage > story.pageCount, wrong durationMs, and inconsistent completed=true
+  assertRestDenied(
+    await alice.updateDoc(`users/${ALICE_UID}/progress/clockmaker_lanterne`, {
+      currentPage: 3,
+      updatedAt: pastTime(200),
+    }),
+    "alice progress currentPage > story.pageCount update rejected"
+  );
+  assertRestDenied(
+    await alice.updateDoc(`users/${ALICE_UID}/progress/clockmaker_lanterne`, {
+      durationMs: 4200,
+      updatedAt: pastTime(200),
+    }),
+    "alice progress durationMs != story.durationMs update rejected"
+  );
+  assertRestDenied(
+    await alice.updateDoc(`users/${ALICE_UID}/progress/clockmaker_lanterne`, {
+      completed: true,
+      currentPage: 1,
+      positionMs: 1200,
+      updatedAt: pastTime(200),
+    }),
+    "alice progress inconsistent completed=true update rejected"
+  );
+  assertRestDenied(
+    await bob.setDoc(`users/${BOB_UID}/progress/clockmaker_lanterne`, {
+      currentPage: 5,
+      positionMs: 1000,
+      durationMs: 8400,
+      completed: false,
+      updatedAt: pastTime(300),
+    }),
+    "bob progress currentPage > story.pageCount create rejected"
+  );
+  assertRestDenied(
+    await bob.setDoc(`users/${BOB_UID}/progress/clockmaker_lanterne`, {
+      currentPage: 1,
+      positionMs: 1000,
+      durationMs: 9999,
+      completed: false,
+      updatedAt: pastTime(300),
+    }),
+    "bob progress durationMs != story.durationMs create rejected"
+  );
+  assertRestSucceeds(
+    await alice.updateDoc(`users/${ALICE_UID}/progress/clockmaker_lanterne`, {
+      currentPage: 2,
+      positionMs: 8400,
+      completed: true,
+      updatedAt: pastTime(150),
+    }),
+    "alice progress valid completed=true update"
+  );
+  // Creating new progress on unpublished story is denied, while existing progress remains readable after unpublish
+  await seedNamedDocPrivileged("stories/unpublished_story", validStoryPayload({ isPublished: false }));
+  assertRestDenied(
+    await alice.setDoc(`users/${ALICE_UID}/progress/unpublished_story`, {
+      currentPage: 1,
+      positionMs: 100,
+      durationMs: 8400,
+      completed: false,
+      updatedAt: pastTime(200),
+    }),
+    "alice progress create on unpublished story denied"
+  );
+  await seedNamedDocPrivileged("stories/clockmaker_lanterne", validStoryPayload({ isPublished: false }));
+  assertRestSucceeds(
+    await alice.getDoc(`users/${ALICE_UID}/progress/clockmaker_lanterne`),
+    "alice existing progress readable after story unpublished"
   );
   assertRestDenied(
     await bob.getDoc(`users/${ALICE_UID}/progress/clockmaker_lanterne`),

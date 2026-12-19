@@ -2,6 +2,9 @@ package com.storymotion.app
 
 import com.storymotion.app.data.remote.CoilImageLoaderProvider
 import com.storymotion.app.data.remote.NetworkConnectivityChecker
+import com.storymotion.app.data.session.NioSessionFileOperations
+import com.storymotion.app.data.session.SafeDeleteOutcome
+import com.storymotion.app.data.session.SessionFileOperations
 import com.storymotion.app.data.session.SessionPreparationError
 import com.storymotion.app.data.session.SessionPreparationState
 import com.storymotion.app.data.session.StorySessionManager
@@ -9,12 +12,17 @@ import com.storymotion.app.model.CatalogValidation
 import com.storymotion.app.model.IntegrityCoverage
 import com.storymotion.app.model.StorySummary
 import com.sun.net.httpserver.HttpServer
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
 import org.junit.After
@@ -29,8 +37,10 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.net.InetSocketAddress
+import java.nio.file.Files
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 class StorySessionManagerTest {
@@ -164,9 +174,12 @@ class StorySessionManagerTest {
         maxPerAssetBytes: Long = 10L * 1024L * 1024L,
         maxPerStoryBytes: Long = 32L * 1024L * 1024L,
         allowLocalHttpForTests: Boolean = true,
-        legacyDbDeleter: () -> Unit = {}
+        legacyDbDeleter: () -> Boolean = { true },
+        fileOps: SessionFileOperations = NioSessionFileOperations(),
+        sessionsRootOverride: File = sessionsDir,
+        onBeforeAssetReVerify: suspend (String) -> Unit = {}
     ): StorySessionManager = StorySessionManager(
-        sessionsRootDir = sessionsDir,
+        sessionsRootDir = sessionsRootOverride,
         legacyFilesRootDir = legacyBundlesDir,
         legacyDatabaseDeleter = legacyDbDeleter,
         okHttpClient = OkHttpClient(),
@@ -174,7 +187,9 @@ class StorySessionManagerTest {
         availableBytesProvider = availableBytesProvider,
         maxPerAssetBytes = maxPerAssetBytes,
         maxPerStoryBytes = maxPerStoryBytes,
-        allowLocalHttpForTests = allowLocalHttpForTests
+        allowLocalHttpForTests = allowLocalHttpForTests,
+        fileOps = fileOps,
+        onBeforeAssetReVerify = onBeforeAssetReVerify
     )
 
     private suspend fun awaitTerminalOrReady(
@@ -631,7 +646,10 @@ class StorySessionManagerTest {
 
         val manager = createManager(
             connectivity = fakeConn,
-            legacyDbDeleter = { legacyDbDeleted = true }
+            legacyDbDeleter = {
+                legacyDbDeleted = true
+                true
+            }
         )
         val story = registerValidV3Bundle("/conn")
         manager.startOrAttachPreparation(story, "uid_1")
@@ -763,5 +781,539 @@ class StorySessionManagerTest {
             err is SessionPreparationError.NetworkFailure || err is SessionPreparationError.IntegrityVerificationFailed
         )
         assertEquals(0, sessionsDir.listFiles()?.size ?: 0)
+    }
+
+    // -------------------------------------------------------------------------
+    // Finding A: Symlink-safe NIO traversal, deletion, and canonical containment
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun `finding A1 and A2 - cache stats and inactive cache cleanup ignore symlink targets without external deletion`() = runBlocking {
+        val outsideDir = tempFolder.newFolder("external_sensitive_dir")
+        val sentinelFile = File(outsideDir, "sentinel.bin").apply {
+            writeBytes(ByteArray(4096) { 0x42 })
+        }
+
+        val inactiveDir = File(sessionsDir, "stale_with_symlink").apply { mkdirs() }
+        val localFile = File(inactiveDir, "local.bin").apply { writeBytes(ByteArray(128) { 0x11 }) }
+        val symlinkInsideInactive = File(inactiveDir, "linked_outside").toPath()
+        Files.createSymbolicLink(symlinkInsideInactive, outsideDir.toPath())
+
+        val directSymlinkChild = File(sessionsDir, "direct_link_child").toPath()
+        Files.createSymbolicLink(directSymlinkChild, outsideDir.toPath())
+
+        val manager = createManager()
+        val stats = manager.refreshCacheStats()
+        assertEquals("Cache stats must count only real session bytes, not symlink target bytes", 128L, stats.inactiveBytes)
+
+        val clearResult = manager.clearInactiveCache()
+        assertTrue(clearResult.allCleaned)
+        assertFalse(localFile.exists())
+        assertFalse(inactiveDir.exists())
+        assertFalse(Files.exists(directSymlinkChild, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+        assertTrue("External directory must remain untouched", outsideDir.exists())
+        assertTrue("External sentinel file must remain untouched", sentinelFile.exists())
+        assertEquals(4096, sentinelFile.length().toInt())
+    }
+
+    @Test
+    fun `finding A3 - deleteTreeSafely unlinks symlink itself without traversing target`() {
+        val ops = NioSessionFileOperations()
+        val externalDir = tempFolder.newFolder("ext_target_dir")
+        val externalFile = File(externalDir, "preserve_me.txt").apply { writeText("keep") }
+
+        val nestedSession = File(sessionsDir, "sess_link_test").apply { mkdirs() }
+        val innerLink = File(nestedSession, "shortcut").toPath()
+        Files.createSymbolicLink(innerLink, externalDir.toPath())
+
+        val outcome = ops.deleteTreeSafely(nestedSession, boundaryRoot = sessionsDir)
+        assertTrue(outcome.allCleaned)
+        assertFalse(Files.exists(innerLink, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+        assertFalse(nestedSession.exists())
+        assertTrue("Symlink target file must NOT be deleted", externalFile.exists())
+    }
+
+    @Test
+    fun `finding A4 - rejects unexpected symlink at sessionsRootDir and handles symlinked session child safely`() = runBlocking {
+        val externalTarget = tempFolder.newFolder("root_symlink_target")
+        val externalMarker = File(externalTarget, "untouched.dat").apply { writeText("safe") }
+        val symlinkRoot = File(tempFolder.root, "symlink_story_sessions")
+        Files.createSymbolicLink(symlinkRoot.toPath(), externalTarget.toPath())
+
+        val managerWithSymlinkRoot = createManager(sessionsRootOverride = symlinkRoot)
+        val clearRes = managerWithSymlinkRoot.clearInactiveCache()
+        assertFalse("clearInactiveCache must reject symlinked sessionsRootDir", clearRes.allCleaned)
+        assertTrue(clearRes.failedPaths.contains("root_boundary_invalid"))
+        assertTrue("External target files must stay intact", externalMarker.exists())
+
+        val story = registerValidV3Bundle("/symroot", storyId = "moon_symroot")
+        managerWithSymlinkRoot.startOrAttachPreparation(story, "uid_1")
+        val prepState = awaitTerminalOrReady(managerWithSymlinkRoot, "moon_symroot")
+        assertTrue((prepState as? SessionPreparationState.Error)?.error is SessionPreparationError.StorageFailure)
+
+        // Child session entry that is itself a symlink under real sessionsDir must be unlinked without traversing external target
+        val ops = NioSessionFileOperations()
+        val childSymlinkSession = File(sessionsDir, "child_session_symlink").toPath()
+        Files.createSymbolicLink(childSymlinkSession, externalTarget.toPath())
+        val childOutcome = ops.deleteTreeSafely(childSymlinkSession.toFile(), boundaryRoot = sessionsDir)
+        assertTrue(childOutcome.allCleaned)
+        assertFalse(Files.exists(childSymlinkSession, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+        assertTrue(externalMarker.exists())
+    }
+
+    @Test
+    fun `finding A5 - rejects path traversal outside canonical story_sessions root`() {
+        val ops = NioSessionFileOperations()
+        val outsideDir = tempFolder.newFolder("outside_story_sessions")
+        val outsideMarker = File(outsideDir, "important.txt").apply { writeText("precious") }
+
+        val escapingTarget = File(sessionsDir, "../outside_story_sessions")
+        val outcome = ops.deleteTreeSafely(escapingTarget, boundaryRoot = sessionsDir)
+        assertFalse(outcome.allCleaned)
+        assertTrue(outcome.securityBlocked)
+        assertTrue(outsideMarker.exists())
+    }
+
+    @Test
+    fun `finding A6 - avoids infinite traversal through symlink cycles in stats, part-scan, and cleanup`() {
+        val ops = NioSessionFileOperations()
+        val cycleDir = File(sessionsDir, "cyclic_session").apply { mkdirs() }
+        val payload = File(cycleDir, "asset.bin").apply { writeBytes(ByteArray(64) { 1 }) }
+        val part = File(cycleDir, "pending.part").apply { writeBytes(ByteArray(12)) }
+        val selfLink = File(cycleDir, "loop_to_self").toPath()
+        Files.createSymbolicLink(selfLink, cycleDir.toPath())
+
+        assertEquals(76L, ops.computeDirectorySize(cycleDir))
+        assertEquals(listOf("pending.part"), ops.findLeftoverPartFilesNoFollow(cycleDir))
+
+        val outcome = ops.deleteTreeSafely(cycleDir, boundaryRoot = sessionsDir)
+        assertTrue(outcome.allCleaned)
+        assertFalse(payload.exists())
+        assertFalse(part.exists())
+        assertFalse(cycleDir.exists())
+    }
+
+    @Test
+    fun `finding A7 and A8 - handles non-regular files and dangling symlinks safely`() = runBlocking {
+        val ops = NioSessionFileOperations()
+        val testDir = File(sessionsDir, "special_entries").apply { mkdirs() }
+        val brokenLink = File(testDir, "broken_target.webp").toPath()
+        Files.createSymbolicLink(brokenLink, File(tempFolder.root, "does_not_exist_target").toPath())
+
+        // Attempt POSIX FIFO creation (non-regular file); skip only the FIFO sub-check if OS lacks mkfifo
+        val fifoFile = File(testDir, "named_pipe.fifo")
+        val mkfifoRes = runCatching {
+            val proc = ProcessBuilder("mkfifo", fifoFile.absolutePath).start()
+            proc.waitFor(3, TimeUnit.SECONDS) && proc.exitValue() == 0
+        }.getOrDefault(false)
+
+        if (mkfifoRes) {
+            assertFalse("FIFO is non-regular and must fail verifyRegularFileNoFollow", ops.verifyRegularFileNoFollow(fifoFile, testDir))
+        }
+        assertFalse("Dangling symlink must fail verifyRegularFileNoFollow", ops.verifyRegularFileNoFollow(brokenLink.toFile(), testDir))
+        assertEquals(0L, ops.computeDirectorySize(testDir))
+
+        val clearRes = createManager().clearInactiveCache()
+        assertTrue("Dangling symlink and special entries must delete cleanly", clearRes.allCleaned)
+        assertFalse(testDir.exists())
+    }
+
+    @Test
+    fun `finding A9 - verifyRequiredFilesPresent rejects symlinked asset inside active session`() = runBlocking {
+        val outsideSecret = File(tempFolder.root, "secret_cover.webp").apply { writeBytes(fakeWebp(96)) }
+        val story = registerValidV3Bundle("/assetlink", storyId = "moon_assetlink")
+        val manager = createManager()
+        manager.startOrAttachPreparation(story, "uid_1")
+        val ready = awaitTerminalOrReady(manager, "moon_assetlink") as SessionPreparationState.Ready
+
+        val coverFile = ready.session.coverFile!!
+        assertTrue(coverFile.delete())
+        Files.createSymbolicLink(coverFile.toPath(), outsideSecret.toPath())
+
+        val missing = ready.session.verifyRequiredFilesPresent()
+        assertTrue("Symlinked asset inside session must be rejected", missing.contains(coverFile.name))
+        assertTrue("External target must remain untouched after closing session", outsideSecret.exists())
+        manager.closeSession(ready.session.sessionId, "uid_1")
+        assertTrue("External target must remain untouched after cleanup", outsideSecret.exists())
+    }
+
+    // -------------------------------------------------------------------------
+    // Finding B: Cleanup status propagation, lock-failure injection, and retry
+    // -------------------------------------------------------------------------
+
+    private class InjectableFailingFileOps(
+        private val delegate: SessionFileOperations = NioSessionFileOperations()
+    ) : SessionFileOperations by delegate {
+        @Volatile
+        var failDeletesForDirName: String? = null
+
+        @Volatile
+        var failRootDelete: Boolean = false
+
+        override fun deleteTreeSafely(target: File, boundaryRoot: File?): SafeDeleteOutcome {
+            if (failRootDelete && boundaryRoot != null && target.toPath().normalize() == boundaryRoot.toPath().normalize()) {
+                return SafeDeleteOutcome(allCleaned = false, failedEntries = listOf("story_sessions"))
+            }
+            val blockName = failDeletesForDirName
+            if (blockName != null && target.name == blockName) {
+                return SafeDeleteOutcome(allCleaned = false, failedEntries = listOf("$blockName/locked_asset.bin"))
+            }
+            return delegate.deleteTreeSafely(target, boundaryRoot)
+        }
+    }
+
+    @Test
+    fun `finding B1 to B7 - cleanup failures propagate accurately, never leak raw paths, preserve safety on close and signout, and recover on retry`() = runBlocking {
+        val failingOps = InjectableFailingFileOps()
+        val staleDir = File(sessionsDir, "locked_stale_dir").apply {
+            mkdirs()
+            File(this, "stale.bin").writeText("locked")
+        }
+
+        failingOps.failDeletesForDirName = "locked_stale_dir"
+        var allowLegacyDbDelete = false
+        val manager = createManager(
+            fileOps = failingOps,
+            legacyDbDeleter = { allowLegacyDbDelete }
+        )
+
+        // 1. clearInactiveCache reports allCleaned = false + cleanupNeedsRetry = true without leaking raw absolute path
+        val inactiveErr = manager.clearInactiveCache()
+        assertFalse(inactiveErr.allCleaned)
+        assertTrue(inactiveErr.pendingRetry)
+        assertTrue(manager.cleanupNeedsRetry.value)
+        assertTrue(inactiveErr.failedPaths.any { it.contains("locked_stale_dir") })
+        assertTrue(
+            "failedPaths must use redacted relative names, never raw absolute filesystem paths: ${inactiveErr.failedPaths}",
+            inactiveErr.failedPaths.none { it.contains(sessionsDir.absolutePath) }
+        )
+
+        // 2. StartupCleanupCoordinator retries after initial legacy DB or FS failure, then stops once allCleaned = true
+        val coordinator = com.storymotion.app.StartupCleanupCoordinator()
+        val firstRun = coordinator.runIfNeeded(manager)
+        assertNotNull(firstRun)
+        assertFalse(firstRun!!.allCleaned)
+        assertFalse(firstRun.legacyDatabaseCleaned)
+        assertFalse(coordinator.isCompletedCleanly())
+
+        // Retry with FS fixed but legacyDb still failing -> still retries & incomplete
+        failingOps.failDeletesForDirName = null
+        val secondRun = coordinator.runIfNeeded(manager)
+        assertNotNull(secondRun)
+        assertFalse(secondRun!!.allCleaned)
+        assertFalse(secondRun.legacyDatabaseCleaned)
+        assertFalse(coordinator.isCompletedCleanly())
+
+        // Third run after legacyDb deleter succeeds -> allCleaned = true, cleanupNeedsRetry cleared, 4th run skips
+        allowLegacyDbDelete = true
+        val thirdRun = coordinator.runIfNeeded(manager)
+        assertNotNull(thirdRun)
+        assertTrue(thirdRun!!.allCleaned)
+        assertTrue(thirdRun.legacyDatabaseCleaned)
+        assertFalse(manager.cleanupNeedsRetry.value)
+        assertTrue(coordinator.isCompletedCleanly())
+        assertNull("Subsequent startup check must skip cleanly when already complete", coordinator.runIfNeeded(manager))
+
+        // 3. closeSession with injected deletion failure returns allCleaned = false, Closed(allCleaned = false),
+        //    sets cleanupNeedsRetry = true, AND revokes session so it cannot be reactivated
+        val story = registerValidV3Bundle("/b_close", storyId = "moon_b_close")
+        manager.startOrAttachPreparation(story, "uid_1")
+        val ready = awaitTerminalOrReady(manager, "moon_b_close") as SessionPreparationState.Ready
+        val sid = ready.session.sessionId
+        failingOps.failDeletesForDirName = sid
+
+        val closeRes = manager.closeSession(sid, "uid_1")
+        assertFalse(closeRes.allCleaned)
+        assertTrue(closeRes.pendingRetry)
+        assertTrue(manager.cleanupNeedsRetry.value)
+        val closedState = manager.state.value as SessionPreparationState.Closed
+        assertFalse(closedState.allCleaned)
+        assertNull("Closed session must NEVER remain retrievable even if file deletion fails", manager.activeSessionOrNull(sid, "uid_1"))
+        assertNull("Closed session must NEVER be reactivable even if file deletion fails", manager.activateSession(sid, "uid_1"))
+
+        // Re-arm coordinator should now run because cleanupNeedsRetry = true!
+        failingOps.failDeletesForDirName = null
+        val recoveryRun = coordinator.runIfNeeded(manager)
+        assertNotNull("Coordinator must re-run when cleanupNeedsRetry was set after close failure", recoveryRun)
+        assertTrue(recoveryRun!!.allCleaned)
+        assertFalse(manager.cleanupNeedsRetry.value)
+
+        // 4. onSignOutCleanup with injected failure still completes Idle state & revokes session without hanging sign-out
+        val storySignOut = registerValidV3Bundle("/b_signout", storyId = "moon_b_signout")
+        manager.startOrAttachPreparation(storySignOut, "uid_1")
+        val readySignOut = awaitTerminalOrReady(manager, "moon_b_signout") as SessionPreparationState.Ready
+        failingOps.failRootDelete = true
+        failingOps.failDeletesForDirName = readySignOut.session.sessionId
+
+        val signOutRes = manager.onSignOutCleanup("uid_1")
+        assertFalse(signOutRes.allCleaned)
+        assertTrue(manager.cleanupNeedsRetry.value)
+        assertEquals(SessionPreparationState.Idle, manager.state.value)
+        assertNull(manager.activeSessionOrNull(readySignOut.session.sessionId, "uid_1"))
+
+        // Recovery clears remaining residual session cleanly
+        failingOps.failRootDelete = false
+        failingOps.failDeletesForDirName = null
+        assertTrue(manager.cleanupStaleAndLegacyStorage().allCleaned)
+        assertFalse(manager.cleanupNeedsRetry.value)
+    }
+
+    @Test
+    fun `finding B8 and B9 - connectivity loss deletion failure sets retry flag and cross-user signout propagates inactive failures while protecting active owner`() = runBlocking {
+        val fakeConn = FakeConnectivity(true)
+        val failingOps = InjectableFailingFileOps()
+        val orphan = File(sessionsDir, "other_user_orphan").apply {
+            mkdirs()
+            File(this, "orphan.dat").writeText("orphan")
+        }
+
+        val manager = createManager(connectivity = fakeConn, fileOps = failingOps)
+        val story = registerValidV3Bundle("/b_conn", storyId = "moon_b_conn")
+        manager.startOrAttachPreparation(story, "uid_owner")
+        val ready = awaitTerminalOrReady(manager, "moon_b_conn") as SessionPreparationState.Ready
+
+        // Cross-user sign-out fails to delete orphan -> reports failure cleanly WITHOUT disrupting uid_owner's session
+        failingOps.failDeletesForDirName = "other_user_orphan"
+        val crossUserRes = manager.onSignOutCleanup(signedOutUid = "uid_other")
+        assertFalse(crossUserRes.allCleaned)
+        assertTrue(manager.cleanupNeedsRetry.value)
+        assertNotNull("Owning user's session must stay protected", manager.activeSessionOrNull(ready.session.sessionId, "uid_owner"))
+
+        // Clear retry flag after unblocking orphan deletion
+        failingOps.failDeletesForDirName = null
+        assertTrue(manager.clearInactiveCache().allCleaned)
+        assertFalse(orphan.exists())
+
+        // Ready session connectivity loss with injected deletion failure -> transitions to ConnectivityLost AND marks cleanupNeedsRetry = true
+        failingOps.failDeletesForDirName = ready.session.sessionId
+        fakeConn.flow.value = false
+        delay(120L)
+        assertTrue(manager.state.value is SessionPreparationState.ConnectivityLost)
+        assertTrue(manager.cleanupNeedsRetry.value)
+
+        // Throwing legacyDatabaseDeleter handled gracefully with legacyDatabaseCleaned = false
+        failingOps.failDeletesForDirName = null
+        val throwingMgr = createManager(legacyDbDeleter = { throw IllegalStateException("DB locked") })
+        val throwRes = throwingMgr.cleanupStaleAndLegacyStorage()
+        assertFalse(throwRes.allCleaned)
+        assertFalse(throwRes.legacyDatabaseCleaned)
+        assertTrue(throwRes.failedPaths.any { it.contains("legacy_db") })
+    }
+
+    // -------------------------------------------------------------------------
+    // Finding G: Reader-Entry SHA-256 Re-Verification & Integrity
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun `finding G1 - same-size bit-flip tampering in cached asset is rejected and cleaned at Reader entry`() = runBlocking {
+        val story = registerValidV3Bundle("/g_bitflip", storyId = "moon_bitflip")
+        val manager = createManager()
+        manager.startOrAttachPreparation(story, "uid_1")
+        val ready = awaitTerminalOrReady(manager, "moon_bitflip") as SessionPreparationState.Ready
+
+        val pageFile = ready.session.pagePrimaryFiles[1]!!
+        val originalBytes = pageFile.readBytes()
+        val tamperedBytes = originalBytes.copyOf()
+        // Flip a byte near the end so file length and JPEG SOI header bytes stay identical!
+        tamperedBytes[tamperedBytes.lastIndex] = (tamperedBytes[tamperedBytes.lastIndex].toInt() xor 0xFF).toByte()
+        assertEquals(originalBytes.size, tamperedBytes.size)
+        pageFile.writeBytes(tamperedBytes)
+
+        val activated = manager.activateSession(ready.session.sessionId, "uid_1")
+        assertNull("Tampered asset must fail closed at Reader entry", activated)
+        val errState = manager.state.value as SessionPreparationState.Error
+        assertTrue(
+            "Expected IntegrityVerificationFailed but got ${errState.error}",
+            errState.error is SessionPreparationError.IntegrityVerificationFailed
+        )
+        assertNull(manager.activeSessionOrNull(ready.session.sessionId, "uid_1"))
+        assertFalse("Tampered session directory must be cleaned up", ready.session.sessionDir.exists())
+    }
+
+    @Test
+    fun `finding G2 and G3 - missing or symlinked asset at Reader entry fails closed without harming external targets`() = runBlocking {
+        // Missing asset
+        val storyMissing = registerValidV3Bundle("/g_missing", storyId = "moon_g_missing")
+        val manager = createManager()
+        manager.startOrAttachPreparation(storyMissing, "uid_1")
+        val readyMissing = awaitTerminalOrReady(manager, "moon_g_missing") as SessionPreparationState.Ready
+        assertTrue(readyMissing.session.narrationFile!!.delete())
+
+        assertNull(manager.activateSession(readyMissing.session.sessionId, "uid_1"))
+        assertTrue((manager.state.value as SessionPreparationState.Error).error is SessionPreparationError.CacheEvicted)
+        assertFalse(readyMissing.session.sessionDir.exists())
+
+        // Symlinked asset swap after Ready
+        val outsideTarget = File(tempFolder.root, "external_preserve.jpg").apply { writeBytes(fakeJpeg(160)) }
+        val storyLink = registerValidV3Bundle("/g_symlink", storyId = "moon_g_symlink")
+        manager.startOrAttachPreparation(storyLink, "uid_1")
+        val readyLink = awaitTerminalOrReady(manager, "moon_g_symlink") as SessionPreparationState.Ready
+        val targetCover = readyLink.session.coverFile!!
+        val replacementBytes = fakeWebp(targetCover.length().toInt())
+        outsideTarget.writeBytes(replacementBytes)
+        assertTrue(targetCover.delete())
+        Files.createSymbolicLink(targetCover.toPath(), outsideTarget.toPath())
+
+        assertNull(manager.activateSession(readyLink.session.sessionId, "uid_1"))
+        assertFalse(readyLink.session.sessionDir.exists())
+        assertTrue("External symlink target must remain untouched", outsideTarget.exists())
+    }
+
+    @Test
+    fun `finding G4 - cancellation mid Reader-entry verification aborts safely, prevents Active, and cleans session`() = runBlocking {
+        val story = registerValidV3Bundle("/g_cancel", storyId = "moon_g_cancel")
+        val enteredHook = CompletableDeferred<Unit>()
+        val holdVerification = CompletableDeferred<Unit>()
+        val verifiedPaths = mutableListOf<String>()
+
+        val manager = createManager(
+            onBeforeAssetReVerify = { relPath ->
+                verifiedPaths += relPath
+                if (!enteredHook.isCompleted) {
+                    enteredHook.complete(Unit)
+                    holdVerification.await()
+                }
+            }
+        )
+        manager.startOrAttachPreparation(story, "uid_1")
+        val ready = awaitTerminalOrReady(manager, "moon_g_cancel") as SessionPreparationState.Ready
+        val sid = ready.session.sessionId
+
+        val activationJob = async {
+            manager.activateSession(sid, "uid_1")
+        }
+        withTimeout(5_000L) {
+            enteredHook.await()
+            activationJob.cancelAndJoin()
+        }
+
+        assertFalse("Cancelled verification must never promote session to Active", manager.state.value is SessionPreparationState.Active)
+        assertTrue("Cancelled verification must transition to Cancelled", manager.state.value is SessionPreparationState.Cancelled)
+        assertNull(manager.activeSessionOrNull(sid, "uid_1"))
+        assertFalse("Session directory must be cleaned on verification cancellation", ready.session.sessionDir.exists())
+        assertEquals("Only the first asset should have started before cancellation", 1, verifiedPaths.size)
+    }
+
+    @Test
+    fun `finding G5 - already Active fast-paths without re-hashing or failing offline and preserves IntegrityCoverage`() = runBlocking {
+        val connectivity = FakeConnectivity(true)
+        var reverifyHookCount = 0
+        val manager = createManager(
+            connectivity = connectivity,
+            onBeforeAssetReVerify = { reverifyHookCount++ }
+        )
+
+        val storyV3 = registerValidV3Bundle("/g_fastpath", storyId = "moon_g_fastpath")
+        manager.startOrAttachPreparation(storyV3, "uid_1")
+        val ready = awaitTerminalOrReady(manager, "moon_g_fastpath") as SessionPreparationState.Ready
+        assertEquals(IntegrityCoverage.FULL_PER_ASSET_SHA256, ready.session.integrityCoverage)
+        val expectedAssetCount = ready.session.manifest.requiredAssets.size
+        assertEquals(0, reverifyHookCount)
+
+        // First activation (Ready -> Active) re-verifies every required asset off the main thread
+        val firstActivation = manager.activateSession(ready.session.sessionId, "uid_1")
+        assertNotNull(firstActivation)
+        assertTrue(manager.state.value is SessionPreparationState.Active)
+        assertEquals(expectedAssetCount, reverifyHookCount)
+
+        // Drop connectivity and invoke activateSession again (simulating rotation / recomposition while Active):
+        // must fast-path presence check offline WITHOUT re-hashing all assets
+        connectivity.flow.value = false
+        val rotationActivation = manager.activateSession(ready.session.sessionId, "uid_1")
+        assertNotNull("Active session must continue offline without failing activation", rotationActivation)
+        assertEquals("Re-activation while already Active must NOT re-hash all assets", expectedAssetCount, reverifyHookCount)
+
+        manager.closeSession(ready.session.sessionId, "uid_1")
+        Unit
+    }
+
+    // -------------------------------------------------------------------------
+    // Finding H: Connectivity Loss Policy (Gate & Ready cancel; Active continues offline)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun `finding H1 - Gate and Ready cancel and clean offline while Active continues offline`() = runBlocking {
+        val connectivity = FakeConnectivity(true)
+        val manager = createManager(connectivity = connectivity)
+
+        // 1. Ready session (Reader not started) cancels & cleans up on connectivity loss
+        val readyStory = registerValidV3Bundle("/h_ready", storyId = "moon_h_ready")
+        manager.startOrAttachPreparation(readyStory, "uid_1")
+        val ready = awaitTerminalOrReady(manager, "moon_h_ready") as SessionPreparationState.Ready
+        connectivity.flow.value = false
+        delay(120L)
+        assertTrue(manager.state.value is SessionPreparationState.ConnectivityLost)
+        assertFalse("Ready session dir must be deleted on offline loss", ready.session.sessionDir.exists())
+
+        // Reconnect must NOT auto-restart
+        connectivity.flow.value = true
+        delay(100L)
+        assertTrue(manager.state.value is SessionPreparationState.ConnectivityLost)
+
+        // 2. Active session (Reader started) survives connectivity loss cleanly
+        val activeStory = registerValidV3Bundle("/h_active", storyId = "moon_h_active")
+        manager.startOrAttachPreparation(activeStory, "uid_1")
+        val activeReady = awaitTerminalOrReady(manager, "moon_h_active") as SessionPreparationState.Ready
+        val active = manager.activateSession(activeReady.session.sessionId, "uid_1")
+        assertNotNull(active)
+        assertTrue(manager.state.value is SessionPreparationState.Active)
+
+        connectivity.flow.value = false
+        delay(120L)
+        assertTrue("Active Reader session must stay Active offline", manager.state.value is SessionPreparationState.Active)
+        assertNotNull(manager.activeSessionOrNull(active!!.sessionId, "uid_1"))
+        assertTrue("Active Reader session files must stay intact offline", active.sessionDir.exists())
+    }
+
+    @Test
+    fun `finding H2 and H3 - Active offline blocks opening new stories and still cleans on manual close and signOut`() = runBlocking {
+        val connectivity = FakeConnectivity(true)
+        val manager = createManager(connectivity = connectivity)
+
+        val storyA = registerValidV3Bundle("/h_story_a", storyId = "moon_h_a")
+        val storyB = registerValidV3Bundle("/h_story_b", storyId = "moon_h_b")
+
+        manager.startOrAttachPreparation(storyA, "uid_1")
+        val readyA = awaitTerminalOrReady(manager, "moon_h_a") as SessionPreparationState.Ready
+        val activeA = manager.activateSession(readyA.session.sessionId, "uid_1")!!
+        connectivity.flow.value = false
+        delay(80L)
+
+        // Attempting to open storyB while offline & Active(storyA) must emit blocked event, make 0 HTTP requests, and leave storyA Active
+        val blockedDeferred = async(start = CoroutineStart.UNDISPATCHED) {
+            manager.offlineBlockedEvents.first()
+        }
+        manager.startOrAttachPreparation(storyB, "uid_1")
+        assertEquals("moon_h_b", withTimeout(5_000L) { blockedDeferred.await() })
+        delay(60L)
+        assertTrue(manager.state.value is SessionPreparationState.Active)
+        assertEquals("moon_h_a", (manager.state.value as SessionPreparationState.Active).session.storySummary.id)
+        assertEquals(0, requestCounts["/h_story_b/manifest.json"]?.get() ?: 0)
+        assertTrue(activeA.sessionDir.exists())
+
+        // Manual closeSession while offline still cleans session completely
+        val closeRes = manager.closeSession(activeA.sessionId, "uid_1")
+        assertTrue(closeRes.allCleaned)
+        assertTrue(manager.state.value is SessionPreparationState.Closed)
+        assertFalse(activeA.sessionDir.exists())
+
+        // Reconnect enables opening a fresh story cleanly without auto-restarting anything on its own
+        connectivity.flow.value = true
+        delay(80L)
+        assertTrue(manager.state.value is SessionPreparationState.Closed)
+
+        // Repeat with sign-out while Active offline -> still wipes all files & transitions to Idle
+        manager.startOrAttachPreparation(storyA, "uid_1")
+        val readyA2 = awaitTerminalOrReady(manager, "moon_h_a") as SessionPreparationState.Ready
+        val activeA2 = manager.activateSession(readyA2.session.sessionId, "uid_1")!!
+        connectivity.flow.value = false
+        delay(80L)
+        assertTrue(manager.state.value is SessionPreparationState.Active)
+
+        val signOutRes = manager.onSignOutCleanup("uid_1")
+        assertTrue(signOutRes.allCleaned)
+        assertEquals(SessionPreparationState.Idle, manager.state.value)
+        assertFalse(activeA2.sessionDir.exists())
+        assertFalse(sessionsDir.exists())
     }
 }

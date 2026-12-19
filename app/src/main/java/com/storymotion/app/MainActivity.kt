@@ -6,6 +6,9 @@ import android.content.ContextWrapper
 import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
+import com.storymotion.app.data.session.SessionClearResult
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -68,6 +71,33 @@ object StoryMotionRoutes {
     fun readerGateRoute(sessionId: String): String = "reader_gate/${Uri.encode(sessionId)}"
 }
 
+internal class StartupCleanupCoordinator {
+    private val completedCleanly = AtomicBoolean(false)
+    private val runMutex = Mutex()
+
+    fun isCompletedCleanly(): Boolean = completedCleanly.get()
+
+    suspend fun runIfNeeded(
+        manager: StorySessionManager
+    ): SessionClearResult? {
+        if (completedCleanly.get() && !manager.cleanupNeedsRetry.value) {
+            return null
+        }
+        return runMutex.withLock {
+            if (completedCleanly.get() && !manager.cleanupNeedsRetry.value) {
+                return@withLock null
+            }
+            val outcome = runCatching { manager.cleanupStaleAndLegacyStorage() }.getOrNull()
+            if (outcome != null && outcome.allCleaned) {
+                completedCleanly.set(true)
+            } else {
+                completedCleanly.set(false)
+            }
+            outcome
+        }
+    }
+}
+
 private object AppRuntimeServices {
     @Volatile
     private var connectivityObserver: AndroidConnectivityObserver? = null
@@ -78,7 +108,7 @@ private object AppRuntimeServices {
     @Volatile
     private var preferencesDataStore: UserPreferencesDataStore? = null
 
-    private val startupCleanupStarted = AtomicBoolean(false)
+    private val startupCleanupCoordinator = StartupCleanupCoordinator()
 
     fun connectivity(context: Context): AndroidConnectivityObserver =
         connectivityObserver ?: synchronized(this) {
@@ -101,10 +131,8 @@ private object AppRuntimeServices {
         }
 
     suspend fun runStartupCleanupOnce(context: Context) {
-        if (startupCleanupStarted.compareAndSet(false, true)) {
-            withContext(Dispatchers.IO) {
-                sessionManager(context).cleanupStaleAndLegacyStorage()
-            }
+        withContext(Dispatchers.IO) {
+            startupCleanupCoordinator.runIfNeeded(sessionManager(context))
         }
     }
 }

@@ -52,7 +52,7 @@ data class StorySummary(
 @Keep
 @IgnoreExtraProperties
 data class UserPreferences(
-    val autoTurn: Boolean = true,
+    val autoTurn: Boolean = false,
     val narrationVolume: Double = 1.0,
     val sfxEnabled: Boolean = true,
     val textScale: Double = 1.0
