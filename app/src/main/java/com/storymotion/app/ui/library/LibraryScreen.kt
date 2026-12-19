@@ -66,6 +66,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -204,7 +205,11 @@ fun LibraryScreen(
                 if (uiState.quarantinedInvalidCount > 0) {
                     item(key = "quarantined_notice") {
                         Text(
-                            text = stringResource(R.string.library_quarantined_notice, uiState.quarantinedInvalidCount),
+                            text = pluralStringResource(
+                                R.plurals.library_quarantined_notice,
+                                uiState.quarantinedInvalidCount,
+                                uiState.quarantinedInvalidCount
+                            ),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.testTag("quarantined_notice")
@@ -226,7 +231,11 @@ fun LibraryScreen(
                 if (!uiState.isLoading && uiState.error == null && uiState.hasMoreServerPages && uiState.totalCatalogCount > 0) {
                     item(key = "loaded_scope_notice") {
                         Text(
-                            text = stringResource(R.string.library_loaded_scope_notice, uiState.totalCatalogCount),
+                            text = pluralStringResource(
+                                R.plurals.library_loaded_scope_notice,
+                                uiState.totalCatalogCount,
+                                uiState.totalCatalogCount
+                            ),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.testTag("library_loaded_scope_notice")
@@ -1001,7 +1010,11 @@ private fun FilteredEmptyCard(
             )
             Text(
                 text = if (hasMoreServerPages) {
-                    stringResource(R.string.library_filtered_empty_loaded_body, loadedCount)
+                    pluralStringResource(
+                        R.plurals.library_filtered_empty_loaded_body,
+                        loadedCount,
+                        loadedCount
+                    )
                 } else {
                     stringResource(R.string.library_filtered_empty_body)
                 },

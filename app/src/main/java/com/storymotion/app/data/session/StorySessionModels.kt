@@ -53,8 +53,13 @@ data class ReadyStorySession(
 
     fun verifyRequiredFilesPresent(fileOps: SessionFileOperations = DEFAULT_FILE_OPS): List<String> {
         val missing = mutableListOf<String>()
-        if (!fileOps.isDirectoryNoFollow(sessionDir)) {
-            return listOf("session_dir_missing")
+        when (val rootEntry = fileOps.inspectEntry(sessionDir)) {
+            is FilesystemEntryInspection.Directory -> Unit
+            FilesystemEntryInspection.Missing -> return listOf("session_dir_missing")
+            is FilesystemEntryInspection.SymbolicLink -> return listOf("session_dir_symlink")
+            is FilesystemEntryInspection.InspectionFailed -> return listOf("session_dir_inspect_failed:${rootEntry.reason}")
+            is FilesystemEntryInspection.RegularFile,
+            is FilesystemEntryInspection.OtherNonRegularEntry -> return listOf("session_dir_not_directory")
         }
         when (val scan = findLeftoverPartFiles(fileOps)) {
             PartScanResult.Clean -> Unit
@@ -66,35 +71,32 @@ data class ReadyStorySession(
                 missing += scan.partialFound.map { "leftover_part:$it" }
             }
         }
-        coverFile?.let {
-            if (!fileOps.verifyRegularFileNoFollow(it, sessionDir)) missing += it.name
-        }
-        narrationFile?.let {
-            if (!fileOps.verifyRegularFileNoFollow(it, sessionDir)) missing += it.name
-        }
-        manifest.pages.forEach { page ->
-            val primary = pagePrimaryFiles[page.pageNumber]
-            if (primary == null || !fileOps.verifyRegularFileNoFollow(primary, sessionDir)) {
-                missing += page.primaryImagePath
+        fun checkRequiredAsset(file: File?, label: String) {
+            if (file == null) {
+                missing += label
+                return
             }
+            when (val res = fileOps.verifyRegularFileEntry(file, sessionDir)) {
+                RegularFileVerificationResult.Valid -> Unit
+                RegularFileVerificationResult.Missing -> missing += label
+                is RegularFileVerificationResult.Rejected -> missing += label
+                is RegularFileVerificationResult.InspectionFailed ->
+                    missing += "inspect_failed:$label:${res.reason}"
+            }
+        }
+        coverFile?.let { checkRequiredAsset(it, it.name) }
+        narrationFile?.let { checkRequiredAsset(it, it.name) }
+        manifest.pages.forEach { page ->
+            checkRequiredAsset(pagePrimaryFiles[page.pageNumber], page.primaryImagePath)
             if (page.secondaryImagePath != null) {
-                val sec = pageSecondaryFiles[page.pageNumber]
-                if (sec == null || !fileOps.verifyRegularFileNoFollow(sec, sessionDir)) {
-                    missing += page.secondaryImagePath
-                }
+                checkRequiredAsset(pageSecondaryFiles[page.pageNumber], page.secondaryImagePath)
             }
             if (page.audioClipPath != null) {
-                val clip = pageAudioFiles[page.pageNumber]
-                if (clip == null || !fileOps.verifyRegularFileNoFollow(clip, sessionDir)) {
-                    missing += page.audioClipPath
-                }
+                checkRequiredAsset(pageAudioFiles[page.pageNumber], page.audioClipPath)
             }
         }
         manifest.sfxEvents.filter { it.file.isNotBlank() }.forEach { evt ->
-            val sfxFile = sfxFiles[evt.file]
-            if (sfxFile == null || !fileOps.verifyRegularFileNoFollow(sfxFile, sessionDir)) {
-                missing += evt.file
-            }
+            checkRequiredAsset(sfxFiles[evt.file], evt.file)
         }
         return missing.distinct()
     }

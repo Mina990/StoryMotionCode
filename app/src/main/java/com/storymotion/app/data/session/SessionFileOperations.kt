@@ -5,6 +5,7 @@ import java.io.IOException
 import java.nio.file.DirectoryStream
 import java.nio.file.Files
 import java.nio.file.LinkOption
+import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.attribute.BasicFileAttributes
 
@@ -13,6 +14,29 @@ data class SafeDeleteOutcome(
     val failedEntries: List<String> = emptyList(),
     val securityBlocked: Boolean = false
 )
+
+/**
+ * Authoritative typed NOFOLLOW filesystem entry inspection outcome.
+ *
+ * Eliminates ambiguous Boolean checks (`Files.exists` / `Files.isSymbolicLink`), which
+ * silently swallow `IOException`, `AccessDeniedException`, and `SecurityException` as `false`.
+ * Only a genuine [NoSuchFileException] maps to [Missing].
+ */
+sealed interface FilesystemEntryInspection {
+    data object Missing : FilesystemEntryInspection
+    data class RegularFile(val sizeBytes: Long, val fileKey: Any?) : FilesystemEntryInspection
+    data class Directory(val fileKey: Any?) : FilesystemEntryInspection
+    data class SymbolicLink(val fileKey: Any?) : FilesystemEntryInspection
+    data class OtherNonRegularEntry(val fileKey: Any?) : FilesystemEntryInspection
+    data class InspectionFailed(val reason: String) : FilesystemEntryInspection
+}
+
+sealed interface RegularFileVerificationResult {
+    data object Valid : RegularFileVerificationResult
+    data object Missing : RegularFileVerificationResult
+    data class Rejected(val reason: String) : RegularFileVerificationResult
+    data class InspectionFailed(val reason: String) : RegularFileVerificationResult
+}
 
 enum class SymlinkInspectionResult {
     NOT_SYMLINK,
@@ -49,180 +73,241 @@ sealed interface PartScanResult {
 }
 
 interface SessionFileOperations {
+    fun inspectEntry(file: File): FilesystemEntryInspection
     fun computeDirectorySize(dir: File): DirectorySizeResult
     fun deleteTreeSafely(target: File, boundaryRoot: File? = null): SafeDeleteOutcome
     fun deleteSingleFileSafely(file: File, boundaryRoot: File? = null): SafeDeleteOutcome
     fun listDirectChildren(dir: File): DirectoryListingResult
-    fun isDirectoryNoFollow(file: File): Boolean
-    fun inspectSymbolicLink(file: File): SymlinkInspectionResult
+    fun isDirectoryNoFollow(file: File): Boolean =
+        inspectEntry(file) is FilesystemEntryInspection.Directory
+    fun inspectSymbolicLink(file: File): SymlinkInspectionResult = when (inspectEntry(file)) {
+        FilesystemEntryInspection.Missing -> SymlinkInspectionResult.MISSING
+        is FilesystemEntryInspection.SymbolicLink -> SymlinkInspectionResult.SYMBOLIC_LINK
+        is FilesystemEntryInspection.InspectionFailed -> SymlinkInspectionResult.INSPECTION_FAILED
+        is FilesystemEntryInspection.RegularFile,
+        is FilesystemEntryInspection.Directory,
+        is FilesystemEntryInspection.OtherNonRegularEntry -> SymlinkInspectionResult.NOT_SYMLINK
+    }
     fun isSymbolicLink(file: File): Boolean =
-        inspectSymbolicLink(file) == SymlinkInspectionResult.SYMBOLIC_LINK
-    fun verifyRegularFileNoFollow(file: File, expectedBoundaryRoot: File? = null): Boolean
+        inspectEntry(file) is FilesystemEntryInspection.SymbolicLink
+    fun verifyRegularFileEntry(file: File, expectedBoundaryRoot: File? = null): RegularFileVerificationResult
+    fun verifyRegularFileNoFollow(file: File, expectedBoundaryRoot: File? = null): Boolean =
+        verifyRegularFileEntry(file, expectedBoundaryRoot) is RegularFileVerificationResult.Valid
     fun findLeftoverPartFilesNoFollow(sessionDir: File): PartScanResult
 }
 
 /**
- * Android API 26-compatible NOFOLLOW filesystem operations.
+ * Android API 26-compatible NOFOLLOW filesystem operations using typed attribute inspection.
  *
  * Residual platform limitation: `java.nio.file` on Android API 26 does not expose
  * POSIX `openat(O_NOFOLLOW)` directory-descriptor handles to Kotlin, so a narrow
- * TOCTOU race window remains between attribute inspection and opening a path.
- * We mitigate this with `NOFOLLOW_LINKS` checks, canonical boundary validation,
- * and explicit failure propagation whenever inspection or enumeration fails.
+ * TOCTOU race window remains between attribute inspection and opening or unlinking a path.
+ * Mitigations:
+ * - Authoritative `readAttributes(..., LinkOption.NOFOLLOW_LINKS)` for every decision.
+ * - Zero reliance on ambiguous Boolean `Files.exists()` or `Files.isSymbolicLink()`.
+ * - Strict canonical boundary and ancestor-segment validation before mutations.
+ * - Explicit post-deletion verification requiring [FilesystemEntryInspection.Missing].
+ * - Fail-closed error propagation on any indeterminate or failed inspection/enumeration.
  */
 open class NioSessionFileOperations : SessionFileOperations {
 
-    protected open fun existsNoFollow(path: Path): Boolean =
-        Files.exists(path, LinkOption.NOFOLLOW_LINKS)
+    private sealed interface AncestorCheckResult {
+        data object Clear : AncestorCheckResult
+        data object HasSymlink : AncestorCheckResult
+        data class Failed(val reason: String) : AncestorCheckResult
+    }
 
-    protected open fun readAttributesNoFollow(path: Path): BasicFileAttributes =
-        Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+    /**
+     * Authoritative NOFOLLOW attribute inspection hook.
+     * Subclasses/tests override this single typed entry point so injected failures
+     * can never be misrepresented as a Boolean `false`.
+     */
+    protected open fun inspectEntryPath(path: Path): FilesystemEntryInspection = try {
+        val attrs = Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        when {
+            attrs.isSymbolicLink -> FilesystemEntryInspection.SymbolicLink(attrs.fileKey())
+            attrs.isDirectory -> FilesystemEntryInspection.Directory(attrs.fileKey())
+            attrs.isRegularFile -> FilesystemEntryInspection.RegularFile(
+                sizeBytes = attrs.size().coerceAtLeast(0L),
+                fileKey = attrs.fileKey()
+            )
+            else -> FilesystemEntryInspection.OtherNonRegularEntry(attrs.fileKey())
+        }
+    } catch (_: NoSuchFileException) {
+        FilesystemEntryInspection.Missing
+    } catch (_: IOException) {
+        FilesystemEntryInspection.InspectionFailed("io_error")
+    } catch (_: SecurityException) {
+        FilesystemEntryInspection.InspectionFailed("security_denied")
+    } catch (_: RuntimeException) {
+        FilesystemEntryInspection.InspectionFailed("runtime_inspection_error")
+    }
 
     protected open fun openDirectoryStream(path: Path): DirectoryStream<Path> =
         Files.newDirectoryStream(path)
 
-    protected open fun isSymbolicLinkPath(path: Path): Boolean =
-        Files.isSymbolicLink(path)
+    protected open fun deletePathIfExists(path: Path): Boolean =
+        Files.deleteIfExists(path)
 
-    override fun inspectSymbolicLink(file: File): SymlinkInspectionResult = try {
-        val path = file.toPath()
-        if (isSymbolicLinkPath(path)) {
-            SymlinkInspectionResult.SYMBOLIC_LINK
-        } else if (!existsNoFollow(path)) {
-            SymlinkInspectionResult.MISSING
-        } else {
-            val attrs = readAttributesNoFollow(path)
-            if (attrs.isSymbolicLink) {
-                SymlinkInspectionResult.SYMBOLIC_LINK
-            } else {
-                SymlinkInspectionResult.NOT_SYMLINK
-            }
+    protected open fun resolveRealPath(path: Path): Path =
+        path.toRealPath()
+
+    override fun inspectEntry(file: File): FilesystemEntryInspection =
+        inspectEntryPath(file.toPath())
+
+    override fun inspectSymbolicLink(file: File): SymlinkInspectionResult =
+        when (inspectEntryPath(file.toPath())) {
+            FilesystemEntryInspection.Missing -> SymlinkInspectionResult.MISSING
+            is FilesystemEntryInspection.SymbolicLink -> SymlinkInspectionResult.SYMBOLIC_LINK
+            is FilesystemEntryInspection.InspectionFailed -> SymlinkInspectionResult.INSPECTION_FAILED
+            is FilesystemEntryInspection.RegularFile,
+            is FilesystemEntryInspection.Directory,
+            is FilesystemEntryInspection.OtherNonRegularEntry -> SymlinkInspectionResult.NOT_SYMLINK
         }
-    } catch (_: IOException) {
-        SymlinkInspectionResult.INSPECTION_FAILED
-    } catch (_: SecurityException) {
-        SymlinkInspectionResult.INSPECTION_FAILED
-    } catch (_: RuntimeException) {
-        SymlinkInspectionResult.INSPECTION_FAILED
-    }
 
-    override fun isDirectoryNoFollow(file: File): Boolean = runCatching {
-        val path = file.toPath()
-        if (!existsNoFollow(path)) return@runCatching false
-        val attrs = readAttributesNoFollow(path)
-        !attrs.isSymbolicLink && attrs.isDirectory
-    }.getOrDefault(false)
+    override fun isDirectoryNoFollow(file: File): Boolean =
+        inspectEntryPath(file.toPath()) is FilesystemEntryInspection.Directory
 
-    override fun verifyRegularFileNoFollow(file: File, expectedBoundaryRoot: File?): Boolean = runCatching {
+    override fun verifyRegularFileEntry(
+        file: File,
+        expectedBoundaryRoot: File?
+    ): RegularFileVerificationResult {
         val filePath = file.toPath()
-        if (!existsNoFollow(filePath)) return@runCatching false
-        val attrs = readAttributesNoFollow(filePath)
-        if (attrs.isSymbolicLink || !attrs.isRegularFile || attrs.size() <= 0L) {
-            return@runCatching false
-        }
-        if (expectedBoundaryRoot != null) {
-            if (!isDirectoryNoFollow(expectedBoundaryRoot)) return@runCatching false
-            val rootAbs = expectedBoundaryRoot.toPath().toAbsolutePath().normalize()
-            val targetAbs = filePath.toAbsolutePath().normalize()
-            if (!targetAbs.startsWith(rootAbs) || targetAbs == rootAbs) return@runCatching false
-            if (hasSymlinkSegmentBetween(rootAbs, targetAbs, includeTarget = true)) {
-                return@runCatching false
+        return when (val entry = inspectEntryPath(filePath)) {
+            FilesystemEntryInspection.Missing -> RegularFileVerificationResult.Missing
+            is FilesystemEntryInspection.InspectionFailed ->
+                RegularFileVerificationResult.InspectionFailed("target_inspection_failed:${entry.reason}")
+            is FilesystemEntryInspection.SymbolicLink ->
+                RegularFileVerificationResult.Rejected("target_is_symlink")
+            is FilesystemEntryInspection.Directory ->
+                RegularFileVerificationResult.Rejected("target_is_directory")
+            is FilesystemEntryInspection.OtherNonRegularEntry ->
+                RegularFileVerificationResult.Rejected("target_is_non_regular")
+            is FilesystemEntryInspection.RegularFile -> {
+                if (entry.sizeBytes <= 0L) {
+                    return RegularFileVerificationResult.Rejected("target_is_empty")
+                }
+                if (expectedBoundaryRoot != null) {
+                    val rootPath = expectedBoundaryRoot.toPath()
+                    when (val rootEntry = inspectEntryPath(rootPath)) {
+                        FilesystemEntryInspection.Missing ->
+                            return RegularFileVerificationResult.Missing
+                        is FilesystemEntryInspection.InspectionFailed ->
+                            return RegularFileVerificationResult.InspectionFailed("root_inspection_failed:${rootEntry.reason}")
+                        is FilesystemEntryInspection.SymbolicLink ->
+                            return RegularFileVerificationResult.Rejected("root_is_symlink")
+                        is FilesystemEntryInspection.RegularFile,
+                        is FilesystemEntryInspection.OtherNonRegularEntry ->
+                            return RegularFileVerificationResult.Rejected("root_not_directory")
+                        is FilesystemEntryInspection.Directory -> Unit
+                    }
+
+                    val rootAbs = rootPath.toAbsolutePath().normalize()
+                    val targetAbs = filePath.toAbsolutePath().normalize()
+                    if (!targetAbs.startsWith(rootAbs) || targetAbs == rootAbs) {
+                        return RegularFileVerificationResult.Rejected("outside_boundary")
+                    }
+                    when (val ancestors = inspectAncestorSegments(rootAbs, targetAbs, includeTarget = true)) {
+                        AncestorCheckResult.Clear -> Unit
+                        AncestorCheckResult.HasSymlink ->
+                            return RegularFileVerificationResult.Rejected("symlink_segment")
+                        is AncestorCheckResult.Failed ->
+                            return RegularFileVerificationResult.InspectionFailed(ancestors.reason)
+                    }
+                    val rootReal = try {
+                        resolveRealPath(rootAbs)
+                    } catch (_: Exception) {
+                        return RegularFileVerificationResult.InspectionFailed("root_canonical_failed")
+                    }
+                    val targetReal = try {
+                        resolveRealPath(targetAbs)
+                    } catch (_: Exception) {
+                        return RegularFileVerificationResult.InspectionFailed("target_canonical_failed")
+                    }
+                    if (!targetReal.startsWith(rootReal)) {
+                        return RegularFileVerificationResult.Rejected("outside_canonical_boundary")
+                    }
+                }
+                RegularFileVerificationResult.Valid
             }
-            val rootReal = rootAbs.toRealPath()
-            val targetReal = targetAbs.toRealPath()
-            if (!targetReal.startsWith(rootReal)) return@runCatching false
         }
-        true
-    }.getOrDefault(false)
+    }
 
     override fun listDirectChildren(dir: File): DirectoryListingResult {
         val path = dir.toPath()
         val redacted = redactRelativePath(path, null)
-        return try {
-            if (!existsNoFollow(path)) {
-                return if (isSymbolicLinkPath(path)) {
-                    DirectoryListingResult.NotADirectory(isSymbolicLink = true)
-                } else {
-                    DirectoryListingResult.Missing
+        return when (val entry = inspectEntryPath(path)) {
+            FilesystemEntryInspection.Missing -> DirectoryListingResult.Missing
+            is FilesystemEntryInspection.SymbolicLink -> DirectoryListingResult.NotADirectory(isSymbolicLink = true)
+            is FilesystemEntryInspection.RegularFile,
+            is FilesystemEntryInspection.OtherNonRegularEntry -> DirectoryListingResult.NotADirectory(isSymbolicLink = false)
+            is FilesystemEntryInspection.InspectionFailed -> DirectoryListingResult.Failure(
+                reason = "Directory inspection failed (${entry.reason}).",
+                redactedEntry = redacted
+            )
+            is FilesystemEntryInspection.Directory -> try {
+                val children = openDirectoryStream(path).use { stream ->
+                    stream.map { it.toFile() }
                 }
+                if (children.isEmpty()) {
+                    DirectoryListingResult.Empty
+                } else {
+                    DirectoryListingResult.Entries(children)
+                }
+            } catch (_: IOException) {
+                DirectoryListingResult.Failure(
+                    reason = "Directory enumeration failed.",
+                    redactedEntry = redacted
+                )
+            } catch (_: SecurityException) {
+                DirectoryListingResult.Failure(
+                    reason = "Directory access denied.",
+                    redactedEntry = redacted
+                )
+            } catch (_: RuntimeException) {
+                DirectoryListingResult.Failure(
+                    reason = "Directory enumeration error.",
+                    redactedEntry = redacted
+                )
             }
-            val attrs = readAttributesNoFollow(path)
-            if (attrs.isSymbolicLink) {
-                return DirectoryListingResult.NotADirectory(isSymbolicLink = true)
-            }
-            if (!attrs.isDirectory) {
-                return DirectoryListingResult.NotADirectory(isSymbolicLink = false)
-            }
-            val children = openDirectoryStream(path).use { stream ->
-                stream.map { it.toFile() }
-            }
-            if (children.isEmpty()) {
-                DirectoryListingResult.Empty
-            } else {
-                DirectoryListingResult.Entries(children)
-            }
-        } catch (_: IOException) {
-            DirectoryListingResult.Failure(
-                reason = "Directory enumeration failed.",
-                redactedEntry = redacted
-            )
-        } catch (_: SecurityException) {
-            DirectoryListingResult.Failure(
-                reason = "Directory access denied.",
-                redactedEntry = redacted
-            )
-        } catch (_: RuntimeException) {
-            DirectoryListingResult.Failure(
-                reason = "Directory inspection failed.",
-                redactedEntry = redacted
-            )
         }
     }
 
     override fun computeDirectorySize(dir: File): DirectorySizeResult {
         val rootPath = dir.toPath()
+        val rootEntry = inspectEntryPath(rootPath)
+        when (rootEntry) {
+            FilesystemEntryInspection.Missing -> return DirectorySizeResult.Missing
+            is FilesystemEntryInspection.InspectionFailed -> {
+                return DirectorySizeResult.Incomplete(
+                    bytesRead = 0L,
+                    failedEntries = listOf(redactRelativePath(rootPath, null))
+                )
+            }
+            is FilesystemEntryInspection.SymbolicLink -> return DirectorySizeResult.Complete(0L)
+            is FilesystemEntryInspection.OtherNonRegularEntry -> return DirectorySizeResult.Complete(0L)
+            is FilesystemEntryInspection.RegularFile -> return DirectorySizeResult.Complete(rootEntry.sizeBytes)
+            is FilesystemEntryInspection.Directory -> Unit
+        }
+
         val visitedDirs = HashSet<Any>()
         val failed = mutableListOf<String>()
         var totalBytes = 0L
 
-        val rootExists = try {
-            existsNoFollow(rootPath)
-        } catch (_: Exception) {
-            return DirectorySizeResult.Incomplete(
-                bytesRead = 0L,
-                failedEntries = listOf(redactRelativePath(rootPath, null))
-            )
-        }
-        if (!rootExists) {
-            return if (inspectSymbolicLink(dir) == SymlinkInspectionResult.INSPECTION_FAILED) {
-                DirectorySizeResult.Incomplete(
-                    bytesRead = 0L,
-                    failedEntries = listOf(redactRelativePath(rootPath, null))
-                )
-            } else {
-                DirectorySizeResult.Missing
-            }
-        }
-
-        fun sizeOf(path: Path) {
-            val attrs = try {
-                if (!existsNoFollow(path)) {
-                    if (isSymbolicLinkPath(path)) return
-                    return
+        fun sizeOf(path: Path, preInspected: FilesystemEntryInspection? = null) {
+            val entry = preInspected ?: inspectEntryPath(path)
+            when (entry) {
+                FilesystemEntryInspection.Missing,
+                is FilesystemEntryInspection.SymbolicLink,
+                is FilesystemEntryInspection.OtherNonRegularEntry -> Unit
+                is FilesystemEntryInspection.InspectionFailed -> {
+                    failed += redactRelativePath(path, rootPath)
                 }
-                readAttributesNoFollow(path)
-            } catch (_: Exception) {
-                failed += redactRelativePath(path, rootPath)
-                return
-            }
-
-            when {
-                attrs.isSymbolicLink -> Unit
-                attrs.isRegularFile -> {
-                    totalBytes += attrs.size().coerceAtLeast(0L)
+                is FilesystemEntryInspection.RegularFile -> {
+                    totalBytes += entry.sizeBytes
                 }
-                attrs.isDirectory -> {
-                    val dirKey: Any = attrs.fileKey() ?: path.toAbsolutePath().normalize().toString()
+                is FilesystemEntryInspection.Directory -> {
+                    val dirKey: Any = entry.fileKey ?: path.toAbsolutePath().normalize().toString()
                     if (!visitedDirs.add(dirKey)) return
                     try {
                         openDirectoryStream(path).use { stream ->
@@ -234,11 +319,10 @@ open class NioSessionFileOperations : SessionFileOperations {
                         failed += redactRelativePath(path, rootPath)
                     }
                 }
-                else -> Unit
             }
         }
 
-        sizeOf(rootPath)
+        sizeOf(rootPath, preInspected = rootEntry)
         return if (failed.isEmpty()) {
             DirectorySizeResult.Complete(totalBytes)
         } else {
@@ -251,69 +335,74 @@ open class NioSessionFileOperations : SessionFileOperations {
 
     override fun findLeftoverPartFilesNoFollow(sessionDir: File): PartScanResult {
         val rootPath = sessionDir.toPath().toAbsolutePath().normalize()
-        val rootAttrs = try {
-            if (!existsNoFollow(rootPath)) {
-                return if (isSymbolicLinkPath(rootPath)) {
-                    PartScanResult.Failed(
-                        reason = "Session root is a symbolic link.",
-                        failedEntries = listOf(redactRelativePath(rootPath, null))
-                    )
-                } else {
-                    PartScanResult.Failed(
-                        reason = "Session directory is missing.",
-                        failedEntries = listOf(redactRelativePath(rootPath, null))
-                    )
-                }
+        val rootEntry = inspectEntryPath(rootPath)
+        when (rootEntry) {
+            FilesystemEntryInspection.Missing -> {
+                return PartScanResult.Failed(
+                    reason = "Session directory is missing.",
+                    failedEntries = listOf(redactRelativePath(rootPath, null))
+                )
             }
-            readAttributesNoFollow(rootPath)
-        } catch (_: Exception) {
-            return PartScanResult.Failed(
-                reason = "Unable to inspect session directory attributes.",
-                failedEntries = listOf(redactRelativePath(rootPath, null))
-            )
-        }
-
-        if (rootAttrs.isSymbolicLink || !rootAttrs.isDirectory) {
-            return PartScanResult.Failed(
-                reason = "Session root is not a regular directory.",
-                failedEntries = listOf(redactRelativePath(rootPath, null))
-            )
+            is FilesystemEntryInspection.SymbolicLink -> {
+                return PartScanResult.Failed(
+                    reason = "Session root is a symbolic link.",
+                    failedEntries = listOf(redactRelativePath(rootPath, null))
+                )
+            }
+            is FilesystemEntryInspection.InspectionFailed -> {
+                return PartScanResult.Failed(
+                    reason = "Unable to inspect session directory attributes (${rootEntry.reason}).",
+                    failedEntries = listOf(redactRelativePath(rootPath, null))
+                )
+            }
+            is FilesystemEntryInspection.RegularFile,
+            is FilesystemEntryInspection.OtherNonRegularEntry -> {
+                return PartScanResult.Failed(
+                    reason = "Session root is not a regular directory.",
+                    failedEntries = listOf(redactRelativePath(rootPath, null))
+                )
+            }
+            is FilesystemEntryInspection.Directory -> Unit
         }
 
         val visitedDirs = HashSet<Any>()
         val results = mutableListOf<String>()
         val failed = mutableListOf<String>()
 
-        fun walk(dir: Path) {
-            val attrs = try {
-                readAttributesNoFollow(dir)
-            } catch (_: Exception) {
-                failed += redactRelativePath(dir, rootPath)
-                return
+        fun walk(dir: Path, preInspected: FilesystemEntryInspection? = null) {
+            val entry = preInspected ?: inspectEntryPath(dir)
+            when (entry) {
+                is FilesystemEntryInspection.InspectionFailed -> {
+                    failed += redactRelativePath(dir, rootPath)
+                    return
+                }
+                is FilesystemEntryInspection.Directory -> Unit
+                FilesystemEntryInspection.Missing,
+                is FilesystemEntryInspection.SymbolicLink,
+                is FilesystemEntryInspection.RegularFile,
+                is FilesystemEntryInspection.OtherNonRegularEntry -> return
             }
-            if (attrs.isSymbolicLink || !attrs.isDirectory) {
-                return
-            }
-            val dirKey: Any = attrs.fileKey() ?: dir.toAbsolutePath().normalize().toString()
+            val dirKey: Any = entry.fileKey ?: dir.toAbsolutePath().normalize().toString()
             if (!visitedDirs.add(dirKey)) return
 
             try {
                 openDirectoryStream(dir).use { stream ->
                     for (child in stream) {
-                        val cAttrs = try {
-                            readAttributesNoFollow(child)
-                        } catch (_: Exception) {
-                            failed += redactRelativePath(child, rootPath)
-                            continue
-                        }
-                        when {
-                            cAttrs.isSymbolicLink -> Unit
-                            cAttrs.isDirectory -> walk(child)
-                            cAttrs.isRegularFile && child.fileName.toString().endsWith(".part") -> {
-                                results += rootPath.relativize(child.toAbsolutePath().normalize())
-                                    .toString()
-                                    .replace('\\', '/')
+                        when (val cEntry = inspectEntryPath(child)) {
+                            is FilesystemEntryInspection.InspectionFailed -> {
+                                failed += redactRelativePath(child, rootPath)
                             }
+                            is FilesystemEntryInspection.Directory -> walk(child, preInspected = cEntry)
+                            is FilesystemEntryInspection.RegularFile -> {
+                                if (child.fileName.toString().endsWith(".part")) {
+                                    results += rootPath.relativize(child.toAbsolutePath().normalize())
+                                        .toString()
+                                        .replace('\\', '/')
+                                }
+                            }
+                            FilesystemEntryInspection.Missing,
+                            is FilesystemEntryInspection.SymbolicLink,
+                            is FilesystemEntryInspection.OtherNonRegularEntry -> Unit
                         }
                     }
                 }
@@ -322,7 +411,7 @@ open class NioSessionFileOperations : SessionFileOperations {
             }
         }
 
-        walk(rootPath)
+        walk(rootPath, preInspected = rootEntry)
         return when {
             failed.isNotEmpty() -> PartScanResult.Failed(
                 reason = "Incomplete leftover .part file scan.",
@@ -339,51 +428,36 @@ open class NioSessionFileOperations : SessionFileOperations {
         if (boundaryCheck != null) return boundaryCheck
 
         val path = file.toPath()
-        val exists = try {
-            existsNoFollow(path)
-        } catch (_: Exception) {
-            return SafeDeleteOutcome(
-                allCleaned = false,
-                failedEntries = listOf(redactRelativePath(path, boundaryRoot?.toPath()))
-            )
-        }
-        val isSymlink = try {
-            isSymbolicLinkPath(path)
-        } catch (_: Exception) {
-            return SafeDeleteOutcome(
-                allCleaned = false,
-                failedEntries = listOf(redactRelativePath(path, boundaryRoot?.toPath()))
-            )
-        }
-        if (!exists && !isSymlink) {
-            return SafeDeleteOutcome(allCleaned = true)
-        }
-        val attrs = runCatching { readAttributesNoFollow(path) }.getOrNull()
-
-        if (attrs != null && !attrs.isSymbolicLink && attrs.isDirectory) {
-            return deleteTreeSafely(file, boundaryRoot)
+        val redacted = redactRelativePath(path, boundaryRoot?.toPath())
+        when (inspectEntryPath(path)) {
+            FilesystemEntryInspection.Missing -> return SafeDeleteOutcome(allCleaned = true)
+            is FilesystemEntryInspection.InspectionFailed -> {
+                return SafeDeleteOutcome(
+                    allCleaned = false,
+                    failedEntries = listOf(redacted)
+                )
+            }
+            is FilesystemEntryInspection.Directory -> return deleteTreeSafely(file, boundaryRoot)
+            is FilesystemEntryInspection.SymbolicLink,
+            is FilesystemEntryInspection.RegularFile,
+            is FilesystemEntryInspection.OtherNonRegularEntry -> Unit
         }
 
         return try {
-            Files.deleteIfExists(path)
-            if (existsNoFollow(path) || isSymbolicLinkSafe(path)) {
-                SafeDeleteOutcome(
+            deletePathIfExists(path)
+            when (inspectEntryPath(path)) {
+                FilesystemEntryInspection.Missing -> SafeDeleteOutcome(allCleaned = true)
+                else -> SafeDeleteOutcome(
                     allCleaned = false,
-                    failedEntries = listOf(redactRelativePath(path, boundaryRoot?.toPath()))
+                    failedEntries = listOf(redacted)
                 )
-            } else {
-                SafeDeleteOutcome(allCleaned = true)
             }
         } catch (_: IOException) {
-            SafeDeleteOutcome(
-                allCleaned = false,
-                failedEntries = listOf(redactRelativePath(path, boundaryRoot?.toPath()))
-            )
+            SafeDeleteOutcome(allCleaned = false, failedEntries = listOf(redacted))
         } catch (_: SecurityException) {
-            SafeDeleteOutcome(
-                allCleaned = false,
-                failedEntries = listOf(redactRelativePath(path, boundaryRoot?.toPath()))
-            )
+            SafeDeleteOutcome(allCleaned = false, failedEntries = listOf(redacted))
+        } catch (_: RuntimeException) {
+            SafeDeleteOutcome(allCleaned = false, failedEntries = listOf(redacted))
         }
     }
 
@@ -393,106 +467,99 @@ open class NioSessionFileOperations : SessionFileOperations {
         val boundaryCheck = validateBoundary(targetPath, boundaryPath)
         if (boundaryCheck != null) return boundaryCheck
 
-        val rootExists = try {
-            existsNoFollow(targetPath)
-        } catch (_: Exception) {
-            return SafeDeleteOutcome(
-                allCleaned = false,
-                failedEntries = listOf(redactRelativePath(targetPath, boundaryPath))
-            )
-        }
-        val rootIsSymlink = try {
-            isSymbolicLinkPath(targetPath)
-        } catch (_: Exception) {
-            return SafeDeleteOutcome(
-                allCleaned = false,
-                failedEntries = listOf(redactRelativePath(targetPath, boundaryPath))
-            )
-        }
-        if (!rootExists && !rootIsSymlink) {
-            return SafeDeleteOutcome(allCleaned = true)
+        val rootRedacted = redactRelativePath(targetPath, boundaryPath)
+        val initialRoot = inspectEntryPath(targetPath)
+        when (initialRoot) {
+            FilesystemEntryInspection.Missing -> return SafeDeleteOutcome(allCleaned = true)
+            is FilesystemEntryInspection.InspectionFailed -> {
+                return SafeDeleteOutcome(
+                    allCleaned = false,
+                    failedEntries = listOf(rootRedacted)
+                )
+            }
+            is FilesystemEntryInspection.SymbolicLink,
+            is FilesystemEntryInspection.Directory,
+            is FilesystemEntryInspection.RegularFile,
+            is FilesystemEntryInspection.OtherNonRegularEntry -> Unit
         }
 
         val failed = mutableListOf<String>()
         val visitedDirs = HashSet<Any>()
 
-        fun deleteRec(node: Path) {
-            val attrs = try {
-                if (!existsNoFollow(node) && !isSymbolicLinkPath(node)) return
-                readAttributesNoFollow(node)
-            } catch (_: Exception) {
-                failed += redactRelativePath(node, boundaryPath)
-                return
-            }
-
-            if (attrs.isSymbolicLink) {
-                // Delete the symlink itself; never traverse or touch the target.
-                try {
-                    Files.deleteIfExists(node)
-                } catch (_: Exception) {
-                    failed += redactRelativePath(node, boundaryPath)
-                }
-                if (runCatching { existsNoFollow(node) || isSymbolicLinkSafe(node) }.getOrDefault(true)) {
-                    failed += redactRelativePath(node, boundaryPath)
-                }
-                return
-            }
-
-            if (attrs.isDirectory) {
-                val dirKey: Any = attrs.fileKey() ?: node.toAbsolutePath().normalize().toString()
-                if (!visitedDirs.add(dirKey)) {
+        fun deleteRec(node: Path, preInspected: FilesystemEntryInspection? = null) {
+            val redacted = redactRelativePath(node, boundaryPath)
+            val entry = preInspected ?: inspectEntryPath(node)
+            when (entry) {
+                FilesystemEntryInspection.Missing -> return
+                is FilesystemEntryInspection.InspectionFailed -> {
+                    failed += redacted
                     return
                 }
-                try {
-                    openDirectoryStream(node).use { stream ->
-                        for (child in stream) {
-                            deleteRec(child)
-                        }
+                is FilesystemEntryInspection.SymbolicLink -> {
+                    // Delete the symlink itself; never traverse or touch its target.
+                    try {
+                        deletePathIfExists(node)
+                    } catch (_: Exception) {
+                        failed += redacted
                     }
-                } catch (_: Exception) {
-                    failed += redactRelativePath(node, boundaryPath)
+                    if (inspectEntryPath(node) !is FilesystemEntryInspection.Missing) {
+                        failed += redacted
+                    }
+                    return
                 }
+                is FilesystemEntryInspection.Directory -> {
+                    val dirKey: Any = entry.fileKey ?: node.toAbsolutePath().normalize().toString()
+                    if (!visitedDirs.add(dirKey)) return
+                    try {
+                        openDirectoryStream(node).use { stream ->
+                            for (child in stream) {
+                                deleteRec(child)
+                            }
+                        }
+                    } catch (_: Exception) {
+                        failed += redacted
+                    }
+                }
+                is FilesystemEntryInspection.RegularFile,
+                is FilesystemEntryInspection.OtherNonRegularEntry -> Unit
             }
 
             try {
-                Files.deleteIfExists(node)
+                deletePathIfExists(node)
             } catch (_: Exception) {
-                failed += redactRelativePath(node, boundaryPath)
+                failed += redacted
             }
-            if (runCatching { existsNoFollow(node) || isSymbolicLinkSafe(node) }.getOrDefault(true)) {
-                failed += redactRelativePath(node, boundaryPath)
+            if (inspectEntryPath(node) !is FilesystemEntryInspection.Missing) {
+                failed += redacted
             }
         }
 
-        deleteRec(targetPath)
+        deleteRec(targetPath, preInspected = initialRoot)
         val distinctFailed = failed.distinct()
-        val stillExists = runCatching { existsNoFollow(targetPath) || isSymbolicLinkSafe(targetPath) }.getOrDefault(true)
+        val rootConfirmedMissing = inspectEntryPath(targetPath) is FilesystemEntryInspection.Missing
         return SafeDeleteOutcome(
-            allCleaned = !stillExists && distinctFailed.isEmpty(),
-            failedEntries = distinctFailed
+            allCleaned = rootConfirmedMissing && distinctFailed.isEmpty(),
+            failedEntries = if (!rootConfirmedMissing && distinctFailed.isEmpty()) {
+                listOf(rootRedacted)
+            } else {
+                distinctFailed
+            }
         )
     }
-
-    private fun isSymbolicLinkSafe(path: Path): Boolean =
-        runCatching { isSymbolicLinkPath(path) }.getOrDefault(false)
 
     private fun validateBoundary(targetPath: Path, boundaryPath: Path?): SafeDeleteOutcome? {
         if (boundaryPath == null) return null
         val bAbs = boundaryPath.toAbsolutePath().normalize()
         val tAbs = targetPath.toAbsolutePath().normalize()
 
-        val boundaryPresent = try {
-            existsNoFollow(bAbs) || isSymbolicLinkPath(bAbs)
-        } catch (_: Exception) {
-            return SafeDeleteOutcome(
-                allCleaned = false,
-                failedEntries = listOf("root_boundary_invalid"),
-                securityBlocked = true
-            )
-        }
-        if (boundaryPresent) {
-            val bAttrs = runCatching { readAttributesNoFollow(bAbs) }.getOrNull()
-            if (bAttrs == null || bAttrs.isSymbolicLink || !bAttrs.isDirectory) {
+        val boundaryEntry = inspectEntryPath(bAbs)
+        val boundaryExistsAsDir = when (boundaryEntry) {
+            FilesystemEntryInspection.Missing -> false
+            is FilesystemEntryInspection.Directory -> true
+            is FilesystemEntryInspection.SymbolicLink,
+            is FilesystemEntryInspection.RegularFile,
+            is FilesystemEntryInspection.OtherNonRegularEntry,
+            is FilesystemEntryInspection.InspectionFailed -> {
                 return SafeDeleteOutcome(
                     allCleaned = false,
                     failedEntries = listOf("root_boundary_invalid"),
@@ -510,31 +577,67 @@ open class NioSessionFileOperations : SessionFileOperations {
         }
 
         if (tAbs != bAbs) {
-            val ancestorSymlink = runCatching {
-                hasSymlinkSegmentBetween(bAbs, tAbs, includeTarget = false)
-            }.getOrElse {
-                return SafeDeleteOutcome(
-                    allCleaned = false,
-                    failedEntries = listOf("ancestor_inspection_failed:${redactRelativePath(tAbs, bAbs)}"),
-                    securityBlocked = true
-                )
-            }
-            if (ancestorSymlink) {
-                return SafeDeleteOutcome(
-                    allCleaned = false,
-                    failedEntries = listOf("symlink_ancestor:${redactRelativePath(tAbs, bAbs)}"),
-                    securityBlocked = true
-                )
-            }
-            if (boundaryPresent) {
-                val bReal = runCatching { bAbs.toRealPath() }.getOrNull()
-                val parentReal = runCatching { tAbs.parent?.toRealPath() }.getOrNull()
-                if (bReal == null || parentReal == null || !parentReal.startsWith(bReal)) {
+            when (val ancestors = inspectAncestorSegments(bAbs, tAbs, includeTarget = false)) {
+                AncestorCheckResult.Clear -> Unit
+                AncestorCheckResult.HasSymlink -> {
                     return SafeDeleteOutcome(
                         allCleaned = false,
-                        failedEntries = listOf("outside_canonical_boundary:${redactRelativePath(tAbs, bAbs)}"),
+                        failedEntries = listOf("symlink_ancestor:${redactRelativePath(tAbs, bAbs)}"),
                         securityBlocked = true
                     )
+                }
+                is AncestorCheckResult.Failed -> {
+                    return SafeDeleteOutcome(
+                        allCleaned = false,
+                        failedEntries = listOf("ancestor_inspection_failed:${redactRelativePath(tAbs, bAbs)}"),
+                        securityBlocked = true
+                    )
+                }
+            }
+            if (boundaryExistsAsDir) {
+                val bReal = try {
+                    resolveRealPath(bAbs)
+                } catch (_: Exception) {
+                    return SafeDeleteOutcome(
+                        allCleaned = false,
+                        failedEntries = listOf("root_canonical_failed"),
+                        securityBlocked = true
+                    )
+                }
+                val parentPath = tAbs.parent
+                if (parentPath != null) {
+                    val parentInspection = inspectEntryPath(parentPath)
+                    when (parentInspection) {
+                        FilesystemEntryInspection.Missing -> Unit
+                        is FilesystemEntryInspection.Directory -> {
+                            val parentReal = try {
+                                resolveRealPath(parentPath)
+                            } catch (_: Exception) {
+                                return SafeDeleteOutcome(
+                                    allCleaned = false,
+                                    failedEntries = listOf("outside_canonical_boundary:${redactRelativePath(tAbs, bAbs)}"),
+                                    securityBlocked = true
+                                )
+                            }
+                            if (!parentReal.startsWith(bReal)) {
+                                return SafeDeleteOutcome(
+                                    allCleaned = false,
+                                    failedEntries = listOf("outside_canonical_boundary:${redactRelativePath(tAbs, bAbs)}"),
+                                    securityBlocked = true
+                                )
+                            }
+                        }
+                        is FilesystemEntryInspection.SymbolicLink,
+                        is FilesystemEntryInspection.RegularFile,
+                        is FilesystemEntryInspection.OtherNonRegularEntry,
+                        is FilesystemEntryInspection.InspectionFailed -> {
+                            return SafeDeleteOutcome(
+                                allCleaned = false,
+                                failedEntries = listOf("outside_canonical_boundary:${redactRelativePath(tAbs, bAbs)}"),
+                                securityBlocked = true
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -542,18 +645,38 @@ open class NioSessionFileOperations : SessionFileOperations {
         return null
     }
 
-    private fun hasSymlinkSegmentBetween(rootAbs: Path, targetAbs: Path, includeTarget: Boolean): Boolean {
+    private fun inspectAncestorSegments(
+        rootAbs: Path,
+        targetAbs: Path,
+        includeTarget: Boolean
+    ): AncestorCheckResult {
         val rel = rootAbs.relativize(targetAbs)
         val count = rel.nameCount
         val limit = if (includeTarget) count else (count - 1).coerceAtLeast(0)
         var cursor = rootAbs
         for (i in 0 until limit) {
             cursor = cursor.resolve(rel.getName(i))
-            if (isSymbolicLinkPath(cursor)) {
-                return true
+            when (val seg = inspectEntryPath(cursor)) {
+                is FilesystemEntryInspection.SymbolicLink -> return AncestorCheckResult.HasSymlink
+                is FilesystemEntryInspection.InspectionFailed ->
+                    return AncestorCheckResult.Failed("ancestor_inspection_failed:${seg.reason}")
+                FilesystemEntryInspection.Missing -> {
+                    if (includeTarget) {
+                        return AncestorCheckResult.Failed("ancestor_missing")
+                    }
+                    // For delete boundary checks on non-existent descendants, stop only when absent.
+                    return AncestorCheckResult.Clear
+                }
+                is FilesystemEntryInspection.Directory -> Unit
+                is FilesystemEntryInspection.RegularFile,
+                is FilesystemEntryInspection.OtherNonRegularEntry -> {
+                    if (i < count - 1) {
+                        return AncestorCheckResult.Failed("ancestor_not_directory")
+                    }
+                }
             }
         }
-        return false
+        return AncestorCheckResult.Clear
     }
 
     private fun redactRelativePath(node: Path, boundary: Path?): String {

@@ -37,6 +37,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -297,7 +298,7 @@ fun FeaturedStoryHeroCard(
                 )
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = "${story.category} • ${story.language.uppercase()} • ${stringResource(R.string.pages_count_format, story.pageCount)}",
+                    text = "${story.category} • ${story.language.uppercase()} • ${pluralStringResource(R.plurals.pages_count_format, story.pageCount.toInt(), story.pageCount.toInt())}",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
@@ -348,7 +349,11 @@ private fun RatingAndPageFooter(item: LibraryStoryItem) {
         }
 
         Text(
-            text = stringResource(R.string.pages_count_format, story.pageCount),
+            text = pluralStringResource(
+                R.plurals.pages_count_format,
+                story.pageCount.toInt(),
+                story.pageCount.toInt()
+            ),
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )

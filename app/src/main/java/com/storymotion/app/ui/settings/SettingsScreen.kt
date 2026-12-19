@@ -44,7 +44,6 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -56,6 +55,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -93,10 +93,6 @@ fun SettingsScreen(
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     var showSignOutConfirm by remember { mutableStateOf(false) }
     var infoDialog by remember { mutableStateOf(InfoDialogType.NONE) }
-
-    LaunchedEffect(Unit) {
-        viewModel.refreshCacheStats()
-    }
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
@@ -297,8 +293,9 @@ fun SettingsScreen(
                             ) {
                                 Text(
                                     text = if (uiState.cleanupFailedEntryCount > 0) {
-                                        stringResource(
-                                            R.string.settings_cleanup_pending,
+                                        pluralStringResource(
+                                            R.plurals.settings_cleanup_pending,
+                                            uiState.cleanupFailedEntryCount,
                                             uiState.cleanupFailedEntryCount
                                         )
                                     } else {
@@ -349,8 +346,9 @@ fun SettingsScreen(
                         )
                     } else {
                         Text(
-                            text = stringResource(
-                                R.string.settings_storage_inactive,
+                            text = pluralStringResource(
+                                R.plurals.settings_storage_inactive,
+                                uiState.cacheStats.inactiveSessionCount,
                                 Formatter.formatShortFileSize(context, uiState.cacheStats.inactiveBytes),
                                 uiState.cacheStats.inactiveSessionCount
                             ),

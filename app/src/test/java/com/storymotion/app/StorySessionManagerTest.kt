@@ -4,8 +4,10 @@ import com.storymotion.app.data.remote.CoilImageLoaderProvider
 import com.storymotion.app.data.remote.NetworkConnectivityChecker
 import com.storymotion.app.data.session.DirectoryListingResult
 import com.storymotion.app.data.session.DirectorySizeResult
+import com.storymotion.app.data.session.FilesystemEntryInspection
 import com.storymotion.app.data.session.NioSessionFileOperations
 import com.storymotion.app.data.session.PartScanResult
+import com.storymotion.app.data.session.RegularFileVerificationResult
 import com.storymotion.app.data.session.SafeDeleteOutcome
 import com.storymotion.app.data.session.SessionFileOperations
 import com.storymotion.app.data.session.SessionPreparationError
@@ -1332,6 +1334,30 @@ class StorySessionManagerTest {
         @Volatile var failReadAttrsForName: String? = null
         @Volatile var failSymlinkCheckForName: String? = null
         @Volatile var failAfterFirstStreamEntryForName: String? = null
+        @Volatile var failPostDeleteInspectForName: String? = null
+        @Volatile var failResolveRealPathForName: String? = null
+        @Volatile var failDeleteForName: String? = null
+        @Volatile var failDeleteByExceptionForName: String? = null
+        @Volatile var inspectCallCountForName: String? = null
+        val deletedNames = ConcurrentHashMap.newKeySet<String>()
+        val inspectHits = AtomicInteger(0)
+
+        override fun inspectEntryPath(path: java.nio.file.Path): FilesystemEntryInspection {
+            val name = path.fileName?.toString()
+            if (inspectCallCountForName != null && name == inspectCallCountForName) {
+                inspectHits.incrementAndGet()
+            }
+            if (failReadAttrsForName != null && name == failReadAttrsForName) {
+                return FilesystemEntryInspection.InspectionFailed("injected_attrs_io_error")
+            }
+            if (failSymlinkCheckForName != null && name == failSymlinkCheckForName) {
+                return FilesystemEntryInspection.InspectionFailed("injected_symlink_io_error")
+            }
+            if (failPostDeleteInspectForName != null && name != null && name == failPostDeleteInspectForName && deletedNames.contains(name)) {
+                return FilesystemEntryInspection.InspectionFailed("injected_post_delete_io_error")
+            }
+            return super.inspectEntryPath(path)
+        }
 
         override fun openDirectoryStream(path: java.nio.file.Path): java.nio.file.DirectoryStream<java.nio.file.Path> {
             val name = path.fileName?.toString()
@@ -1366,18 +1392,25 @@ class StorySessionManagerTest {
             return super.openDirectoryStream(path)
         }
 
-        override fun readAttributesNoFollow(path: java.nio.file.Path): java.nio.file.attribute.BasicFileAttributes {
-            if (failReadAttrsForName != null && path.fileName?.toString() == failReadAttrsForName) {
-                throw java.io.IOException("Injected readAttributes failure")
+        override fun deletePathIfExists(path: java.nio.file.Path): Boolean {
+            val name = path.fileName?.toString()
+            if (failDeleteByExceptionForName != null && name == failDeleteByExceptionForName) {
+                throw java.io.IOException("Injected delete failure for $name")
             }
-            return super.readAttributesNoFollow(path)
+            if (failDeleteForName != null && name == failDeleteForName) {
+                return false
+            }
+            val result = super.deletePathIfExists(path)
+            if (name != null) deletedNames.add(name)
+            return result
         }
 
-        override fun isSymbolicLinkPath(path: java.nio.file.Path): Boolean {
-            if (failSymlinkCheckForName != null && path.fileName?.toString() == failSymlinkCheckForName) {
-                throw java.io.IOException("Injected symlink inspection failure")
+        override fun resolveRealPath(path: java.nio.file.Path): java.nio.file.Path {
+            val name = path.fileName?.toString()
+            if (failResolveRealPathForName != null && name == failResolveRealPathForName) {
+                throw java.io.IOException("Injected toRealPath failure for $name")
             }
-            return super.isSymbolicLinkPath(path)
+            return super.resolveRealPath(path)
         }
     }
 
@@ -1510,5 +1543,117 @@ class StorySessionManagerTest {
         manager.closeSession(sid, "uid_1")
         val afterClose = manager.verifySessionFilesOnIo(sid, "uid_1")
         assertTrue(afterClose is SessionVerificationState.Invalid)
+    }
+
+    @Test
+    fun `finding K8 - typed inspectEntryPath never maps inspection failure to Missing or NOT_SYMLINK`() = runBlocking {
+        val hookOps = HookableNioFileOps()
+        val sampleDir = File(sessionsDir, "k8_typed_dir").apply { mkdirs() }
+        val sampleFile = File(sampleDir, "k8_asset.bin").apply { writeBytes(ByteArray(24) { 3 }) }
+
+        // Control: valid regular file inspects as RegularFile / NOT_SYMLINK / Valid
+        assertTrue(hookOps.inspectEntry(sampleFile) is FilesystemEntryInspection.RegularFile)
+        assertEquals(SymlinkInspectionResult.NOT_SYMLINK, hookOps.inspectSymbolicLink(sampleFile))
+        assertTrue(hookOps.verifyRegularFileEntry(sampleFile, sampleDir) is RegularFileVerificationResult.Valid)
+
+        // Inject attribute failure: must NEVER map to Missing, NOT_SYMLINK, Empty, Clean, or Valid
+        hookOps.failReadAttrsForName = sampleFile.name
+        assertTrue(hookOps.inspectEntry(sampleFile) is FilesystemEntryInspection.InspectionFailed)
+        assertEquals(SymlinkInspectionResult.INSPECTION_FAILED, hookOps.inspectSymbolicLink(sampleFile))
+        assertFalse(hookOps.isDirectoryNoFollow(sampleFile))
+        assertTrue(hookOps.verifyRegularFileEntry(sampleFile, sampleDir) is RegularFileVerificationResult.InspectionFailed)
+        assertFalse(hookOps.verifyRegularFileNoFollow(sampleFile, sampleDir))
+        val failedDel = hookOps.deleteSingleFileSafely(sampleFile, sampleDir)
+        assertFalse("deleteSingleFileSafely must fail closed when inspection fails", failedDel.allCleaned)
+        assertTrue("Target file must remain untouched when pre-delete inspection fails", sampleFile.exists())
+        hookOps.failReadAttrsForName = null
+
+        // Directory inspection failure: listing, size, part scan, and deleteTreeSafely all fail closed
+        hookOps.failReadAttrsForName = sampleDir.name
+        assertTrue(hookOps.inspectEntry(sampleDir) is FilesystemEntryInspection.InspectionFailed)
+        assertEquals(SymlinkInspectionResult.INSPECTION_FAILED, hookOps.inspectSymbolicLink(sampleDir))
+        assertTrue(hookOps.listDirectChildren(sampleDir) is DirectoryListingResult.Failure)
+        assertTrue(hookOps.computeDirectorySize(sampleDir) is DirectorySizeResult.Incomplete)
+        assertTrue(hookOps.findLeftoverPartFilesNoFollow(sampleDir) is PartScanResult.Failed)
+        val failedTree = hookOps.deleteTreeSafely(sampleDir, sessionsDir)
+        assertFalse("deleteTreeSafely must fail closed on dir inspection failure", failedTree.allCleaned)
+        assertTrue("Dir must remain untouched when pre-delete inspection fails", sampleDir.exists())
+    }
+
+    @Test
+    fun `finding K9 - post-delete inspection failure, ancestor failure, and boundary failure fail closed`() = runBlocking {
+        val hookOps = HookableNioFileOps()
+        val nestedDir = File(sessionsDir, "k9_session/k9_ancestor").apply { mkdirs() }
+        val targetFile = File(nestedDir, "k9_postdel.bin").apply { writeBytes(ByteArray(16) { 9 }) }
+        val keepFile = File(nestedDir, "k9_keep.bin").apply { writeBytes(ByteArray(16) { 5 }) }
+
+        // 1. Post-delete inspection failure must NOT report allCleaned = true
+        hookOps.failPostDeleteInspectForName = targetFile.name
+        val postDelOutcome = hookOps.deleteSingleFileSafely(targetFile, sessionsDir)
+        assertFalse("Post-delete InspectionFailed must NOT report allCleaned=true", postDelOutcome.allCleaned)
+        assertTrue(postDelOutcome.failedEntries.any { it.contains("k9_postdel.bin") })
+        hookOps.failPostDeleteInspectForName = null
+
+        // 2. Failed ancestor inspection must block deletion and verification without touching target
+        hookOps.failReadAttrsForName = "k9_ancestor"
+        val ancestorDel = hookOps.deleteSingleFileSafely(keepFile, sessionsDir)
+        assertFalse(ancestorDel.allCleaned)
+        assertTrue("Ancestor inspection failure must set securityBlocked=true", ancestorDel.securityBlocked)
+        assertTrue(keepFile.exists())
+        val ancestorVerify = hookOps.verifyRegularFileEntry(keepFile, sessionsDir)
+        assertTrue("Ancestor inspection failure must yield InspectionFailed", ancestorVerify is RegularFileVerificationResult.InspectionFailed)
+        hookOps.failReadAttrsForName = null
+
+        // 3. Failed boundary root inspection and toRealPath failure must fail closed with securityBlocked
+        hookOps.failReadAttrsForName = sessionsDir.name
+        val badRootDel = hookOps.deleteSingleFileSafely(keepFile, sessionsDir)
+        assertFalse(badRootDel.allCleaned)
+        assertTrue(badRootDel.securityBlocked)
+        assertTrue(keepFile.exists())
+        hookOps.failReadAttrsForName = null
+
+        hookOps.failResolveRealPathForName = sessionsDir.name
+        val badCanonDel = hookOps.deleteSingleFileSafely(keepFile, sessionsDir)
+        assertFalse(badCanonDel.allCleaned)
+        assertTrue(badCanonDel.securityBlocked)
+        assertTrue(keepFile.exists())
+        val badCanonVerify = hookOps.verifyRegularFileEntry(keepFile, sessionsDir)
+        assertTrue(badCanonVerify is RegularFileVerificationResult.InspectionFailed)
+        hookOps.failResolveRealPathForName = null
+
+        // 4. Recovery succeeds cleanly
+        val recovered = hookOps.deleteTreeSafely(File(sessionsDir, "k9_session"), sessionsDir)
+        assertTrue("Delete must succeed once injected failures clear", recovered.allCleaned)
+        assertFalse(File(sessionsDir, "k9_session").exists())
+    }
+
+    @Test
+    fun `finding K10 - manager flags retry when verify or delete fails under inspection error and protects other user active session`() = runBlocking {
+        val hookOps = HookableNioFileOps()
+        val manager = createManager(fileOps = hookOps)
+        val story = registerValidV3Bundle("/k10_story", storyId = "moon_k10")
+        manager.startOrAttachPreparation(story, "uid_owner")
+        val ready = awaitTerminalOrReady(manager, "moon_k10") as SessionPreparationState.Ready
+        val active = manager.activateSession(ready.session.sessionId, "uid_owner")!!
+
+        // Another user's sign-out cleanup must NOT delete uid_owner's active session
+        val foreignSignOut = manager.onSignOutCleanup("uid_other")
+        assertTrue(foreignSignOut.allCleaned)
+        assertTrue("Other user's active session dir must remain intact", active.sessionDir.exists())
+        assertTrue(manager.state.value is SessionPreparationState.Active)
+
+        // Inject delete failure during closeSession -> session becomes unusable, retry flagged
+        hookOps.failDeleteByExceptionForName = active.sessionDir.name
+        val closeIncomplete = manager.closeSession(active.sessionId, "uid_owner")
+        assertFalse(closeIncomplete.allCleaned)
+        assertTrue(manager.cleanupNeedsRetry.value)
+        assertNull(manager.activeSessionOrNull(active.sessionId, "uid_owner"))
+
+        // Clear failure and retry -> completely removed and retry cleared
+        hookOps.failDeleteByExceptionForName = null
+        val retryRes = manager.retryPendingCleanup()
+        assertTrue(retryRes.allCleaned)
+        assertFalse(manager.cleanupNeedsRetry.value)
+        assertFalse(active.sessionDir.exists())
     }
 }

@@ -289,7 +289,7 @@ class StoryDetailsViewModel(
         favoriteError.value = null
         offlineActionBlocked.value = false
         viewModelScope.launch {
-            val result = withContext(Dispatchers.IO) {
+            val result = withContext(ioDispatcher) {
                 userDataRepositoryProvider().toggleFavorite(storyId, makeFav)
             }
             favoriteMutationPending.value = false

@@ -20,7 +20,6 @@
     <string name="library_clear_search">Clear search</string>
     <string name="library_filter_all">All</string>
     <string name="library_filter_favorites">Favorites</string>
-    <string name="library_sort_label">Sort</string>
     <string name="sort_newest">Newest</string>
     <string name="sort_oldest">Oldest</string>
     <string name="sort_highest_rated">Highest Rated</string>
@@ -35,7 +34,10 @@
     <string name="library_section_loaded_stories_more">Loaded Stories (%1$d+)</string>
     <string name="library_section_filtered_results">Matching Stories</string>
     <string name="library_section_filtered_results_loaded">Matching in Loaded (%1$d)</string>
-    <string name="library_loaded_scope_notice">Showing discovery shelves, search, categories, and sort across %1$d loaded stories. Load more below to include more of the catalog.</string>
+    <plurals name="library_loaded_scope_notice">
+        <item quantity="one">Showing discovery shelves, search, categories, and sort across %1$d loaded story. Load more below to include more of the catalog.</item>
+        <item quantity="other">Showing discovery shelves, search, categories, and sort across %1$d loaded stories. Load more below to include more of the catalog.</item>
+    </plurals>
     <string name="library_loading_message">Loading published stories from StoryMotion catalog…</string>
     <string name="library_loading_more">Loading more stories…</string>
     <string name="library_load_more_error">Unable to load more stories. Already loaded stories remain available.</string>
@@ -43,14 +45,20 @@
     <string name="catalog_empty_message">No published stories are available right now. Check back soon after new editions are published.</string>
     <string name="library_filtered_empty_title">No matching stories</string>
     <string name="library_filtered_empty_body">Try clearing your search or switching category filters.</string>
-    <string name="library_filtered_empty_loaded_body">No matches found in the %1$d loaded stories. Reset filters or load more stories from the catalog.</string>
+    <plurals name="library_filtered_empty_loaded_body">
+        <item quantity="one">No matches found in the %1$d loaded story. Reset filters or load more stories from the catalog.</item>
+        <item quantity="other">No matches found in the %1$d loaded stories. Reset filters or load more stories from the catalog.</item>
+    </plurals>
     <string name="library_reset_filters">Reset filters</string>
     <string name="library_load_more">Load more stories</string>
     <string name="library_permission_error">Unable to read catalog due to Firebase permission settings. Please sign out and sign back in.</string>
     <string name="library_network_error">Unable to load the online story catalog. Check your internet connection and try again.</string>
     <string name="library_offline_banner">No internet connection. Online connectivity is required to browse and open stories.</string>
     <string name="library_session_offline_interrupted">Internet connection was lost, so the temporary story session was safely closed. Reconnect and select Start Reading to begin again.</string>
-    <string name="library_quarantined_notice">%1$d incomplete catalog record(s) skipped for safety.</string>
+    <plurals name="library_quarantined_notice">
+        <item quantity="one">%1$d incomplete catalog record skipped for safety.</item>
+        <item quantity="other">%1$d incomplete catalog records skipped for safety.</item>
+    </plurals>
     <string name="library_refresh_cd">Refresh stories</string>
     <string name="library_refresh_error">Could not refresh catalog. Showing previously loaded stories.</string>
     <string name="library_progress_error">Could not load reading progress indicators.</string>
@@ -59,7 +67,10 @@
     <string name="rating_unrated">Unrated</string>
     <string name="rating_format">%1$.1f/10</string>
     <string name="rating_count_format">(%1$d)</string>
-    <string name="pages_count_format">%1$d pages</string>
+    <plurals name="pages_count_format">
+        <item quantity="one">%1$d page</item>
+        <item quantity="other">%1$d pages</item>
+    </plurals>
     <string name="version_format">v%1$d</string>
     <string name="story_completed_badge">Completed</string>
     <string name="story_in_progress_badge">Page %1$d of %2$d</string>
@@ -85,15 +96,20 @@
     <string name="details_progress_loading">Loading…</string>
     <string name="details_progress_not_started">Not started yet</string>
     <string name="details_progress_error">Could not load reading progress.</string>
-    <string name="details_favorite_error">Could not update favorite status. Please check your connection and try again.</string>
 
     <!-- Phase 5 Preparation & Errors -->
     <string name="prep_checking_connectivity">Checking online connection…</string>
     <string name="prep_validating_catalog">Validating published catalog entry…</string>
     <string name="prep_fetching_manifest">Fetching and validating story manifest…</string>
     <string name="prep_checking_storage">Checking temporary session storage…</string>
-    <string name="prep_downloading_assets">Downloading story bundle (%1$d/%2$d assets)…</string>
-    <string name="prep_downloaded_partial_sizes">Downloaded %1$s (partial manifest sizes: %2$d/%3$d assets)</string>
+    <plurals name="prep_downloading_assets">
+        <item quantity="one">Downloading story bundle (%1$d/%2$d asset)…</item>
+        <item quantity="other">Downloading story bundle (%1$d/%2$d assets)…</item>
+    </plurals>
+    <plurals name="prep_downloaded_partial_sizes">
+        <item quantity="one">Downloaded %1$s (partial manifest sizes: %2$d/%3$d asset)</item>
+        <item quantity="other">Downloaded %1$s (partial manifest sizes: %2$d/%3$d assets)</item>
+    </plurals>
     <string name="prep_verifying_integrity">Verifying bundle integrity…</string>
     <string name="prep_cancelled_message">Story preparation was cancelled and temporary files were removed.</string>
     <string name="prep_ready_entering">Verified! Opening story session…</string>
@@ -139,10 +155,16 @@
     <string name="settings_section_session_storage">Temporary Session Storage</string>
     <string name="settings_storage_notice">Online-only app: stories download temporarily into app cache only for the active session and are cleaned up automatically.</string>
     <string name="settings_storage_active">Active session cache: %1$s</string>
-    <string name="settings_storage_inactive">Inactive / stale cache: %1$s (%2$d folder(s))</string>
+    <plurals name="settings_storage_inactive">
+        <item quantity="one">Inactive / stale cache: %1$s (%2$d folder)</item>
+        <item quantity="other">Inactive / stale cache: %1$s (%2$d folders)</item>
+    </plurals>
     <string name="settings_storage_unavailable">Storage measurement unavailable — unable to inspect all cache folders.</string>
     <string name="settings_storage_incomplete_suffix"> (incomplete measurement)</string>
-    <string name="settings_cleanup_pending">Cleanup pending retry (%1$d item(s) could not be removed yet).</string>
+    <plurals name="settings_cleanup_pending">
+        <item quantity="one">Cleanup pending retry (%1$d item could not be removed yet).</item>
+        <item quantity="other">Cleanup pending retry (%1$d items could not be removed yet).</item>
+    </plurals>
     <string name="settings_cleanup_pending_generic">Cleanup pending retry for temporary session storage.</string>
     <string name="settings_retry_cleanup">Retry Cleanup</string>
     <string name="settings_clear_inactive_cache">Clear Inactive Session Cache</string>

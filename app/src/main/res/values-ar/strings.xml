@@ -20,7 +20,6 @@
     <string name="library_clear_search">مسح البحث</string>
     <string name="library_filter_all">الكل</string>
     <string name="library_filter_favorites">المفضلة</string>
-    <string name="library_sort_label">ترتيب</string>
     <string name="sort_newest">الأحدث</string>
     <string name="sort_oldest">الأقدم</string>
     <string name="sort_highest_rated">الأعلى تقييماً</string>
@@ -35,7 +34,14 @@
     <string name="library_section_loaded_stories_more">القصص المحمّلة (%1$d+)</string>
     <string name="library_section_filtered_results">نتائج التصفية</string>
     <string name="library_section_filtered_results_loaded">نتائج التصفية في المحمّلة (%1$d)</string>
-    <string name="library_loaded_scope_notice">تعرض قوائم الاكتشاف والبحث والتصنيفات والترتيب نطاق %1$d قصة محمّلة حالياً. حمّل المزيد بالأسفل لشمول بقية الكتالوج.</string>
+    <plurals name="library_loaded_scope_notice">
+        <item quantity="zero">تعرض قوائم الاكتشاف والبحث والتصنيفات والترتيب نطاق %1$d قصة محمّلة حالياً. حمّل المزيد بالأسفل لشمول بقية الكتالوج.</item>
+        <item quantity="one">تعرض قوائم الاكتشاف والبحث والتصنيفات والترتيب قصة واحدة محمّلة حالياً. حمّل المزيد بالأسفل لشمول بقية الكتالوج.</item>
+        <item quantity="two">تعرض قوائم الاكتشاف والبحث والتصنيفات والترتيب قصتين محمّلتين حالياً. حمّل المزيد بالأسفل لشمول بقية الكتالوج.</item>
+        <item quantity="few">تعرض قوائم الاكتشاف والبحث والتصنيفات والترتيب نطاق %1$d قصص محمّلة حالياً. حمّل المزيد بالأسفل لشمول بقية الكتالوج.</item>
+        <item quantity="many">تعرض قوائم الاكتشاف والبحث والتصنيفات والترتيب نطاق %1$d قصة محمّلة حالياً. حمّل المزيد بالأسفل لشمول بقية الكتالوج.</item>
+        <item quantity="other">تعرض قوائم الاكتشاف والبحث والتصنيفات والترتيب نطاق %1$d قصة محمّلة حالياً. حمّل المزيد بالأسفل لشمول بقية الكتالوج.</item>
+    </plurals>
     <string name="library_loading_message">جارٍ تحميل القصص المنشورة من كتالوج StoryMotion…</string>
     <string name="library_loading_more">جارٍ تحميل المزيد من القصص…</string>
     <string name="library_load_more_error">تعذر تحميل المزيد من القصص. القصص المحمّلة ما زالت متاحة.</string>
@@ -43,14 +49,28 @@
     <string name="catalog_empty_message">لا تتوفر قصص منشورة حالياً. يرجى المحاولة لاحقاً بعد نشر إصدارات جديدة.</string>
     <string name="library_filtered_empty_title">لا توجد قصص مطابقة</string>
     <string name="library_filtered_empty_body">جرّب مسح نص البحث أو تغيير التصنيف المحدد.</string>
-    <string name="library_filtered_empty_loaded_body">لا توجد نتائج مطابقة في %1$d قصة محمّلة حالياً. أعد ضبط الفلاتر أو حمّل المزيد من الكتالوج.</string>
+    <plurals name="library_filtered_empty_loaded_body">
+        <item quantity="zero">لا توجد نتائج مطابقة في %1$d قصة محمّلة حالياً. أعد ضبط الفلاتر أو حمّل المزيد من الكتالوج.</item>
+        <item quantity="one">لا توجد نتائج مطابقة في القصة الواحدة المحمّلة حالياً. أعد ضبط الفلاتر أو حمّل المزيد من الكتالوج.</item>
+        <item quantity="two">لا توجد نتائج مطابقة في القصتين المحمّلتين حالياً. أعد ضبط الفلاتر أو حمّل المزيد من الكتالوج.</item>
+        <item quantity="few">لا توجد نتائج مطابقة في %1$d قصص محمّلة حالياً. أعد ضبط الفلاتر أو حمّل المزيد من الكتالوج.</item>
+        <item quantity="many">لا توجد نتائج مطابقة في %1$d قصة محمّلة حالياً. أعد ضبط الفلاتر أو حمّل المزيد من الكتالوج.</item>
+        <item quantity="other">لا توجد نتائج مطابقة في %1$d قصة محمّلة حالياً. أعد ضبط الفلاتر أو حمّل المزيد من الكتالوج.</item>
+    </plurals>
     <string name="library_reset_filters">إعادة ضبط الفلاتر</string>
     <string name="library_load_more">تحميل المزيد من القصص</string>
     <string name="library_permission_error">تعذر قراءة الكتالوج بسبب صلاحيات Firebase. يرجى تسجيل الخروج وإعادة الدخول.</string>
     <string name="library_network_error">تعذر تحميل كتالوج القصص المتصل. تحقق من اتصال الإنترنت وأعد المحاولة.</string>
     <string name="library_offline_banner">لا يوجد اتصال بالإنترنت. الاتصال مطلوب لتصفح القصص وفتحها.</string>
     <string name="library_session_offline_interrupted">انقطع الاتصال بالإنترنت، لذا تم إغلاق جلسة القصة المؤقتة بأمان. أعد الاتصال واضغط بدء القراءة من جديد.</string>
-    <string name="library_quarantined_notice">تم استبعاد %1$d سجل غير مكتمل من الكتالوج للحماية.</string>
+    <plurals name="library_quarantined_notice">
+        <item quantity="zero">تم استبعاد %1$d سجل غير مكتمل من الكتالوج للحماية.</item>
+        <item quantity="one">تم استبعاد سجل واحد غير مكتمل من الكتالوج للحماية.</item>
+        <item quantity="two">تم استبعاد سجلّين غير مكتملين من الكتالوج للحماية.</item>
+        <item quantity="few">تم استبعاد %1$d سجلات غير مكتملة من الكتالوج للحماية.</item>
+        <item quantity="many">تم استبعاد %1$d سجلاً غير مكتمل من الكتالوج للحماية.</item>
+        <item quantity="other">تم استبعاد %1$d سجل غير مكتمل من الكتالوج للحماية.</item>
+    </plurals>
     <string name="library_refresh_cd">تحديث القصص</string>
     <string name="library_refresh_error">تعذر تحديث الكتالوج. يتم عرض القصص المحمّلة سابقاً.</string>
     <string name="library_progress_error">تعذر تحميل مؤشرات تقدّم القراءة.</string>
@@ -59,7 +79,14 @@
     <string name="rating_unrated">غير مُقيّمة</string>
     <string name="rating_format">%1$.1f/10</string>
     <string name="rating_count_format">(%1$d)</string>
-    <string name="pages_count_format">%1$d صفحات</string>
+    <plurals name="pages_count_format">
+        <item quantity="zero">%1$d صفحة</item>
+        <item quantity="one">صفحة واحدة</item>
+        <item quantity="two">صفحتان</item>
+        <item quantity="few">%1$d صفحات</item>
+        <item quantity="many">%1$d صفحة</item>
+        <item quantity="other">%1$d صفحة</item>
+    </plurals>
     <string name="version_format">إصدار %1$d</string>
     <string name="story_completed_badge">مكتملة</string>
     <string name="story_in_progress_badge">صفحة %1$d من %2$d</string>
@@ -85,15 +112,28 @@
     <string name="details_progress_loading">جارٍ التحميل…</string>
     <string name="details_progress_not_started">لم تبدأ بعد</string>
     <string name="details_progress_error">تعذر تحميل تقدّم القراءة.</string>
-    <string name="details_favorite_error">تعذر تحديث المفضلة. تحقق من الاتصال وحاول مجدداً.</string>
 
     <!-- Phase 5 Preparation & Errors -->
     <string name="prep_checking_connectivity">جارٍ التحقق من الاتصال بالإنترنت…</string>
     <string name="prep_validating_catalog">جارٍ التحقق من سجل النشر…</string>
     <string name="prep_fetching_manifest">جارٍ جلب والتحقق من بيان القصة…</string>
     <string name="prep_checking_storage">جارٍ فحص مساحة الجلسة المؤقتة…</string>
-    <string name="prep_downloading_assets">جارٍ تنزيل حزمة القصة (%1$d/%2$d ملفات)…</string>
-    <string name="prep_downloaded_partial_sizes">تم تنزيل %1$s (أحجام جزئية في البيان: %2$d/%3$d ملفات)</string>
+    <plurals name="prep_downloading_assets">
+        <item quantity="zero">جارٍ تنزيل حزمة القصة (%1$d/%2$d ملف)…</item>
+        <item quantity="one">جارٍ تنزيل حزمة القصة (%1$d/%2$d ملف)…</item>
+        <item quantity="two">جارٍ تنزيل حزمة القصة (%1$d/%2$d ملفّين)…</item>
+        <item quantity="few">جارٍ تنزيل حزمة القصة (%1$d/%2$d ملفات)…</item>
+        <item quantity="many">جارٍ تنزيل حزمة القصة (%1$d/%2$d ملفاً)…</item>
+        <item quantity="other">جارٍ تنزيل حزمة القصة (%1$d/%2$d ملف)…</item>
+    </plurals>
+    <plurals name="prep_downloaded_partial_sizes">
+        <item quantity="zero">تم تنزيل %1$s (أحجام جزئية في البيان: %2$d/%3$d ملف)</item>
+        <item quantity="one">تم تنزيل %1$s (أحجام جزئية في البيان: %2$d/%3$d ملف)</item>
+        <item quantity="two">تم تنزيل %1$s (أحجام جزئية في البيان: %2$d/%3$d ملفّين)</item>
+        <item quantity="few">تم تنزيل %1$s (أحجام جزئية في البيان: %2$d/%3$d ملفات)</item>
+        <item quantity="many">تم تنزيل %1$s (أحجام جزئية في البيان: %2$d/%3$d ملفاً)</item>
+        <item quantity="other">تم تنزيل %1$s (أحجام جزئية في البيان: %2$d/%3$d ملف)</item>
+    </plurals>
     <string name="prep_verifying_integrity">جارٍ التحقق من سلامة الملفات…</string>
     <string name="prep_cancelled_message">تم إلغاء تجهيز القصة وحذف الملفات المؤقتة.</string>
     <string name="prep_ready_entering">تم التحقق! جارٍ فتح جلسة القصة…</string>
@@ -139,10 +179,24 @@
     <string name="settings_section_session_storage">التخزين المؤقت للجلسات</string>
     <string name="settings_storage_notice">تطبيق متصل بالإنترنت: تُنزّل القصة مؤقتاً في ذاكرة التخزين المؤقت للتطبيق طوال الجلسة النشطة فقط وتُحذف تلقائياً.</string>
     <string name="settings_storage_active">مساحة الجلسة النشطة: %1$s</string>
-    <string name="settings_storage_inactive">مساحة غير نشطة / قديمة: %1$s (%2$d مجلد)</string>
+    <plurals name="settings_storage_inactive">
+        <item quantity="zero">مساحة غير نشطة / قديمة: %1$s (%2$d مجلد)</item>
+        <item quantity="one">مساحة غير نشطة / قديمة: %1$s (مجلد واحد)</item>
+        <item quantity="two">مساحة غير نشطة / قديمة: %1$s (مجلّدان)</item>
+        <item quantity="few">مساحة غير نشطة / قديمة: %1$s (%2$d مجلدات)</item>
+        <item quantity="many">مساحة غير نشطة / قديمة: %1$s (%2$d مجلداً)</item>
+        <item quantity="other">مساحة غير نشطة / قديمة: %1$s (%2$d مجلد)</item>
+    </plurals>
     <string name="settings_storage_unavailable">قياس المساحة غير متاح — تعذر فحص جميع مجلدات التخزين المؤقت.</string>
     <string name="settings_storage_incomplete_suffix"> (قياس غير مكتمل)</string>
-    <string name="settings_cleanup_pending">التنظيف بانتظار إعادة المحاولة (تعذر حذف %1$d عنصر).</string>
+    <plurals name="settings_cleanup_pending">
+        <item quantity="zero">التنظيف بانتظار إعادة المحاولة (تعذر حذف %1$d عنصر).</item>
+        <item quantity="one">التنظيف بانتظار إعادة المحاولة (تعذر حذف عنصر واحد).</item>
+        <item quantity="two">التنظيف بانتظار إعادة المحاولة (تعذر حذف عنصرين).</item>
+        <item quantity="few">التنظيف بانتظار إعادة المحاولة (تعذر حذف %1$d عناصر).</item>
+        <item quantity="many">التنظيف بانتظار إعادة المحاولة (تعذر حذف %1$d عنصراً).</item>
+        <item quantity="other">التنظيف بانتظار إعادة المحاولة (تعذر حذف %1$d عنصر).</item>
+    </plurals>
     <string name="settings_cleanup_pending_generic">التنظيف بانتظار إعادة المحاولة لملفات الجلسات المؤقتة.</string>
     <string name="settings_retry_cleanup">إعادة محاولة التنظيف</string>
     <string name="settings_clear_inactive_cache">مسح التخزين المؤقت غير النشط</string>

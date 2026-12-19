@@ -52,6 +52,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -336,7 +337,11 @@ fun StoryDetailsScreen(
                                 )
                                 MetadataRow(
                                     label = stringResource(R.string.details_meta_pages),
-                                    value = stringResource(R.string.pages_count_format, story.pageCount)
+                                    value = pluralStringResource(
+                                        R.plurals.pages_count_format,
+                                        story.pageCount.toInt(),
+                                        story.pageCount.toInt()
+                                    )
                                 )
                                 MetadataRow(
                                     label = stringResource(R.string.details_meta_duration),
@@ -560,15 +565,21 @@ private fun PreparationStatusCard(
                 "$downloadedLabel / $totalLabel" to pct
             } else {
                 // Honest accounting for partial/legacy manifests: never clamp or show partial sum as total
-                stringResource(
-                    R.string.prep_downloaded_partial_sizes,
+                pluralStringResource(
+                    R.plurals.prep_downloaded_partial_sizes,
+                    state.totalAssets,
                     downloadedLabel,
                     state.sizedAssetCount,
                     state.totalAssets
                 ) to null
             }
             PreparationProgressContainer(
-                statusText = stringResource(R.string.prep_downloading_assets, state.completedAssets, state.totalAssets),
+                statusText = pluralStringResource(
+                    R.plurals.prep_downloading_assets,
+                    state.totalAssets,
+                    state.completedAssets,
+                    state.totalAssets
+                ),
                 progressFraction = fraction,
                 bytesText = bytesText,
                 onCancel = onCancel

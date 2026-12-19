@@ -52,7 +52,8 @@ class SettingsViewModel(
     private val authRepository: AuthSignOutPort,
     private val userDataRepositoryProvider: () -> UserDataSource,
     private val preferencesDataStore: UserPreferencesDataStore,
-    private val storySessionManager: StorySessionManager
+    private val storySessionManager: StorySessionManager,
+    private val clearPreferences: suspend () -> Unit = { preferencesDataStore.clear() }
 ) : ViewModel() {
 
     private val isSigningOut = MutableStateFlow(false)
@@ -153,16 +154,40 @@ class SettingsViewModel(
         if (isSigningOut.value) return
         isSigningOut.value = true
         viewModelScope.launch {
-            val clearResult = storySessionManager.onSignOutCleanup(currentUserId)
-            if (!clearResult.allCleaned) {
-                Log.w(
-                    TAG,
-                    "Sign-out session cleanup incomplete; retry flagged (${clearResult.failedPaths.size} entries)."
-                )
+            try {
+                try {
+                    val clearResult = storySessionManager.onSignOutCleanup(currentUserId)
+                    if (!clearResult.allCleaned) {
+                        Log.w(
+                            TAG,
+                            "Sign-out session cleanup incomplete; retry flagged (${clearResult.failedPaths.size} entries)."
+                        )
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    storySessionManager.markCleanupPendingRetry()
+                    Log.w(TAG, "Sign-out session cleanup threw unexpectedly; retry flagged.", e)
+                }
+
+                try {
+                    clearPreferences()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed clearing local preferences during sign-out.", e)
+                }
+
+                try {
+                    authRepository.signOut(context)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    Log.w(TAG, "Auth sign-out failed during sign-out flow.", e)
+                }
+            } finally {
+                isSigningOut.value = false
             }
-            preferencesDataStore.clear()
-            authRepository.signOut(context)
-            isSigningOut.value = false
         }
     }
 

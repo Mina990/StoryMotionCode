@@ -57,6 +57,7 @@ import com.storymotion.app.ui.settings.SettingsScreen
 import com.storymotion.app.ui.settings.SettingsViewModel
 import com.storymotion.app.ui.theme.StoryMotionTheme
 import com.storymotion.app.util.LocaleHelper
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicBoolean
@@ -87,8 +88,17 @@ internal class StartupCleanupCoordinator {
             if (completedCleanly.get() && !manager.cleanupNeedsRetry.value) {
                 return@withLock null
             }
-            val outcome = runCatching { manager.cleanupStaleAndLegacyStorage() }.getOrNull()
-            if (outcome != null && outcome.allCleaned) {
+            val outcome = try {
+                manager.cleanupStaleAndLegacyStorage()
+            } catch (ce: CancellationException) {
+                completedCleanly.set(false)
+                throw ce
+            } catch (_: Exception) {
+                manager.markCleanupPendingRetry()
+                completedCleanly.set(false)
+                return@withLock null
+            }
+            if (outcome.allCleaned) {
                 completedCleanly.set(true)
             } else {
                 completedCleanly.set(false)
