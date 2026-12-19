@@ -9,6 +9,7 @@ import com.storymotion.app.data.remote.StoryCatalogSource
 import com.storymotion.app.data.remote.StoryProgressResult
 import com.storymotion.app.data.remote.UserDataSource
 import com.storymotion.app.data.session.SessionPreparationState
+import com.storymotion.app.data.session.SessionVerificationState
 import com.storymotion.app.data.session.StorySessionManager
 import com.storymotion.app.model.CatalogRecord
 import com.storymotion.app.model.ReadingProgress
@@ -17,6 +18,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -87,6 +89,8 @@ class StoryDetailsViewModel(
 
     @Volatile
     private var awaitingGateEntryForThisLaunch: Boolean = false
+
+    private var entryVerificationJob: Job? = null
 
     private sealed interface StoryLookup {
         data object Loading : StoryLookup
@@ -303,27 +307,48 @@ class StoryDetailsViewModel(
 
     fun startReading() {
         val current = (uiState.value.loadState as? StoryDetailsLoadState.Available) ?: return
+        if (entryVerificationJob?.isActive == true) return
         val currentPrep = storySessionManager.state.value
         val online = connectivityChecker.isOnlineNow()
-        if (currentPrep is SessionPreparationState.Active &&
+        val matchingActive = currentPrep is SessionPreparationState.Active &&
+            currentPrep.session.ownerUid == currentUserId &&
+            currentPrep.session.storySummary.id == current.summary.id &&
+            currentPrep.session.storySummary.version == current.summary.version
+        val matchingReadyOnline = currentPrep is SessionPreparationState.Ready &&
             currentPrep.session.ownerUid == currentUserId &&
             currentPrep.session.storySummary.id == current.summary.id &&
             currentPrep.session.storySummary.version == current.summary.version &&
-            currentPrep.session.verifyRequiredFilesPresent().isEmpty()
-        ) {
-            awaitingGateEntryForThisLaunch = false
-            _enterReaderGateEvents.trySend(currentPrep.session.sessionId)
-            return
-        }
-        if (currentPrep is SessionPreparationState.Ready &&
-            currentPrep.session.ownerUid == currentUserId &&
-            currentPrep.session.storySummary.id == current.summary.id &&
-            currentPrep.session.storySummary.version == current.summary.version &&
-            online &&
-            currentPrep.session.verifyRequiredFilesPresent().isEmpty()
-        ) {
-            awaitingGateEntryForThisLaunch = false
-            _enterReaderGateEvents.trySend(currentPrep.session.sessionId)
+            online
+
+        if (matchingActive || matchingReadyOnline) {
+            val targetSessionId = if (currentPrep is SessionPreparationState.Active) {
+                currentPrep.session.sessionId
+            } else {
+                (currentPrep as SessionPreparationState.Ready).session.sessionId
+            }
+            val wasActive = matchingActive
+            entryVerificationJob = viewModelScope.launch {
+                val verification = storySessionManager.verifySessionFilesOnIo(
+                    sessionId = targetSessionId,
+                    expectedOwnerUid = currentUserId
+                )
+                val latestPrep = storySessionManager.state.value
+                val latestOnline = connectivityChecker.isOnlineNow()
+                val stillValidOwnerAndSession = latestPrep.sessionForIdOrNull(targetSessionId)
+                    ?.let { it.ownerUid == currentUserId } == true
+                val onlineAllowed = (wasActive && latestPrep is SessionPreparationState.Active) || latestOnline
+                if (verification is SessionVerificationState.Verified &&
+                    stillValidOwnerAndSession &&
+                    onlineAllowed
+                ) {
+                    awaitingGateEntryForThisLaunch = false
+                    _enterReaderGateEvents.trySend(targetSessionId)
+                } else {
+                    offlineActionBlocked.value = false
+                    awaitingGateEntryForThisLaunch = latestOnline
+                    storySessionManager.startOrAttachPreparation(current.summary, currentUserId)
+                }
+            }
             return
         }
         offlineActionBlocked.value = false
@@ -337,11 +362,13 @@ class StoryDetailsViewModel(
     }
 
     fun cancelPreparation() {
+        entryVerificationJob?.cancel()
         awaitingGateEntryForThisLaunch = false
         storySessionManager.cancelPreparation()
     }
 
     fun cancelOngoingPreparationOnExit() {
+        entryVerificationJob?.cancel()
         awaitingGateEntryForThisLaunch = false
         val prep = uiState.value.preparationState
         if (prep is SessionPreparationState.Created ||

@@ -111,9 +111,10 @@
     <string name="prep_error_cache_evicted">تم حذف ملفات الجلسة المؤقتة بواسطة النظام (%1$s). اضغط إعادة المحاولة لإعادة التجهيز.</string>
 
     <!-- Phase 5 Temporary Reader Entry Gate -->
-    <string name="reader_gate_title">الجلسة نشطة وموثّقة</string>
+    <string name="reader_gate_title">الجلسة جاهزة وموثّقة</string>
     <string name="reader_gate_phase_badge">بوابة دخول المرحلة 5 (محرك القراءة مؤجل للمرحلة 6)</string>
     <string name="reader_gate_deferred_note">اكتمل تنزيل الحزمة والتحقق من سلامتها. سيتم توفير القارئ وتشغيل الصوت المتزامن في المرحلة 6.</string>
+    <string name="reader_gate_checking">جارٍ التحقق من ملفات الجلسة…</string>
     <string name="reader_gate_closing">جارٍ إغلاق الجلسة المؤقتة والعودة إلى المكتبة…</string>
     <string name="reader_gate_blocked_title">تم حظر الدخول إلى القارئ</string>
     <string name="reader_gate_blocked_body">لا توجد جلسة READY موثّقة أو فُقدت ملفات الجلسة المؤقتة.</string>
@@ -122,6 +123,8 @@
     <string name="reader_gate_integrity_full">موثّق: بصمة SHA-256 كاملة لكل ملف (Schema v3)</string>
     <string name="reader_gate_integrity_v2">موثّق: Schema v2 قديم (SHA-256 للغلاف والسرد والمؤثرات + فحص صيغة الصفحات)</string>
     <string name="reader_gate_integrity_v1">موثّق: بنية v1 القديمة (فحص المسارات والصيغ بدون بصمات SHA-256)</string>
+    <string name="library_cleanup_pending">تعذر حذف بعض ملفات القصة المؤقتة بعد. افتح الإعدادات لإعادة المحاولة.</string>
+    <string name="library_open_settings_action">الإعدادات</string>
 
     <!-- Settings Screen -->
     <string name="settings_title">الإعدادات</string>
@@ -137,6 +140,11 @@
     <string name="settings_storage_notice">تطبيق متصل بالإنترنت: تُنزّل القصة مؤقتاً في ذاكرة التخزين المؤقت للتطبيق طوال الجلسة النشطة فقط وتُحذف تلقائياً.</string>
     <string name="settings_storage_active">مساحة الجلسة النشطة: %1$s</string>
     <string name="settings_storage_inactive">مساحة غير نشطة / قديمة: %1$s (%2$d مجلد)</string>
+    <string name="settings_storage_unavailable">قياس المساحة غير متاح — تعذر فحص جميع مجلدات التخزين المؤقت.</string>
+    <string name="settings_storage_incomplete_suffix"> (قياس غير مكتمل)</string>
+    <string name="settings_cleanup_pending">التنظيف بانتظار إعادة المحاولة (تعذر حذف %1$d عنصر).</string>
+    <string name="settings_cleanup_pending_generic">التنظيف بانتظار إعادة المحاولة لملفات الجلسات المؤقتة.</string>
+    <string name="settings_retry_cleanup">إعادة محاولة التنظيف</string>
     <string name="settings_clear_inactive_cache">مسح التخزين المؤقت غير النشط</string>
     <string name="settings_clear_inactive_done">تم مسح مجلدات الجلسات غير النشطة.</string>
     <string name="settings_clear_inactive_failed">تعذر حذف بعض ملفات التخزين المؤقت غير النشطة. حاول مرة أخرى.</string>

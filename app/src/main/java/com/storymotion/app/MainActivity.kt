@@ -130,11 +130,10 @@ private object AppRuntimeServices {
                 .also { preferencesDataStore = it }
         }
 
-    suspend fun runStartupCleanupOnce(context: Context) {
+    suspend fun runStartupCleanupOnce(context: Context): SessionClearResult? =
         withContext(Dispatchers.IO) {
             startupCleanupCoordinator.runIfNeeded(sessionManager(context))
         }
-    }
 }
 
 class MainActivity : ComponentActivity() {
@@ -247,11 +246,18 @@ fun StoryMotionApp() {
                                         currentUserId = user.uid,
                                         storyRepositoryProvider = { sharedStoryRepository },
                                         userDataRepositoryProvider = { sharedUserDataRepository },
-                                        connectivityChecker = connectivityObserver
+                                        connectivityChecker = connectivityObserver,
+                                        cleanupNeedsRetryFlow = sessionManager.cleanupNeedsRetry
                                     )
                                 }
                             }
                         )
+                        val cleanupNeedsRetry by sessionManager.cleanupNeedsRetry.collectAsStateWithLifecycle()
+                        LaunchedEffect(cleanupNeedsRetry) {
+                            if (!cleanupNeedsRetry) {
+                                libraryViewModel.clearLocalCleanupPendingNotice()
+                            }
+                        }
 
                         NavHost(
                             navController = navController,
@@ -321,6 +327,9 @@ fun StoryMotionApp() {
                                     onConnectivityLostToLibrary = {
                                         libraryViewModel.notifyOfflineSessionInterrupted()
                                         navController.popBackStack(StoryMotionRoutes.LIBRARY, inclusive = false)
+                                    },
+                                    onCleanupPending = {
+                                        libraryViewModel.notifyCleanupPending()
                                     }
                                 )
                             }

@@ -55,6 +55,7 @@ import com.storymotion.app.R
 import com.storymotion.app.data.remote.NetworkConnectivityChecker
 import com.storymotion.app.data.session.ReadyStorySession
 import com.storymotion.app.data.session.SessionPreparationState
+import com.storymotion.app.data.session.SessionVerificationState
 import com.storymotion.app.data.session.StorySessionManager
 import com.storymotion.app.model.IntegrityCoverage
 import com.storymotion.app.ui.theme.CardSurface
@@ -74,6 +75,7 @@ fun ReaderEntryGateScreen(
     connectivityChecker: NetworkConnectivityChecker,
     onCloseAndReturn: () -> Unit,
     onConnectivityLostToLibrary: () -> Unit = onCloseAndReturn,
+    onCleanupPending: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -82,13 +84,22 @@ fun ReaderEntryGateScreen(
     val isOnline by connectivityChecker.observeConnectivity()
         .collectAsStateWithLifecycle(initialValue = connectivityChecker.isOnlineNow())
     var isClosing by remember(sessionId) { mutableStateOf(false) }
+    var verificationState by remember(sessionId, currentUserId) {
+        mutableStateOf<SessionVerificationState>(SessionVerificationState.Checking)
+    }
 
     fun triggerUnifiedClose(offlineLost: Boolean) {
         if (isClosing) return
         isClosing = true
         scope.launch {
-            sessionManager.closeSession(sessionId, expectedOwnerUid = currentUserId.ifBlank { null })
+            val clearResult = sessionManager.closeSession(
+                sessionId = sessionId,
+                expectedOwnerUid = currentUserId.ifBlank { null }
+            )
             withContext(Dispatchers.Main.immediate) {
+                if (!clearResult.allCleaned) {
+                    onCleanupPending()
+                }
                 if (offlineLost) {
                     onConnectivityLostToLibrary()
                 } else {
@@ -98,15 +109,31 @@ fun ReaderEntryGateScreen(
         }
     }
 
-    LaunchedEffect(sessionId, currentUserId) {
+    val activeSession: ReadyStorySession? = prepState.sessionForIdOrNull(sessionId)
+        ?.takeIf { currentUserId.isBlank() || it.ownerUid == currentUserId }
+    val activeSessionId = activeSession?.sessionId
+
+    LaunchedEffect(sessionId, currentUserId, activeSessionId) {
+        if (activeSessionId == null) {
+            verificationState = SessionVerificationState.Invalid(
+                sessionId = sessionId,
+                missingFiles = listOf("session_unavailable")
+            )
+            return@LaunchedEffect
+        }
+        verificationState = SessionVerificationState.Checking
         val owner = currentUserId.ifBlank { null }
-        sessionManager.activateSession(sessionId, owner)
+        verificationState = sessionManager.verifySessionFilesOnIo(
+            sessionId = sessionId,
+            expectedOwnerUid = owner
+        )
     }
 
     LaunchedEffect(isOnline, prepState, isClosing) {
         if (isClosing) return@LaunchedEffect
         val isConnectivityLostState = prepState is SessionPreparationState.ConnectivityLost
-        val activeSessionOfflineAllowed = prepState is SessionPreparationState.Active
+        val activeSessionOfflineAllowed = prepState is SessionPreparationState.Active &&
+            (prepState as SessionPreparationState.Active).session.sessionId == sessionId
         if (isConnectivityLostState || (!isOnline && !activeSessionOfflineAllowed)) {
             triggerUnifiedClose(offlineLost = true)
         }
@@ -119,10 +146,10 @@ fun ReaderEntryGateScreen(
     val isClosingOrClosedState = isClosing ||
         (prepState is SessionPreparationState.Closing && (prepState as SessionPreparationState.Closing).sessionId == sessionId) ||
         (prepState is SessionPreparationState.Closed && (prepState as SessionPreparationState.Closed).sessionId == sessionId)
-
-    val activeSession: ReadyStorySession? = prepState.sessionForIdOrNull(sessionId)
-        ?.takeIf { currentUserId.isBlank() || it.ownerUid == currentUserId }
-    val missingFiles = activeSession?.verifyRequiredFilesPresent().orEmpty()
+    val isCheckingVerification = activeSession != null && verificationState is SessionVerificationState.Checking
+    val isVerifiedSession = activeSession != null &&
+        verificationState is SessionVerificationState.Verified &&
+        (verificationState as SessionVerificationState.Verified).sessionId == sessionId
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
@@ -172,7 +199,34 @@ fun ReaderEntryGateScreen(
                         }
                     }
 
-                    activeSession == null || missingFiles.isNotEmpty() -> {
+                    isCheckingVerification -> {
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = CardSurface),
+                            shape = RoundedCornerShape(18.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("reader_gate_checking_card")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(20.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                CircularProgressIndicator(
+                                    color = RoyalGold,
+                                    strokeWidth = 2.5.dp,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Text(
+                                    text = stringResource(R.string.reader_gate_checking),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+                    }
+
+                    !isVerifiedSession -> {
                         Card(
                             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.error.copy(alpha = 0.14f)),
                             border = BorderStroke(1.dp, MaterialTheme.colorScheme.error),

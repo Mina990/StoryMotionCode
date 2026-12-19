@@ -29,24 +29,26 @@ private val Context.storyMotionPrefs: DataStore<Preferences> by preferencesDataS
  * Single source of truth for active Phase 4/5 client settings (app language only).
  * Deferred Phase 6 Reader/Audio preferences were removed from client persistence.
  */
-class UserPreferencesDataStore(private val context: Context) {
+class UserPreferencesDataStore(context: Context) {
+    private val dataStore: DataStore<Preferences> = context.applicationContext.storyMotionPrefs
+
     private object Keys {
         val APP_LANGUAGE = stringPreferencesKey("app_language")
     }
 
-    val languageFlow: Flow<AppLanguage> = context.storyMotionPrefs.data.map { prefs ->
+    val languageFlow: Flow<AppLanguage> = dataStore.data.map { prefs ->
         AppLanguage.fromTag(prefs[Keys.APP_LANGUAGE])
     }
 
     suspend fun getLanguageOnce(): AppLanguage = languageFlow.first()
 
     suspend fun saveLanguage(language: AppLanguage) {
-        context.storyMotionPrefs.edit { store ->
+        dataStore.edit { store ->
             store[Keys.APP_LANGUAGE] = language.tag
         }
     }
 
     suspend fun clear() {
-        context.storyMotionPrefs.edit { it.clear() }
+        dataStore.edit { it.clear() }
     }
 }

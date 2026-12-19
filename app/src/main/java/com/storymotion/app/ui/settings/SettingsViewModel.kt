@@ -9,6 +9,7 @@ import com.storymotion.app.data.local.UserPreferencesDataStore
 import com.storymotion.app.data.remote.AuthSignOutPort
 import com.storymotion.app.data.remote.UserDataSource
 import com.storymotion.app.data.session.SessionCacheStats
+import com.storymotion.app.data.session.SessionCleanupStatus
 import com.storymotion.app.data.session.StorySessionManager
 import com.storymotion.app.model.UserProfile
 import com.storymotion.app.util.LocaleHelper
@@ -37,6 +38,8 @@ data class SettingsUiState(
     val photoUrl: String? = null,
     val language: AppLanguage = AppLanguage.SYSTEM,
     val cacheStats: SessionCacheStats = SessionCacheStats(),
+    val cleanupPendingRetry: Boolean = false,
+    val cleanupFailedEntryCount: Int = 0,
     val isSigningOut: Boolean = false,
     val feedback: PrefSyncFeedback = PrefSyncFeedback.NONE
 )
@@ -75,15 +78,24 @@ class SettingsViewModel(
         profileFlow,
         preferencesDataStore.languageFlow,
         storySessionManager.cacheStats,
+        storySessionManager.cleanupStatus,
         isSigningOut,
         feedback
-    ) { profile: UserProfile?, language, cacheStats, signingOut, fb ->
+    ) { values ->
+        val profile = values[0] as UserProfile?
+        val language = values[1] as AppLanguage
+        val cacheStats = values[2] as SessionCacheStats
+        val cleanupStatus = values[3] as SessionCleanupStatus
+        val signingOut = values[4] as Boolean
+        val fb = values[5] as PrefSyncFeedback
         SettingsUiState(
             displayName = profile?.displayName?.ifBlank { null } ?: fallbackName.ifBlank { "StoryMotion Reader" },
             email = profile?.email?.ifBlank { null } ?: fallbackEmail,
             photoUrl = profile?.photoUrl ?: fallbackPhotoUrl,
             language = language,
             cacheStats = cacheStats,
+            cleanupPendingRetry = cleanupStatus.pendingRetry,
+            cleanupFailedEntryCount = cleanupStatus.failedEntryCount,
             isSigningOut = signingOut,
             feedback = fb
         )
@@ -114,6 +126,17 @@ class SettingsViewModel(
     fun clearInactiveCache() {
         viewModelScope.launch {
             val result = storySessionManager.clearInactiveCache()
+            feedback.value = if (result.allCleaned) {
+                PrefSyncFeedback.CACHE_CLEARED
+            } else {
+                PrefSyncFeedback.CACHE_CLEAR_ERROR
+            }
+        }
+    }
+
+    fun retryPendingCleanup() {
+        viewModelScope.launch {
+            val result = storySessionManager.retryPendingCleanup()
             feedback.value = if (result.allCleaned) {
                 PrefSyncFeedback.CACHE_CLEARED
             } else {

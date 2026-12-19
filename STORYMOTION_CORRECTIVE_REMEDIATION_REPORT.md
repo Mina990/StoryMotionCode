@@ -66,15 +66,17 @@
 | `npm run test:gradle-guard` | **2 / 2 passed** | Exit `0` (~219s with warm Gradle 9.9.4 daemon) |
 | `npm run test:rules` (Emulators) | **11 / 11 passed** | Exit `0` (`auth,firestore`, project `storymotion-1d8cb`) |
 | `npm run test:studio` (Emulators) | **18 / 18 passed** | Exit `0` (`auth,firestore`, project `storymotion-1d8cb`) |
-| `./gradlew :app:testDebugUnitTest --console=plain` | **77 / 77 passed** | `0` failed, `0` errors, `0` skipped |
-| `./gradlew :app:lintDebug --console=plain` | **0 errors, 65 warnings** | `GradleDependency: 24`, `NewerVersionAvailable: 9`, `UnusedResources: 9`, `PluralsCandidate: 7`, `IconLauncherShape: 5`, `CredentialManagerMisuse: 2`, `IconLocation: 2`, `OldTargetApi: 1`, `AppBundleLocaleChanges: 1`, `RedundantLabel: 1`, `AndroidGradlePluginVersion: 1`, `ObsoleteSdkInt: 1` |
-| Release R8 pre-check (`processReleaseGoogleServices`, `compileReleaseKotlin`, `compileReleaseJavaWithJavac`, `minifyReleaseWithR8`, `bundleReleaseResources`, `lintVitalRelease`) | **BUILD SUCCESSFUL** | `4m 55s`; no signing secrets used; `app/build/intermediates/mapping/release/minifyReleaseWithR8/mapping.txt` (`64M`, `543,119` lines) and `app/build/outputs/mapping/release/mapping.prt` (`7.5M`) verified |
+| `./gradlew :app:testDebugUnitTest --console=plain` | **84 / 84 passed** | Post-residual local run (`0` fail, `0` skip); prior Run #25 (`308af98`) was `77/77` |
+| `./gradlew :app:lintDebug --console=plain` | **0 errors, 63 warnings** | Post-residual local run (`CredentialManagerMisuse: 0`, `StaticFieldLeak: 0`); prior Run #25 CI XML was `64` warnings |
+| Release R8 pre-check (`processReleaseGoogleServices`, `compileReleaseKotlin`, `compileReleaseJavaWithJavac`, `minifyReleaseWithR8`, `bundleReleaseResources`, `lintVitalRelease`) | **BUILD SUCCESSFUL** | Post-residual local run; no signing secrets used; `app/build/intermediates/mapping/release/minifyReleaseWithR8/mapping.txt` (`64M`, `544,066` lines) and `app/build/outputs/mapping/release/mapping.prt` (`7.5M`) verified |
 
 ---
 
-## 4. Protected Assets & Hygiene Checks
+## 4. Protected Assets, Run #25 & Residual Follow-Up
 
+- **Run #25 (`308af98d5a0f59696310e5b1fd7a67753ef580c1`, Run ID `50487329626`):** Owner-pushed commit passed **180/180** CI tests (`lintDebug`: `64` warnings, `0` errors; PR & dispatch guard jobs skipped on `push` to `main`; `MetadataLookupWarning` `404 ENOTFOUND` observed in Emulator job).
+- **Post-push residual fixes (Findings K–N + safe Lint fixes):** Documented in full in [`STORYMOTION_RESIDUAL_REMEDIATION_REPORT.md`](STORYMOTION_RESIDUAL_REMEDIATION_REPORT.md). Currently uncommitted/unpushed locally; `/app/applet` contains no `.git` directory.
 - `public/assets/aistudio/admin_01653fc0.html`: unmodified.
 - `debug.keystore` / `debug.keystore.base64` and `app/build.gradle.kts` `signingConfigs`: unmodified.
 - `app/google-services.json`: remains gitignored and untracked; never echoed in reports.
-- Final `npm run test:ci` pass executed after writing all three Stage G reports confirms zero leaked UIDs, emails, SHA-256 digests, or secret patterns across all public Markdown files.
+- Final `npm run test:ci` pass executed after all documentation updates confirms zero leaked UIDs, emails, SHA-256 digests, or secret patterns across public Markdown files.

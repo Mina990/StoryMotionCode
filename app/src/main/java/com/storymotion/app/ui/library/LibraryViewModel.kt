@@ -44,7 +44,8 @@ class LibraryViewModel(
     private val connectivityChecker: NetworkConnectivityChecker,
     private val pageSize: Int = PAGE_SIZE,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val defaultDispatcher: CoroutineDispatcher = Dispatchers.Default
+    private val defaultDispatcher: CoroutineDispatcher = Dispatchers.Default,
+    private val cleanupNeedsRetryFlow: StateFlow<Boolean> = MutableStateFlow(false)
 ) : ViewModel() {
 
     private data class PagedCatalogState(
@@ -92,6 +93,7 @@ class LibraryViewModel(
     private val catalogState = MutableStateFlow(PagedCatalogState())
     private val progressSnapshotState = MutableStateFlow(ProgressSnapshotHolder())
     private val offlineInterruptedNotice = MutableStateFlow(false)
+    private val cleanupPendingNotice = MutableStateFlow(false)
     private val favoritesRetryTrigger = MutableStateFlow(0)
 
     private val _telemetrySnapshot = MutableStateFlow(LibraryTelemetrySnapshot())
@@ -177,9 +179,11 @@ class LibraryViewModel(
 
     private val statusInputsFlow = combine(
         connectivityChecker.observeConnectivity(),
-        offlineInterruptedNotice
-    ) { isOnline, offlineNotice ->
-        isOnline to offlineNotice
+        offlineInterruptedNotice,
+        cleanupNeedsRetryFlow,
+        cleanupPendingNotice
+    ) { isOnline, offlineNotice, managerNeedsRetry, localPending ->
+        Triple(isOnline, offlineNotice, managerNeedsRetry || localPending)
     }
 
     val liveSearchText: StateFlow<String> = rawSearchQuery
@@ -189,8 +193,8 @@ class LibraryViewModel(
         userMetadataFlow,
         statusInputsFlow,
         filterInputsFlow
-    ) { paged, userMeta, statusPair, filters ->
-        val (isOnline, offlineNotice) = statusPair
+    ) { paged, userMeta, statusTriple, filters ->
+        val (isOnline, offlineNotice, cleanupPending) = statusTriple
         val favorites = userMeta.favorites.byStoryId
         val progressMap = userMeta.progress.itemsByStoryId
         when {
@@ -201,6 +205,7 @@ class LibraryViewModel(
                 progressSnapshotFailed = userMeta.progress.hasFailed,
                 favoritesLoadFailed = userMeta.favorites.hasFailed,
                 offlineInterruptedNotice = offlineNotice,
+                cleanupPendingNotice = cleanupPending,
                 searchQuery = filters.search,
                 selectedCategory = filters.category,
                 favoritesOnly = filters.favOnly,
@@ -215,6 +220,7 @@ class LibraryViewModel(
                 progressSnapshotFailed = userMeta.progress.hasFailed,
                 favoritesLoadFailed = userMeta.favorites.hasFailed,
                 offlineInterruptedNotice = offlineNotice,
+                cleanupPendingNotice = cleanupPending,
                 searchQuery = filters.search,
                 selectedCategory = filters.category,
                 favoritesOnly = filters.favOnly,
@@ -269,6 +275,7 @@ class LibraryViewModel(
                     isFavoritesCapped = userMeta.favorites.isCapped,
                     favoritesLoadFailed = userMeta.favorites.hasFailed,
                     offlineInterruptedNotice = offlineNotice,
+                    cleanupPendingNotice = cleanupPending,
                     searchQuery = filters.search,
                     selectedCategory = effectiveCategory,
                     favoritesOnly = filters.favOnly,
@@ -490,6 +497,14 @@ class LibraryViewModel(
 
     fun dismissOfflineInterruptedNotice() {
         offlineInterruptedNotice.value = false
+    }
+
+    fun notifyCleanupPending() {
+        cleanupPendingNotice.value = true
+    }
+
+    fun clearLocalCleanupPendingNotice() {
+        cleanupPendingNotice.value = false
     }
 
     fun onSearchQueryChanged(query: String) {

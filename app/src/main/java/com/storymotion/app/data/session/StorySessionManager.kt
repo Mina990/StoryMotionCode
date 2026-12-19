@@ -100,6 +100,9 @@ class StorySessionManager(
     private val _lastCleanupResult = MutableStateFlow<SessionClearResult?>(null)
     val lastCleanupResult: StateFlow<SessionClearResult?> = _lastCleanupResult.asStateFlow()
 
+    private val _cleanupStatus = MutableStateFlow(SessionCleanupStatus())
+    val cleanupStatus: StateFlow<SessionCleanupStatus> = _cleanupStatus.asStateFlow()
+
     private val _offlineBlockedEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val offlineBlockedEvents: SharedFlow<String> = _offlineBlockedEvents.asSharedFlow()
 
@@ -131,6 +134,51 @@ class StorySessionManager(
         if (currentUid != null && session.ownerUid != currentUid) return null
         if (session.sessionId !in activeRegistry) return null
         return session
+    }
+
+    /**
+     * Performs presence and leftover `.part` verification strictly on [ioDispatcher]
+     * without promoting a `Ready` session to `Active` and without re-hashing SHA-256
+     * on ordinary recompositions or rotations. Generation-fenced so stale results
+     * cannot affect or validate a superseded session.
+     */
+    suspend fun verifySessionFilesOnIo(
+        sessionId: String,
+        expectedOwnerUid: String? = null
+    ): SessionVerificationState = withContext(ioDispatcher) {
+        val capturedGeneration = generationCounter.get()
+        val session = requestMutex.withLock {
+            val current = _state.value.sessionForIdOrNull(sessionId) ?: return@withLock null
+            if (expectedOwnerUid != null && current.ownerUid != expectedOwnerUid) return@withLock null
+            if (sessionId !in activeRegistry) return@withLock null
+            current
+        } ?: return@withContext SessionVerificationState.Invalid(
+            sessionId = sessionId,
+            missingFiles = listOf("session_unavailable")
+        )
+
+        kotlin.coroutines.coroutineContext.ensureActive()
+        val missing = session.verifyRequiredFilesPresent(fileOps)
+        kotlin.coroutines.coroutineContext.ensureActive()
+
+        requestMutex.withLock {
+            val stillCurrent = generationCounter.get() == capturedGeneration &&
+                sessionId in activeRegistry &&
+                _state.value.sessionForIdOrNull(sessionId)?.let {
+                    expectedOwnerUid == null || it.ownerUid == expectedOwnerUid
+                } == true
+            if (!stillCurrent) {
+                return@withLock SessionVerificationState.Invalid(
+                    sessionId = sessionId,
+                    missingFiles = listOf("session_stale_or_closed")
+                )
+            }
+            if (missing.isEmpty()) {
+                SessionVerificationState.Verified(sessionId)
+            } else {
+                SessionVerificationState.Invalid(sessionId, missing)
+            }
+        }
     }
 
     fun startOrAttachPreparation(story: StorySummary, currentUid: String?) {
@@ -635,6 +683,8 @@ class StorySessionManager(
         }
     }
 
+    suspend fun retryPendingCleanup(): SessionClearResult = cleanupStaleAndLegacyStorage()
+
     suspend fun refreshCacheStats(): SessionCacheStats = withContext(ioDispatcher) {
         requestMutex.withLock {
             refreshCacheStatsInternal()
@@ -724,42 +774,75 @@ class StorySessionManager(
     }
 
     private fun cleanUnreferencedSessionChildrenLocked(): SafeDeleteOutcome {
-        if (fileOps.isSymbolicLink(sessionsRootDir)) {
-            return SafeDeleteOutcome(
-                allCleaned = false,
-                failedEntries = listOf("root_boundary_invalid"),
-                securityBlocked = true
-            )
+        when (fileOps.inspectSymbolicLink(sessionsRootDir)) {
+            SymlinkInspectionResult.SYMBOLIC_LINK,
+            SymlinkInspectionResult.INSPECTION_FAILED -> {
+                return SafeDeleteOutcome(
+                    allCleaned = false,
+                    failedEntries = listOf("root_boundary_invalid"),
+                    securityBlocked = true
+                )
+            }
+            SymlinkInspectionResult.MISSING -> {
+                return SafeDeleteOutcome(allCleaned = true)
+            }
+            SymlinkInspectionResult.NOT_SYMLINK -> Unit
         }
-        val rootExists = java.nio.file.Files.exists(sessionsRootDir.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)
-        if (!rootExists) {
-            return SafeDeleteOutcome(allCleaned = true)
-        }
-        if (!fileOps.isDirectoryNoFollow(sessionsRootDir)) {
-            return SafeDeleteOutcome(
-                allCleaned = false,
-                failedEntries = listOf("root_boundary_invalid"),
-                securityBlocked = true
-            )
+
+        val listing = fileOps.listDirectChildren(sessionsRootDir)
+        val children = when (listing) {
+            DirectoryListingResult.Missing,
+            DirectoryListingResult.Empty -> return SafeDeleteOutcome(allCleaned = true)
+            is DirectoryListingResult.NotADirectory -> {
+                return SafeDeleteOutcome(
+                    allCleaned = false,
+                    failedEntries = listOf("root_boundary_invalid"),
+                    securityBlocked = true
+                )
+            }
+            is DirectoryListingResult.Failure -> {
+                return SafeDeleteOutcome(
+                    allCleaned = false,
+                    failedEntries = listOf("enumerate_failed:${listing.redactedEntry}")
+                )
+            }
+            is DirectoryListingResult.Entries -> listing.children
         }
 
         val failed = mutableListOf<String>()
         var allOk = true
-        fileOps.listDirectChildren(sessionsRootDir).forEach { child ->
-            if (fileOps.isDirectoryNoFollow(child)) {
-                if (child.name !in activeRegistry) {
-                    val outcome = fileOps.deleteTreeSafely(child, boundaryRoot = sessionsRootDir)
+        children.forEach { child ->
+            when (fileOps.inspectSymbolicLink(child)) {
+                SymlinkInspectionResult.INSPECTION_FAILED -> {
+                    allOk = false
+                    failed += "inspect_failed:${child.name}"
+                }
+                SymlinkInspectionResult.MISSING -> Unit
+                SymlinkInspectionResult.SYMBOLIC_LINK -> {
+                    // Delete symlink leaf only; never traverse target.
+                    val outcome = fileOps.deleteSingleFileSafely(child, boundaryRoot = sessionsRootDir)
                     if (!outcome.allCleaned) {
                         allOk = false
                         failed += outcome.failedEntries
                     }
                 }
-            } else {
-                // Non-directory entries (regular files, symlinks, special files) never belong unreferenced at root.
-                val outcome = fileOps.deleteSingleFileSafely(child, boundaryRoot = sessionsRootDir)
-                if (!outcome.allCleaned) {
-                    allOk = false
-                    failed += outcome.failedEntries
+                SymlinkInspectionResult.NOT_SYMLINK -> {
+                    if (fileOps.isDirectoryNoFollow(child)) {
+                        if (child.name !in activeRegistry) {
+                            val outcome = fileOps.deleteTreeSafely(child, boundaryRoot = sessionsRootDir)
+                            if (!outcome.allCleaned) {
+                                allOk = false
+                                failed += outcome.failedEntries
+                            }
+                        }
+                    } else {
+                        // Non-directory entries never belong unreferenced at root.
+                        val outcome = fileOps.deleteSingleFileSafely(child, boundaryRoot = sessionsRootDir)
+                        if (!outcome.allCleaned) {
+                            allOk = false
+                            failed += outcome.failedEntries
+                        }
+                    }
                 }
             }
         }
@@ -777,12 +860,22 @@ class StorySessionManager(
     private fun recordCleanupOutcomeLocked(outcome: SafeDeleteOutcome) {
         if (!outcome.allCleaned) {
             _cleanupNeedsRetry.value = true
+            _cleanupStatus.value = SessionCleanupStatus(
+                pendingRetry = true,
+                failedEntryCount = outcome.failedEntries.size.coerceAtLeast(1),
+                lastOperationFailed = true
+            )
         }
     }
 
     private fun recordClearResultLocked(result: SessionClearResult) {
         _lastCleanupResult.value = result
         _cleanupNeedsRetry.value = !result.allCleaned
+        _cleanupStatus.value = SessionCleanupStatus(
+            pendingRetry = !result.allCleaned,
+            failedEntryCount = result.failedPaths.size,
+            lastOperationFailed = !result.allCleaned
+        )
     }
 
     private suspend fun cancelCurrentInternalLocked(clearReadySession: Boolean): SafeDeleteOutcome {
@@ -949,11 +1042,14 @@ class StorySessionManager(
                 return
             }
 
-            if (fileOps.isSymbolicLink(sessionsRootDir)) {
+            val rootSymCheck = fileOps.inspectSymbolicLink(sessionsRootDir)
+            if (rootSymCheck == SymlinkInspectionResult.SYMBOLIC_LINK ||
+                rootSymCheck == SymlinkInspectionResult.INSPECTION_FAILED
+            ) {
                 emitFailureIfCurrent(
                     generation,
                     story.id,
-                    SessionPreparationError.StorageFailure("Unsafe symlink detected at session cache root.")
+                    SessionPreparationError.StorageFailure("Unable to verify safe session cache root.")
                 )
                 return
             }
@@ -961,7 +1057,10 @@ class StorySessionManager(
             val baseDirUrl = story.manifestUrl.substringBeforeLast('/')
             val sessionId = "${story.id}_v${story.version}_${UUID.randomUUID().toString().replace("-", "").take(8)}"
             sessionDir = File(sessionsRootDir, sessionId).apply { mkdirs() }
-            if (fileOps.isSymbolicLink(sessionDir) || !fileOps.isDirectoryNoFollow(sessionDir)) {
+            val sessionDirSymCheck = fileOps.inspectSymbolicLink(sessionDir)
+            if (sessionDirSymCheck != SymlinkInspectionResult.NOT_SYMLINK ||
+                !fileOps.isDirectoryNoFollow(sessionDir)
+            ) {
                 emitFailureIfCurrent(
                     generation,
                     story.id,
@@ -1592,10 +1691,16 @@ class StorySessionManager(
     }
 
     private fun resolveCanonicalSessionChild(sessionDir: File, relativePath: String): File {
-        if (fileOps.isSymbolicLink(sessionsRootDir) || fileOps.isSymbolicLink(sessionDir)) {
+        val rootSym = fileOps.inspectSymbolicLink(sessionsRootDir)
+        val sessionSym = fileOps.inspectSymbolicLink(sessionDir)
+        if (rootSym == SymlinkInspectionResult.SYMBOLIC_LINK ||
+            rootSym == SymlinkInspectionResult.INSPECTION_FAILED ||
+            sessionSym == SymlinkInspectionResult.SYMBOLIC_LINK ||
+            sessionSym == SymlinkInspectionResult.INSPECTION_FAILED
+        ) {
             throw SessionFailureException(
                 SessionPreparationError.ManifestValidationFailed(
-                    listOf("Unsafe symlink detected at session boundary.")
+                    listOf("Unsafe or unverified session boundary.")
                 )
             )
         }
@@ -1736,9 +1841,7 @@ class StorySessionManager(
     private fun cleanupAbortedDir(sessionId: String, dir: File): SafeDeleteOutcome {
         activeRegistry.remove(sessionId)
         val outcome = fileOps.deleteTreeSafely(dir, boundaryRoot = sessionsRootDir)
-        if (!outcome.allCleaned) {
-            _cleanupNeedsRetry.value = true
-        }
+        recordCleanupOutcomeLocked(outcome)
         return outcome
     }
 
@@ -1761,19 +1864,53 @@ class StorySessionManager(
         var activeBytes = 0L
         var inactiveBytes = 0L
         var inactiveCount = 0
-        if (fileOps.isDirectoryNoFollow(sessionsRootDir)) {
-            fileOps.listDirectChildren(sessionsRootDir).forEach { child ->
-                if (fileOps.isSymbolicLink(child)) {
-                    // Never follow or attribute symlink target bytes.
-                    inactiveCount += 1
-                } else {
-                    val isDir = fileOps.isDirectoryNoFollow(child)
-                    val size = fileOps.computeDirectorySize(child)
-                    if (isDir && child.name == activeId) {
-                        activeBytes += size
-                    } else {
-                        inactiveBytes += size
-                        if (isDir) inactiveCount += 1
+        var hasMeasurementError = false
+
+        when (fileOps.inspectSymbolicLink(sessionsRootDir)) {
+            SymlinkInspectionResult.MISSING -> Unit
+            SymlinkInspectionResult.SYMBOLIC_LINK,
+            SymlinkInspectionResult.INSPECTION_FAILED -> {
+                hasMeasurementError = true
+            }
+            SymlinkInspectionResult.NOT_SYMLINK -> {
+                when (val listing = fileOps.listDirectChildren(sessionsRootDir)) {
+                    DirectoryListingResult.Missing,
+                    DirectoryListingResult.Empty -> Unit
+                    is DirectoryListingResult.NotADirectory,
+                    is DirectoryListingResult.Failure -> {
+                        hasMeasurementError = true
+                    }
+                    is DirectoryListingResult.Entries -> {
+                        listing.children.forEach { child ->
+                            when (fileOps.inspectSymbolicLink(child)) {
+                                SymlinkInspectionResult.MISSING -> Unit
+                                SymlinkInspectionResult.SYMBOLIC_LINK -> {
+                                    // Never follow or attribute symlink target bytes.
+                                    inactiveCount += 1
+                                }
+                                SymlinkInspectionResult.INSPECTION_FAILED -> {
+                                    hasMeasurementError = true
+                                    inactiveCount += 1
+                                }
+                                SymlinkInspectionResult.NOT_SYMLINK -> {
+                                    val isDir = fileOps.isDirectoryNoFollow(child)
+                                    val measuredBytes = when (val sizeRes = fileOps.computeDirectorySize(child)) {
+                                        DirectorySizeResult.Missing -> 0L
+                                        is DirectorySizeResult.Complete -> sizeRes.bytes
+                                        is DirectorySizeResult.Incomplete -> {
+                                            hasMeasurementError = true
+                                            sizeRes.bytesRead
+                                        }
+                                    }
+                                    if (isDir && child.name == activeId) {
+                                        activeBytes += measuredBytes
+                                    } else {
+                                        inactiveBytes += measuredBytes
+                                        if (isDir) inactiveCount += 1
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1782,7 +1919,8 @@ class StorySessionManager(
             activeSessionId = activeId,
             activeBytes = activeBytes,
             inactiveBytes = inactiveBytes,
-            inactiveSessionCount = inactiveCount
+            inactiveSessionCount = inactiveCount,
+            hasMeasurementError = hasMeasurementError
         )
         _cacheStats.value = stats
         return stats

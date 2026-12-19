@@ -4,9 +4,12 @@ import android.content.Context
 import android.net.Uri
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -62,6 +65,8 @@ import okhttp3.OkHttpClient
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -643,6 +648,13 @@ class Phase4And5ComposeUiTest {
             Thread.sleep(20L)
         }
         val ready = manager.state.value as SessionPreparationState.Ready
+        // Finding L: ReaderEntryGateScreen no longer auto-promotes Ready -> Active.
+        // Simulate genuine future Phase 6 Reader activation explicitly via manager.activateSession().
+        kotlinx.coroutines.runBlocking<Unit> {
+            assertNotNull(manager.activateSession(ready.session.sessionId, "uid_1"))
+        }
+        assertTrue(manager.state.value is SessionPreparationState.Active)
+
         var closedToLibrary = false
         var offlineLostTriggered = false
 
@@ -1183,8 +1195,285 @@ class Phase4And5ComposeUiTest {
             composeRule.onAllNodesWithTag("settings_feedback_banner").fetchSemanticsNodes().isNotEmpty()
         }
         composeRule.onNodeWithTag("settings_feedback_banner").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithText("could not be removed", substring = true)
+        composeRule.onNodeWithTag("settings_cleanup_pending_banner").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Some inactive temporary cache files could not be removed. Please try again.")
             .performScrollTo()
             .assertIsDisplayed()
+    }
+
+    @Test
+    fun `finding L - readerEntryGate keeps Ready session as Ready and cancels on connectivity loss without auto-restart`() {
+        val sessionsDir = tempFolder.newFolder("gate_stays_ready_l")
+        val connectivity = FakeConnectivity(true)
+        val manager = StorySessionManager(
+            sessionsRootDir = sessionsDir,
+            legacyFilesRootDir = null,
+            okHttpClient = OkHttpClient(),
+            connectivityChecker = connectivity,
+            availableBytesProvider = { 512L * 1024L * 1024L },
+            allowLocalHttpForTests = true
+        )
+        val moon = registerV3Story("/l_moon", "l_moon", "Gate Ready Story", "Mystery")
+        manager.startOrAttachPreparation(moon, "uid_1")
+        val deadline = System.currentTimeMillis() + 6000L
+        while (manager.state.value !is SessionPreparationState.Ready && System.currentTimeMillis() < deadline) {
+            Thread.sleep(20L)
+        }
+        val ready = manager.state.value as SessionPreparationState.Ready
+        var offlineReturned = false
+
+        composeRule.setContent {
+            StoryMotionTheme {
+                ReaderEntryGateScreen(
+                    sessionId = ready.session.sessionId,
+                    currentUserId = "uid_1",
+                    sessionManager = manager,
+                    connectivityChecker = connectivity,
+                    onCloseAndReturn = {},
+                    onConnectivityLostToLibrary = { offlineReturned = true }
+                )
+            }
+        }
+
+        composeRule.waitUntil(5000L) {
+            composeRule.onAllNodesWithTag("reader_gate_ready_card").fetchSemanticsNodes().isNotEmpty()
+        }
+        // Must remain READY (never promoted to ACTIVE on Gate!)
+        assertTrue("ReaderEntryGateScreen must NOT promote Ready to Active", manager.state.value is SessionPreparationState.Ready)
+        composeRule.onNodeWithText("Session Ready & Verified", substring = true).assertIsDisplayed()
+
+        // Connectivity loss while Gate is visible MUST cancel & clean up session
+        connectivity.state.value = false
+        composeRule.waitUntil(5000L) {
+            ShadowLooper.idleMainLooper()
+            offlineReturned
+        }
+        assertFalse("Ready session files must be cleaned on offline loss", ready.session.sessionDir.exists())
+        assertTrue(manager.state.value is SessionPreparationState.Closed || manager.state.value is SessionPreparationState.ConnectivityLost)
+
+        // Reconnect must NOT auto-restart preparation
+        connectivity.state.value = true
+        composeRule.waitForIdle()
+        assertFalse(manager.state.value is SessionPreparationState.Ready)
+        assertFalse(manager.state.value is SessionPreparationState.Active)
+    }
+
+    @Test
+    fun `finding M - readerEntryGate recomposition does not repeat recursive part scan`() {
+        val sessionsDir = tempFolder.newFolder("gate_no_rescan_m")
+        val connectivity = FakeConnectivity(true)
+        val partScanCounter = java.util.concurrent.atomic.AtomicInteger(0)
+        val countingOps = object : NioSessionFileOperations() {
+            override fun findLeftoverPartFilesNoFollow(sessionDir: File): com.storymotion.app.data.session.PartScanResult {
+                partScanCounter.incrementAndGet()
+                return super.findLeftoverPartFilesNoFollow(sessionDir)
+            }
+        }
+        val manager = StorySessionManager(
+            sessionsRootDir = sessionsDir,
+            legacyFilesRootDir = null,
+            okHttpClient = OkHttpClient(),
+            connectivityChecker = connectivity,
+            availableBytesProvider = { 512L * 1024L * 1024L },
+            allowLocalHttpForTests = true,
+            fileOps = countingOps
+        )
+        val moon = registerV3Story("/m_moon", "m_moon", "Recompose Story", "Mystery")
+        manager.startOrAttachPreparation(moon, "uid_1")
+        val deadline = System.currentTimeMillis() + 6000L
+        while (manager.state.value !is SessionPreparationState.Ready && System.currentTimeMillis() < deadline) {
+            Thread.sleep(20L)
+        }
+        val ready = manager.state.value as SessionPreparationState.Ready
+        partScanCounter.set(0)
+
+        var tick by androidx.compose.runtime.mutableStateOf(0)
+        composeRule.setContent {
+            StoryMotionTheme {
+                androidx.compose.foundation.layout.Column {
+                    androidx.compose.material3.Text("tick=$tick")
+                    ReaderEntryGateScreen(
+                        sessionId = ready.session.sessionId,
+                        currentUserId = "uid_1",
+                        sessionManager = manager,
+                        connectivityChecker = connectivity,
+                        onCloseAndReturn = {}
+                    )
+                }
+            }
+        }
+
+        composeRule.waitUntil(5000L) {
+            composeRule.onAllNodesWithTag("reader_gate_ready_card").fetchSemanticsNodes().isNotEmpty()
+        }
+        val baselineScans = partScanCounter.get()
+        assertEquals("Initial Gate verification should scan .part files exactly once", 1, baselineScans)
+
+        // Force several recompositions -> must NOT re-scan!
+        repeat(4) {
+            composeRule.runOnUiThread { tick++ }
+            composeRule.waitForIdle()
+        }
+        assertEquals("Recomposing Gate must NOT repeat filesystem scan", baselineScans, partScanCounter.get())
+    }
+
+    @Test
+    fun `finding N - gate close failure surfaces pending cleanup banner in Library and Settings retry clears it`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val sessionsDir = tempFolder.newFolder("n_cleanup_visibility")
+        var blockDelete = true
+        val failingOps = object : NioSessionFileOperations() {
+            override fun deleteTreeSafely(target: File, boundaryRoot: File?): SafeDeleteOutcome {
+                return if (blockDelete && target.name.startsWith("sess_") || (blockDelete && target.parentFile == sessionsDir)) {
+                    SafeDeleteOutcome(allCleaned = false, failedEntries = listOf("${target.name}/locked.bin"))
+                } else {
+                    super.deleteTreeSafely(target, boundaryRoot)
+                }
+            }
+        }
+        val manager = StorySessionManager(
+            sessionsRootDir = sessionsDir,
+            legacyFilesRootDir = null,
+            okHttpClient = OkHttpClient(),
+            connectivityChecker = FakeConnectivity(true),
+            availableBytesProvider = { 512L * 1024L * 1024L },
+            allowLocalHttpForTests = true,
+            fileOps = failingOps
+        )
+        val moon = registerV3Story("/n_moon", "n_moon", "Cleanup Visibility", "Mystery")
+        manager.startOrAttachPreparation(moon, "uid_1")
+        val deadline = System.currentTimeMillis() + 6000L
+        while (manager.state.value !is SessionPreparationState.Ready && System.currentTimeMillis() < deadline) {
+            Thread.sleep(20L)
+        }
+        val ready = manager.state.value as SessionPreparationState.Ready
+
+        var cleanupPendingNotified = false
+        var returnedToLibrary = false
+        val libraryVm = LibraryViewModel(
+            currentUserId = "uid_1",
+            storyRepositoryProvider = { FakeStoryCatalog(listOf(moon)) },
+            userDataRepositoryProvider = { FakeUserData() },
+            connectivityChecker = FakeConnectivity(true),
+            cleanupNeedsRetryFlow = manager.cleanupNeedsRetry
+        )
+        val settingsVm = SettingsViewModel(
+            currentUserId = "uid_1",
+            fallbackName = "Reader",
+            fallbackEmail = "reader@example.com",
+            fallbackPhotoUrl = null,
+            authRepository = FakeAuthPort(),
+            userDataRepositoryProvider = { FakeUserData() },
+            preferencesDataStore = UserPreferencesDataStore(context),
+            storySessionManager = manager
+        )
+        var screen by androidx.compose.runtime.mutableStateOf("gate")
+
+        composeRule.setContent {
+            StoryMotionTheme {
+                when (screen) {
+                    "gate" -> ReaderEntryGateScreen(
+                        sessionId = ready.session.sessionId,
+                        currentUserId = "uid_1",
+                        sessionManager = manager,
+                        connectivityChecker = FakeConnectivity(true),
+                        onCloseAndReturn = {
+                            returnedToLibrary = true
+                            screen = "library"
+                        },
+                        onCleanupPending = {
+                            cleanupPendingNotified = true
+                            libraryVm.notifyCleanupPending()
+                        }
+                    )
+                    "library" -> LibraryScreen(
+                        viewModel = libraryVm,
+                        listState = rememberLazyListState(),
+                        onStoryClick = {},
+                        onOpenSettings = { screen = "settings" }
+                    )
+                    "settings" -> SettingsScreen(
+                        viewModel = settingsVm,
+                        onBack = { screen = "library" },
+                        onLocaleChanged = {}
+                    )
+                }
+            }
+        }
+
+        composeRule.waitUntil(5000L) {
+            composeRule.onAllNodesWithTag("reader_gate_ready_card").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag("reader_gate_close_button").performScrollTo().performClick()
+        composeRule.waitUntil(5000L) {
+            ShadowLooper.idleMainLooper()
+            returnedToLibrary && composeRule.onAllNodesWithTag("library_cleanup_pending_banner").fetchSemanticsNodes().isNotEmpty()
+        }
+        assertTrue("Incomplete close must notify cleanup pending", cleanupPendingNotified)
+        assertTrue(manager.cleanupNeedsRetry.value)
+        assertNull("Closed session must NOT remain usable even when cleanup failed", manager.activeSessionOrNull(ready.session.sessionId, "uid_1"))
+
+        // Navigate to Settings -> verify retry banner visible and retry clears state once deletion succeeds
+        composeRule.onNodeWithTag("library_cleanup_pending_settings_button").performClick()
+        composeRule.waitUntil(5000L) {
+            composeRule.onAllNodesWithTag("settings_retry_cleanup_button").fetchSemanticsNodes().isNotEmpty()
+        }
+        blockDelete = false
+        composeRule.onNodeWithTag("settings_retry_cleanup_button").performScrollTo().performClick()
+        composeRule.waitUntil(5000L) {
+            ShadowLooper.idleMainLooper()
+            !manager.cleanupNeedsRetry.value &&
+                composeRule.onAllNodesWithTag("settings_cleanup_pending_banner").fetchSemanticsNodes().isEmpty()
+        }
+        assertFalse(manager.cleanupStatus.value.pendingRetry)
+    }
+
+    @Test
+    fun `finding N2 - settingsScreen displays unavailable storage notice when measurement fails`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val sessionsDir = tempFolder.newFolder("n_measure_err")
+        val unreadableOps = object : NioSessionFileOperations() {
+            override fun openDirectoryStream(path: java.nio.file.Path): java.nio.file.DirectoryStream<java.nio.file.Path> {
+                if (path.fileName?.toString() == sessionsDir.name) {
+                    throw java.io.IOException("Injected storage enumeration failure")
+                }
+                return super.openDirectoryStream(path)
+            }
+        }
+        val manager = StorySessionManager(
+            sessionsRootDir = sessionsDir,
+            legacyFilesRootDir = null,
+            okHttpClient = OkHttpClient(),
+            connectivityChecker = FakeConnectivity(true),
+            availableBytesProvider = { 512L * 1024L * 1024L },
+            allowLocalHttpForTests = true,
+            fileOps = unreadableOps
+        )
+        val settingsVm = SettingsViewModel(
+            currentUserId = "uid_1",
+            fallbackName = "Reader",
+            fallbackEmail = "reader@example.com",
+            fallbackPhotoUrl = null,
+            authRepository = FakeAuthPort(),
+            userDataRepositoryProvider = { FakeUserData() },
+            preferencesDataStore = UserPreferencesDataStore(context),
+            storySessionManager = manager
+        )
+
+        composeRule.setContent {
+            StoryMotionTheme {
+                SettingsScreen(
+                    viewModel = settingsVm,
+                    onBack = {},
+                    onLocaleChanged = {}
+                )
+            }
+        }
+
+        composeRule.waitUntil(5000L) {
+            composeRule.onAllNodesWithTag("settings_storage_measurement_error").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag("settings_storage_measurement_error").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("clear_inactive_cache_button").performScrollTo().assertIsEnabled()
     }
 }

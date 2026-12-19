@@ -9,6 +9,7 @@ import androidx.credentials.CredentialManager
 import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.GetCredentialCancellationException
+import androidx.credentials.exceptions.NoCredentialException
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
@@ -97,6 +98,8 @@ class AuthRepository(
             } else {
                 false
             }
+        } catch (_: NoCredentialException) {
+            false
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
@@ -129,6 +132,10 @@ class AuthRepository(
             } else {
                 GoogleSignInResult.Error("Unexpected credential type received.")
             }
+        } catch (_: NoCredentialException) {
+            GoogleSignInResult.Error(
+                "No Google account is available on this device. Please add a Google account in device settings and try again."
+            )
         } catch (e: GetCredentialCancellationException) {
             Log.w("Auth", "Google Sign-In cancelled or dismissed: ${e.message}", e)
             GoogleSignInResult.Cancelled

@@ -279,31 +279,93 @@ fun SettingsScreen(
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    if (uiState.cleanupPendingRetry) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Card(
+                            colors = CardDefaults.cardColors(
+                                containerColor = MaterialTheme.colorScheme.error.copy(alpha = 0.14f)
+                            ),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.error),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("settings_cleanup_pending_banner")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = if (uiState.cleanupFailedEntryCount > 0) {
+                                        stringResource(
+                                            R.string.settings_cleanup_pending,
+                                            uiState.cleanupFailedEntryCount
+                                        )
+                                    } else {
+                                        stringResource(R.string.settings_cleanup_pending_generic)
+                                    },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                OutlinedButton(
+                                    onClick = viewModel::retryPendingCleanup,
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(48.dp)
+                                        .testTag("settings_retry_cleanup_button")
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.settings_retry_cleanup),
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                            }
+                        }
+                    }
                     Spacer(modifier = Modifier.height(10.dp))
+                    val incompleteSuffix = if (uiState.cacheStats.hasMeasurementError) {
+                        stringResource(R.string.settings_storage_incomplete_suffix)
+                    } else {
+                        ""
+                    }
                     Text(
                         text = stringResource(
                             R.string.settings_storage_active,
                             Formatter.formatShortFileSize(context, uiState.cacheStats.activeBytes)
-                        ),
+                        ) + incompleteSuffix,
                         style = MaterialTheme.typography.labelLarge,
                         color = MaterialTheme.colorScheme.onSurface,
                         modifier = Modifier.testTag("settings_active_cache_size")
                     )
                     Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = stringResource(
-                            R.string.settings_storage_inactive,
-                            Formatter.formatShortFileSize(context, uiState.cacheStats.inactiveBytes),
-                            uiState.cacheStats.inactiveSessionCount
-                        ),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.testTag("settings_inactive_cache_size")
-                    )
+                    if (uiState.cacheStats.hasMeasurementError) {
+                        Text(
+                            text = stringResource(R.string.settings_storage_unavailable),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.testTag("settings_storage_measurement_error")
+                        )
+                    } else {
+                        Text(
+                            text = stringResource(
+                                R.string.settings_storage_inactive,
+                                Formatter.formatShortFileSize(context, uiState.cacheStats.inactiveBytes),
+                                uiState.cacheStats.inactiveSessionCount
+                            ),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.testTag("settings_inactive_cache_size")
+                        )
+                    }
                     Spacer(modifier = Modifier.height(12.dp))
                     OutlinedButton(
                         onClick = viewModel::clearInactiveCache,
-                        enabled = uiState.cacheStats.inactiveBytes > 0L || uiState.cacheStats.inactiveSessionCount > 0,
+                        enabled = uiState.cacheStats.inactiveBytes > 0L ||
+                            uiState.cacheStats.inactiveSessionCount > 0 ||
+                            uiState.cleanupPendingRetry ||
+                            uiState.cacheStats.hasMeasurementError,
                         border = BorderStroke(1.dp, SubtleBorder),
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier

@@ -34,4 +34,5 @@
 - `UserDataRepository.ensureUserProfileInitialized` **does not** write a `"preferences"` field on initial profile creation while Phase 6 reader preference controls remain deferred (and no `updatePreferences()` API is added yet).
 - `firebase-blueprint.json` removes `"preferences"` from `UserProfile.required`, and `firestore.rules` makes `preferences` optional in `isValidUserProfile` while continuing to enforce strict schema validation (`isValidPreferences`) whenever present and blocking updates from stripping an existing `preferences` map.
 - Missing `preferences` on existing or new user profiles safely fall back to the client defaults above without mutating stored user documents.
+- **Verification & Deployment Note:** Rules behavior above is verified in local Firebase Emulators (`11/11` Rules, `18/18` Studio) and CI Run #25 (`308af98`, ID `50487329626`). Production `firestore.rules` deployment to `storymotion-1d8cb` remains untouched and pending explicit owner approval.
 

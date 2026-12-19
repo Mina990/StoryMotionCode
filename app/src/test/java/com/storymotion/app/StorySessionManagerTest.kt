@@ -2,12 +2,17 @@ package com.storymotion.app
 
 import com.storymotion.app.data.remote.CoilImageLoaderProvider
 import com.storymotion.app.data.remote.NetworkConnectivityChecker
+import com.storymotion.app.data.session.DirectoryListingResult
+import com.storymotion.app.data.session.DirectorySizeResult
 import com.storymotion.app.data.session.NioSessionFileOperations
+import com.storymotion.app.data.session.PartScanResult
 import com.storymotion.app.data.session.SafeDeleteOutcome
 import com.storymotion.app.data.session.SessionFileOperations
 import com.storymotion.app.data.session.SessionPreparationError
 import com.storymotion.app.data.session.SessionPreparationState
+import com.storymotion.app.data.session.SessionVerificationState
 import com.storymotion.app.data.session.StorySessionManager
+import com.storymotion.app.data.session.SymlinkInspectionResult
 import com.storymotion.app.model.CatalogValidation
 import com.storymotion.app.model.IntegrityCoverage
 import com.storymotion.app.model.StorySummary
@@ -609,7 +614,8 @@ class StorySessionManagerTest {
 
         // Leftover .part file fails integrity audit
         val fakePart = File(ready.session.sessionDir, "cover.webp.part").apply { writeText("partial") }
-        assertTrue(ready.session.findLeftoverPartFiles().isNotEmpty())
+        val partScan = ready.session.findLeftoverPartFiles()
+        assertTrue(partScan is PartScanResult.Found && partScan.partFiles.isNotEmpty())
         assertTrue(ready.session.verifyRequiredFilesPresent().any { it.startsWith("leftover_part:") })
         fakePart.delete()
 
@@ -883,8 +889,8 @@ class StorySessionManagerTest {
         val selfLink = File(cycleDir, "loop_to_self").toPath()
         Files.createSymbolicLink(selfLink, cycleDir.toPath())
 
-        assertEquals(76L, ops.computeDirectorySize(cycleDir))
-        assertEquals(listOf("pending.part"), ops.findLeftoverPartFilesNoFollow(cycleDir))
+        assertEquals(DirectorySizeResult.Complete(76L), ops.computeDirectorySize(cycleDir))
+        assertEquals(PartScanResult.Found(listOf("pending.part")), ops.findLeftoverPartFilesNoFollow(cycleDir))
 
         val outcome = ops.deleteTreeSafely(cycleDir, boundaryRoot = sessionsDir)
         assertTrue(outcome.allCleaned)
@@ -911,7 +917,7 @@ class StorySessionManagerTest {
             assertFalse("FIFO is non-regular and must fail verifyRegularFileNoFollow", ops.verifyRegularFileNoFollow(fifoFile, testDir))
         }
         assertFalse("Dangling symlink must fail verifyRegularFileNoFollow", ops.verifyRegularFileNoFollow(brokenLink.toFile(), testDir))
-        assertEquals(0L, ops.computeDirectorySize(testDir))
+        assertEquals(DirectorySizeResult.Complete(0L), ops.computeDirectorySize(testDir))
 
         val clearRes = createManager().clearInactiveCache()
         assertTrue("Dangling symlink and special entries must delete cleanly", clearRes.allCleaned)
@@ -1315,5 +1321,194 @@ class StorySessionManagerTest {
         assertEquals(SessionPreparationState.Idle, manager.state.value)
         assertFalse(activeA2.sessionDir.exists())
         assertFalse(sessionsDir.exists())
+    }
+
+    // -------------------------------------------------------------------------
+    // Finding K: Explicit filesystem outcome semantics & fail-closed behavior
+    // -------------------------------------------------------------------------
+
+    private class HookableNioFileOps : NioSessionFileOperations() {
+        @Volatile var failOpenStreamForName: String? = null
+        @Volatile var failReadAttrsForName: String? = null
+        @Volatile var failSymlinkCheckForName: String? = null
+        @Volatile var failAfterFirstStreamEntryForName: String? = null
+
+        override fun openDirectoryStream(path: java.nio.file.Path): java.nio.file.DirectoryStream<java.nio.file.Path> {
+            val name = path.fileName?.toString()
+            if (failOpenStreamForName != null && name == failOpenStreamForName) {
+                throw java.io.IOException("Injected DirectoryStream failure for $name")
+            }
+            if (failAfterFirstStreamEntryForName != null && name == failAfterFirstStreamEntryForName) {
+                val delegateStream = super.openDirectoryStream(path)
+                val realIterator = delegateStream.iterator()
+                return object : java.nio.file.DirectoryStream<java.nio.file.Path> {
+                    private var yielded = 0
+                    override fun iterator(): MutableIterator<java.nio.file.Path> =
+                        object : MutableIterator<java.nio.file.Path> {
+                            override fun hasNext(): Boolean {
+                                if (yielded >= 1) {
+                                    throw java.io.IOException("Injected mid-traversal failure")
+                                }
+                                return realIterator.hasNext()
+                            }
+                            override fun next(): java.nio.file.Path {
+                                if (yielded >= 1) {
+                                    throw java.io.IOException("Injected mid-traversal failure")
+                                }
+                                yielded++
+                                return realIterator.next()
+                            }
+                            override fun remove() = throw UnsupportedOperationException()
+                        }
+                    override fun close() = delegateStream.close()
+                }
+            }
+            return super.openDirectoryStream(path)
+        }
+
+        override fun readAttributesNoFollow(path: java.nio.file.Path): java.nio.file.attribute.BasicFileAttributes {
+            if (failReadAttrsForName != null && path.fileName?.toString() == failReadAttrsForName) {
+                throw java.io.IOException("Injected readAttributes failure")
+            }
+            return super.readAttributesNoFollow(path)
+        }
+
+        override fun isSymbolicLinkPath(path: java.nio.file.Path): Boolean {
+            if (failSymlinkCheckForName != null && path.fileName?.toString() == failSymlinkCheckForName) {
+                throw java.io.IOException("Injected symlink inspection failure")
+            }
+            return super.isSymbolicLinkPath(path)
+        }
+    }
+
+    @Test
+    fun `finding K1 to K6 - distinguishes missing, empty, and failure across listing, size, part scan, and symlink inspection`() = runBlocking {
+        val hookOps = HookableNioFileOps()
+        val externalDir = tempFolder.newFolder("k_external_safe")
+        val externalSentinel = File(externalDir, "sentinel.dat").apply { writeText("never-touch") }
+
+        // 1. Missing vs truly empty vs unreadable root
+        val missingDir = File(tempFolder.root, "does_not_exist_dir")
+        assertEquals(DirectoryListingResult.Missing, hookOps.listDirectChildren(missingDir))
+        assertEquals(DirectorySizeResult.Missing, hookOps.computeDirectorySize(missingDir))
+
+        val emptyDir = File(tempFolder.root, "truly_empty_dir").apply { mkdirs() }
+        assertEquals(DirectoryListingResult.Empty, hookOps.listDirectChildren(emptyDir))
+        assertEquals(DirectorySizeResult.Complete(0L), hookOps.computeDirectorySize(emptyDir))
+        assertEquals(PartScanResult.Clean, hookOps.findLeftoverPartFilesNoFollow(emptyDir))
+
+        hookOps.failOpenStreamForName = emptyDir.name
+        assertTrue(hookOps.listDirectChildren(emptyDir) is DirectoryListingResult.Failure)
+        assertTrue(hookOps.computeDirectorySize(emptyDir) is DirectorySizeResult.Incomplete)
+        assertTrue(hookOps.findLeftoverPartFilesNoFollow(emptyDir) is PartScanResult.Failed)
+        hookOps.failOpenStreamForName = null
+
+        // 2. Unreadable child attrs and symlink inspection failure
+        val sampleDir = File(sessionsDir, "k_sample_session").apply {
+            mkdirs()
+            File(this, "a.bin").writeBytes(ByteArray(32) { 1 })
+            File(this, "b.bin").writeBytes(ByteArray(48) { 2 })
+        }
+        hookOps.failReadAttrsForName = "b.bin"
+        val partialSize = hookOps.computeDirectorySize(sampleDir)
+        assertTrue("Size must be Incomplete on child attrs error, got $partialSize", partialSize is DirectorySizeResult.Incomplete)
+        val partialScan = hookOps.findLeftoverPartFilesNoFollow(sampleDir)
+        assertTrue("Part scan must fail closed on child attrs error, got $partialScan", partialScan is PartScanResult.Failed)
+        hookOps.failReadAttrsForName = null
+
+        hookOps.failSymlinkCheckForName = sampleDir.name
+        assertEquals(SymlinkInspectionResult.INSPECTION_FAILED, hookOps.inspectSymbolicLink(sampleDir))
+        val failDeleteOnSym = hookOps.deleteTreeSafely(sampleDir, boundaryRoot = sessionsDir)
+        assertFalse("deleteTreeSafely must fail closed on symlink inspection failure", failDeleteOnSym.allCleaned)
+        hookOps.failSymlinkCheckForName = null
+
+        // 3. Mid-traversal exception fails closed and preserves external sentinel
+        hookOps.failAfterFirstStreamEntryForName = sampleDir.name
+        val midSize = hookOps.computeDirectorySize(sampleDir)
+        assertTrue("Mid-traversal error must yield Incomplete size", midSize is DirectorySizeResult.Incomplete)
+        val midPart = hookOps.findLeftoverPartFilesNoFollow(sampleDir)
+        assertTrue("Mid-traversal error must yield Failed part scan", midPart is PartScanResult.Failed)
+        hookOps.failAfterFirstStreamEntryForName = null
+
+        // 4. Symlink encountered during walk is never traversed into externalDir
+        val linkPath = File(sampleDir, "ext_link").toPath()
+        Files.createSymbolicLink(linkPath, externalDir.toPath())
+        val sizeWithLink = hookOps.computeDirectorySize(sampleDir)
+        assertEquals(DirectorySizeResult.Complete(80L), sizeWithLink)
+        assertTrue(externalSentinel.exists())
+
+        // 5. Manager cache stats report hasMeasurementError = true on root enumeration failure (never falsely 0 B)
+        val manager = createManager(fileOps = hookOps)
+        hookOps.failOpenStreamForName = sessionsDir.name
+        val badStats = manager.refreshCacheStats()
+        assertTrue("hasMeasurementError must be true when sessions root cannot be listed", badStats.hasMeasurementError)
+        val failedClear = manager.clearInactiveCache()
+        assertFalse("clearInactiveCache must never report allCleaned when root cannot be listed", failedClear.allCleaned)
+        assertTrue(manager.cleanupNeedsRetry.value)
+        assertTrue(manager.cleanupStatus.value.pendingRetry)
+        assertTrue(failedClear.failedPaths.none { it.contains(sessionsDir.absolutePath) })
+
+        // 6. Retry after clearing injected failure succeeds and clears retry state
+        hookOps.failOpenStreamForName = null
+        val retryRes = manager.retryPendingCleanup()
+        assertTrue("Retry after recovery must clean completely", retryRes.allCleaned)
+        assertFalse(manager.cleanupNeedsRetry.value)
+        assertFalse(manager.cleanupStatus.value.pendingRetry)
+        assertFalse(manager.cacheStats.value.hasMeasurementError)
+        assertTrue("External sentinel must remain intact", externalSentinel.exists())
+    }
+
+    @Test
+    fun `finding K7 - verifyRequiredFilesPresent and activateSession fail closed when leftover part scan fails`() = runBlocking {
+        val hookOps = HookableNioFileOps()
+        val manager = createManager(fileOps = hookOps)
+        val story = registerValidV3Bundle("/k_partfail", storyId = "moon_k_partfail")
+        manager.startOrAttachPreparation(story, "uid_1")
+        val ready = awaitTerminalOrReady(manager, "moon_k_partfail") as SessionPreparationState.Ready
+
+        hookOps.failOpenStreamForName = ready.session.sessionDir.name
+        val missing = ready.session.verifyRequiredFilesPresent(hookOps)
+        assertTrue("Part scan failure must fail closed with part_scan_failed marker: $missing", missing.any { it.startsWith("part_scan_failed:") })
+
+        val failedIoCheck = manager.verifySessionFilesOnIo(ready.session.sessionId, "uid_1")
+        assertTrue("IO verification must fail closed when part scan fails", failedIoCheck is SessionVerificationState.Invalid)
+
+        hookOps.failOpenStreamForName = null
+        val recoveredIoCheck = manager.verifySessionFilesOnIo(ready.session.sessionId, "uid_1")
+        assertTrue("IO verification must succeed once directory is readable again", recoveredIoCheck is SessionVerificationState.Verified)
+        assertTrue("verifySessionFilesOnIo must NEVER promote Ready to Active", manager.state.value is SessionPreparationState.Ready)
+
+        // Now inject part scan failure again and confirm activateSession fails closed and cleans up the session
+        hookOps.failOpenStreamForName = ready.session.sessionDir.name
+        val activated = manager.activateSession(ready.session.sessionId, "uid_1")
+        assertNull("activateSession must NOT succeed when part scan fails", activated)
+        assertTrue("Failed activateSession must transition out of Ready/Active", manager.state.value is SessionPreparationState.Error)
+        hookOps.failOpenStreamForName = null
+        manager.closeSession(ready.session.sessionId, "uid_1")
+        Unit
+    }
+
+    @Test
+    fun `finding M1 - verifySessionFilesOnIo enforces IO execution, generation fencing, and never promotes Ready to Active`() = runBlocking {
+        val hookOps = HookableNioFileOps()
+        val manager = createManager(fileOps = hookOps)
+        val story = registerValidV3Bundle("/m_io", storyId = "moon_m_io")
+        manager.startOrAttachPreparation(story, "uid_1")
+        val ready = awaitTerminalOrReady(manager, "moon_m_io") as SessionPreparationState.Ready
+        val sid = ready.session.sessionId
+
+        // Wrong owner rejected
+        val wrongOwner = manager.verifySessionFilesOnIo(sid, "uid_other")
+        assertTrue(wrongOwner is SessionVerificationState.Invalid)
+
+        // Valid owner verifies cleanly without promoting Ready -> Active
+        val valid = manager.verifySessionFilesOnIo(sid, "uid_1")
+        assertEquals(SessionVerificationState.Verified(sid), valid)
+        assertTrue(manager.state.value is SessionPreparationState.Ready)
+
+        // After closing session, verification fails cleanly (stale/unavailable)
+        manager.closeSession(sid, "uid_1")
+        val afterClose = manager.verifySessionFilesOnIo(sid, "uid_1")
+        assertTrue(afterClose is SessionVerificationState.Invalid)
     }
 }

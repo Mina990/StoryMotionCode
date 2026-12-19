@@ -141,6 +141,14 @@ fun LibraryScreen(
                     }
                 }
 
+                if (uiState.cleanupPendingNotice) {
+                    item(key = "cleanup_pending_notice") {
+                        CleanupPendingRetryCard(
+                            onOpenSettings = onOpenSettings
+                        )
+                    }
+                }
+
                 if (uiState.refreshError != null) {
                     item(key = "refresh_error_banner") {
                         NonBlockingWarningRetryCard(
@@ -604,6 +612,42 @@ private fun SessionOfflineInterruptedCard(onDismiss: () -> Unit) {
                 modifier = Modifier.testTag("dismiss_offline_session_notice_button")
             ) {
                 Text(stringResource(R.string.close))
+            }
+        }
+    }
+}
+
+@Composable
+private fun CleanupPendingRetryCard(onOpenSettings: () -> Unit) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.error.copy(alpha = 0.14f)),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.55f)),
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("library_cleanup_pending_banner")
+    ) {
+        Row(
+            modifier = Modifier.padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = Icons.Default.WarningAmber,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.error
+            )
+            Spacer(modifier = Modifier.width(10.dp))
+            Text(
+                text = stringResource(R.string.library_cleanup_pending),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.weight(1f)
+            )
+            TextButton(
+                onClick = onOpenSettings,
+                modifier = Modifier.testTag("library_cleanup_pending_settings_button")
+            ) {
+                Text(stringResource(R.string.library_open_settings_action), color = RoyalGold)
             }
         }
     }

@@ -111,9 +111,10 @@
     <string name="prep_error_cache_evicted">Temporary session files were cleared by the system (%1$s). Tap Retry to prepare again.</string>
 
     <!-- Phase 5 Temporary Reader Entry Gate -->
-    <string name="reader_gate_title">Session Active &amp; Verified</string>
+    <string name="reader_gate_title">Session Ready &amp; Verified</string>
     <string name="reader_gate_phase_badge">Phase 5 Entry Gate (Reader Engine Deferred to Phase 6)</string>
     <string name="reader_gate_deferred_note">Bundle download and integrity verification are complete. Synchronized page and audio playback will be delivered in the Phase 6 Reader Engine.</string>
+    <string name="reader_gate_checking">Verifying session files…</string>
     <string name="reader_gate_closing">Closing temporary session and returning to library…</string>
     <string name="reader_gate_blocked_title">Reader Entry Blocked</string>
     <string name="reader_gate_blocked_body">No verified READY story session is active, or temporary session files are missing.</string>
@@ -122,6 +123,8 @@
     <string name="reader_gate_integrity_full">Verified: Full per-asset SHA-256 integrity hash (Schema v3)</string>
     <string name="reader_gate_integrity_v2">Verified: Schema v2 legacy partial integrity hash (SHA-256 on cover, narration, SFX; format-checked pages)</string>
     <string name="reader_gate_integrity_v1">Verified: Legacy v1 format &amp; path validation (unhashed legacy bundle)</string>
+    <string name="library_cleanup_pending">Some temporary story files could not be removed yet. Open Settings to retry cleanup.</string>
+    <string name="library_open_settings_action">Settings</string>
 
     <!-- Settings Screen -->
     <string name="settings_title">Settings</string>
@@ -137,6 +140,11 @@
     <string name="settings_storage_notice">Online-only app: stories download temporarily into app cache only for the active session and are cleaned up automatically.</string>
     <string name="settings_storage_active">Active session cache: %1$s</string>
     <string name="settings_storage_inactive">Inactive / stale cache: %1$s (%2$d folder(s))</string>
+    <string name="settings_storage_unavailable">Storage measurement unavailable — unable to inspect all cache folders.</string>
+    <string name="settings_storage_incomplete_suffix"> (incomplete measurement)</string>
+    <string name="settings_cleanup_pending">Cleanup pending retry (%1$d item(s) could not be removed yet).</string>
+    <string name="settings_cleanup_pending_generic">Cleanup pending retry for temporary session storage.</string>
+    <string name="settings_retry_cleanup">Retry Cleanup</string>
     <string name="settings_clear_inactive_cache">Clear Inactive Session Cache</string>
     <string name="settings_clear_inactive_done">Cleared inactive temporary session cache.</string>
     <string name="settings_clear_inactive_failed">Some inactive temporary cache files could not be removed. Please try again.</string>

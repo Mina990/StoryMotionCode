@@ -33,6 +33,10 @@
 | **H** | Ambiguous offline handling across Gate, Ready, and Active Reader states | Product / UX decision | High | **Resolved (Locked Decision 1)** (Gate/Ready cancel & clean; Active-only offline continuation; no `PausedOffline`) |
 | **I** | Legacy `public/assets/aistudio/admin_01653fc0.html` retention vs root `admin.html` | Historical artifact risk | Low | **Documented & preserved unmodified** (zero active `sm_gh_token` persistence/Bearer paths; archival recommended later) |
 | **J** | Gradle 9.9.4, `firebase-tools@15.38.1`, and `package.json` deprecation/unused-dep findings | Upstream tooling observation | Low (informational) | **Attributed to upstream** (AGP 9.1.0, KSP 2.3.6, `firebase-tools@15.38.1`; unused `@firebase/rules-unit-testing`) |
+| **K** | Filesystem enumeration/traversal/symlink inspection errors masked as empty/zero/clean | Confirmed defect (post-Run #25) | High (P1) | **Remediated & locally verified** (explicit sealed results + fail-closed `SessionFileOperations.kt` & `StorySessionManager.kt`; see `STORYMOTION_RESIDUAL_REMEDIATION_REPORT.md`) |
+| **L** | `ReaderEntryGateScreen` prematurely promoted `Ready -> Active` before Phase 6 Reader | Confirmed policy gap (post-Run #25) | High (P1) | **Remediated & locally verified** (Gate stays `Ready`, cancels offline, strings updated to `Session Ready & Verified`) |
+| **M** | Synchronous `verifyRequiredFilesPresent()` on Main thread & repeated on recomposition | Confirmed defect (post-Run #25) | Medium–High | **Remediated & locally verified** (`verifySessionFilesOnIo` generation-fenced on `ioDispatcher`, once per session identity) |
+| **N** | Discarded cleanup outcomes & disabled retry when `hasMeasurementError` or `0 B` | Confirmed defect (post-Run #25) | High (P1) | **Remediated & locally verified** (`SessionCleanupStatus`, non-blocking Library/Settings banners, explicit retry button, unavailable storage label) |
 
 ---
 
@@ -65,10 +69,11 @@
 
 | Evidence Layer | Status | Scope / Caveat |
 |---|---|---|
-| Local static analysis & unit tests | **Verified** | Android unit tests (`77/77`), schema (`20/20`), immutability (`19/19`), CI security (`33/33`), Gradle guard (`2/2`), `lintDebug` (`0` errors, `65` warnings) |
+| Prior CI Run #25 (`308af98d5a0f59696310e5b1fd7a67753ef580c1`, Run ID `50487329626`) | **Verified (owner-pushed baseline)** | `push` to `main` (`success`), **180/180** tests (Android `77/77`), `lintDebug` **64 warnings / 0 errors**, `MetadataLookupWarning` (`404 ENOTFOUND`) in Emulator job; PR & dispatch guard jobs skipped on `push` |
+| Local post-push residual fixes (Findings K–N + safe Lint) | **Verified locally (uncommitted)** | Android unit/UI tests (**84/84**), `lintDebug` (**0 errors, 63 warnings**; `CredentialManagerMisuse` `0`, `StaticFieldLeak` `0`), schema (`20/20`), immutability (`19/19`), CI security (`33/33`), Gradle guard (`2/2`); no `.git` directory exists in `/app/applet` |
 | Local Firebase Emulator tests | **Verified** | `firestore.test.js` (`11/11`) and `studio/admin-studio.test.mjs` (`18/18`) against `auth,firestore` emulators for `storymotion-1d8cb` |
-| Local Release R8 pre-check | **Build-verified only** | `minifyReleaseWithR8`, `bundleReleaseResources`, `lintVitalRelease` succeeded (`mapping.txt` `64M`, `543,119` lines; `mapping.prt` `7.5M`). No upload signing key used; **not** runtime-tested on a physical device |
+| Local Release R8 pre-check | **Build-verified only** | `minifyReleaseWithR8`, `bundleReleaseResources`, `lintVitalRelease` succeeded (`mapping.txt` `64M`, `544,066` lines; `mapping.prt` `7.5M`). No upload signing key used; **not** runtime-tested on a physical device |
 | External CDN validation | **Read-only verified** | Validated live `Mina990/storymotion-cdn` snapshot (`3/3` passed) and negative `versions/README.md` copy (`3/4`, exit `1`). Nothing installed or pushed to `storymotion-cdn` |
-| Live GitHub Actions execution | **Not executed for local edits** | Changes are uncommitted/unpushed locally; post-remediation `push`, `pull_request` (`android-pr-checks`), and `storymotion-cdn` Actions runs remain unexecuted |
+| Live GitHub Actions for new local edits | **Not executed** | Findings K–N changes are uncommitted/unpushed locally; Run #25 reflects `308af98` only |
 | Physical Android device / runtime R8 | **Not executed** | Headless cloud environment has no emulator/ADB or physical device |
-| Production Firebase | **Untouched** | No Rules, indexes, Auth settings, or live documents were deployed or modified |
+| Production Firebase | **Untouched / unverified** | No Rules, indexes, Auth settings, or live documents were deployed or modified |

@@ -48,7 +48,7 @@ data class ReadyStorySession(
     val totalVerifiedBytes: Long,
     val verifiedAssets: Map<String, VerifiedAssetRecord> = emptyMap()
 ) {
-    fun findLeftoverPartFiles(fileOps: SessionFileOperations = DEFAULT_FILE_OPS): List<String> =
+    fun findLeftoverPartFiles(fileOps: SessionFileOperations = DEFAULT_FILE_OPS): PartScanResult =
         fileOps.findLeftoverPartFilesNoFollow(sessionDir)
 
     fun verifyRequiredFilesPresent(fileOps: SessionFileOperations = DEFAULT_FILE_OPS): List<String> {
@@ -56,9 +56,15 @@ data class ReadyStorySession(
         if (!fileOps.isDirectoryNoFollow(sessionDir)) {
             return listOf("session_dir_missing")
         }
-        val leftoverParts = findLeftoverPartFiles(fileOps)
-        if (leftoverParts.isNotEmpty()) {
-            missing += leftoverParts.map { "leftover_part:$it" }
+        when (val scan = findLeftoverPartFiles(fileOps)) {
+            PartScanResult.Clean -> Unit
+            is PartScanResult.Found -> {
+                missing += scan.partFiles.map { "leftover_part:$it" }
+            }
+            is PartScanResult.Failed -> {
+                missing += "part_scan_failed:${scan.reason}"
+                missing += scan.partialFound.map { "leftover_part:$it" }
+            }
         }
         coverFile?.let {
             if (!fileOps.verifyRegularFileNoFollow(it, sessionDir)) missing += it.name
@@ -181,11 +187,24 @@ enum class PreparationStep {
     CHECKING_STORAGE
 }
 
+sealed interface SessionVerificationState {
+    data object Checking : SessionVerificationState
+    data class Verified(val sessionId: String) : SessionVerificationState
+    data class Invalid(val sessionId: String, val missingFiles: List<String>) : SessionVerificationState
+}
+
+data class SessionCleanupStatus(
+    val pendingRetry: Boolean = false,
+    val failedEntryCount: Int = 0,
+    val lastOperationFailed: Boolean = false
+)
+
 data class SessionCacheStats(
     val activeSessionId: String? = null,
     val activeBytes: Long = 0L,
     val inactiveBytes: Long = 0L,
-    val inactiveSessionCount: Int = 0
+    val inactiveSessionCount: Int = 0,
+    val hasMeasurementError: Boolean = false
 ) {
     val totalBytes: Long get() = activeBytes + inactiveBytes
 }

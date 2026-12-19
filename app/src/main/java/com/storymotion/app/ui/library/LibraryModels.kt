@@ -47,6 +47,7 @@ data class LibraryUiState(
     val isFavoritesCapped: Boolean = false,
     val favoritesLoadFailed: Boolean = false,
     val offlineInterruptedNotice: Boolean = false,
+    val cleanupPendingNotice: Boolean = false,
     val searchQuery: String = "",
     val selectedCategory: String? = null,
     val favoritesOnly: Boolean = false,
