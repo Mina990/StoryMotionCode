@@ -1339,7 +1339,9 @@ class StorySessionManagerTest {
         @Volatile var failDeleteForName: String? = null
         @Volatile var failDeleteByExceptionForName: String? = null
         @Volatile var inspectCallCountForName: String? = null
+        @Volatile var otherNonRegularForName: String? = null
         val deletedNames = ConcurrentHashMap.newKeySet<String>()
+        val openedStreamNames = ConcurrentHashMap<String, AtomicInteger>()
         val inspectHits = AtomicInteger(0)
 
         override fun inspectEntryPath(path: java.nio.file.Path): FilesystemEntryInspection {
@@ -1353,6 +1355,9 @@ class StorySessionManagerTest {
             if (failSymlinkCheckForName != null && name == failSymlinkCheckForName) {
                 return FilesystemEntryInspection.InspectionFailed("injected_symlink_io_error")
             }
+            if (otherNonRegularForName != null && name == otherNonRegularForName) {
+                return FilesystemEntryInspection.OtherNonRegularEntry(fileKey = "non_regular:$name")
+            }
             if (failPostDeleteInspectForName != null && name != null && name == failPostDeleteInspectForName && deletedNames.contains(name)) {
                 return FilesystemEntryInspection.InspectionFailed("injected_post_delete_io_error")
             }
@@ -1361,6 +1366,9 @@ class StorySessionManagerTest {
 
         override fun openDirectoryStream(path: java.nio.file.Path): java.nio.file.DirectoryStream<java.nio.file.Path> {
             val name = path.fileName?.toString()
+            if (name != null) {
+                openedStreamNames.computeIfAbsent(name) { AtomicInteger(0) }.incrementAndGet()
+            }
             if (failOpenStreamForName != null && name == failOpenStreamForName) {
                 throw java.io.IOException("Injected DirectoryStream failure for $name")
             }
@@ -1655,5 +1663,177 @@ class StorySessionManagerTest {
         assertTrue(retryRes.allCleaned)
         assertFalse(manager.cleanupNeedsRetry.value)
         assertFalse(active.sessionDir.exists())
+    }
+
+    // -------------------------------------------------------------------------
+    // Residual .part scanner regression suite (fail-closed on symlink/non-regular .part)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun `partScanner 1 - detects normal regular dot-part file with relative path`() {
+        val sessionDir = File(sessionsDir, "ps_regular").apply { mkdirs() }
+        val nested = File(sessionDir, "pages").apply { mkdirs() }
+        File(nested, "page1.webp.part").writeBytes(ByteArray(12) { 1 })
+
+        val result = NioSessionFileOperations().findLeftoverPartFilesNoFollow(sessionDir)
+        assertTrue("Expected Found, got $result", result is PartScanResult.Found)
+        val found = result as PartScanResult.Found
+        assertEquals(listOf("pages/page1.webp.part"), found.partFiles)
+    }
+
+    @Test
+    fun `partScanner 2 - returns Clean for valid session directory without dot-part entries`() {
+        val sessionDir = File(sessionsDir, "ps_clean").apply { mkdirs() }
+        File(sessionDir, "cover.webp").writeBytes(ByteArray(16) { 2 })
+        File(sessionDir, "pages").apply {
+            mkdirs()
+            File(this, "page1.jpg").writeBytes(ByteArray(24) { 3 })
+        }
+
+        val result = NioSessionFileOperations().findLeftoverPartFilesNoFollow(sessionDir)
+        assertEquals(PartScanResult.Clean, result)
+    }
+
+    @Test
+    fun `partScanner 3 - fails closed on symbolic link ending in dot-part without following target`() {
+        val sessionDir = File(sessionsDir, "ps_symlink_part").apply { mkdirs() }
+        val externalDir = tempFolder.newFolder("ps_external_target_dir")
+        val externalTarget = File(externalDir, "secret_target.bin").apply { writeText("do-not-touch") }
+        val linkPath = File(sessionDir, "staged.mp3.part").toPath()
+        val created = try {
+            Files.createSymbolicLink(linkPath, externalDir.toPath())
+            true
+        } catch (e: UnsupportedOperationException) {
+            org.junit.Assume.assumeTrue("Symbolic links unsupported on this filesystem: ${e.message}", false)
+            false
+        } catch (e: java.nio.file.FileSystemException) {
+            org.junit.Assume.assumeTrue("Symbolic link creation denied by host OS: ${e.message}", false)
+            false
+        }
+        assertTrue(created)
+
+        val hookOps = HookableNioFileOps()
+        hookOps.inspectCallCountForName = externalTarget.name
+        val result = hookOps.findLeftoverPartFilesNoFollow(sessionDir)
+
+        assertTrue("Symlink .part must yield Failed (never Clean), got $result", result is PartScanResult.Failed)
+        val failed = result as PartScanResult.Failed
+        assertTrue("Expected staged.mp3.part in failedEntries: ${failed.failedEntries}", failed.failedEntries.contains("staged.mp3.part"))
+        assertEquals("External target dir must never be opened/enumerated", 0, hookOps.openedStreamNames[externalDir.name]?.get() ?: 0)
+        assertEquals("External target file must never be inspected", 0, hookOps.inspectHits.get())
+        assertTrue("External target must remain present", externalTarget.exists())
+        assertEquals("do-not-touch", externalTarget.readText())
+        assertFalse("Must not leak session absolute path", failed.failedEntries.any { it.contains(sessionDir.absolutePath) })
+        assertFalse("Must not leak external absolute path", failed.failedEntries.any { it.contains(externalDir.absolutePath) })
+        assertFalse("Must not leak external path in reason", failed.reason.contains(externalDir.absolutePath))
+    }
+
+    @Test
+    fun `partScanner 4 - fails closed on OtherNonRegularEntry ending in dot-part`() {
+        val sessionDir = File(sessionsDir, "ps_non_regular_part").apply { mkdirs() }
+        File(sessionDir, "special.bin.part").writeBytes(ByteArray(8) { 4 })
+
+        val hookOps = HookableNioFileOps().apply {
+            otherNonRegularForName = "special.bin.part"
+        }
+        val result = hookOps.findLeftoverPartFilesNoFollow(sessionDir)
+
+        assertTrue("OtherNonRegularEntry .part must yield Failed (never Clean), got $result", result is PartScanResult.Failed)
+        val failed = result as PartScanResult.Failed
+        assertTrue("Expected special.bin.part in failedEntries: ${failed.failedEntries}", failed.failedEntries.contains("special.bin.part"))
+        assertTrue("Special entry must not be reported as regular partialFound: ${failed.partialFound}", failed.partialFound.isEmpty())
+        assertFalse(failed.failedEntries.any { it.contains(sessionDir.absolutePath) })
+    }
+
+    @Test
+    fun `partScanner 5 - fails closed on InspectionFailed for dot-part child entry`() {
+        val sessionDir = File(sessionsDir, "ps_inspect_fail_part").apply { mkdirs() }
+        File(sessionDir, "unreadable.mp3.part").writeBytes(ByteArray(8) { 5 })
+
+        val hookOps = HookableNioFileOps().apply {
+            failReadAttrsForName = "unreadable.mp3.part"
+        }
+        val result = hookOps.findLeftoverPartFilesNoFollow(sessionDir)
+
+        assertTrue("InspectionFailed .part must yield Failed (never Missing or Clean), got $result", result is PartScanResult.Failed)
+        val failed = result as PartScanResult.Failed
+        assertTrue(failed.failedEntries.contains("unreadable.mp3.part"))
+        assertFalse(failed.failedEntries.any { it.contains(sessionDir.absolutePath) })
+    }
+
+    @Test
+    fun `partScanner 6 - preserves partialFound when another entry fails`() {
+        val sessionDir = File(sessionsDir, "ps_partial_plus_fail").apply { mkdirs() }
+        File(sessionDir, "good_partial.mp3.part").writeBytes(ByteArray(12) { 6 })
+        File(sessionDir, "bad_special.jpg.part").writeBytes(ByteArray(12) { 7 })
+
+        val hookOps = HookableNioFileOps().apply {
+            otherNonRegularForName = "bad_special.jpg.part"
+        }
+        val result = hookOps.findLeftoverPartFilesNoFollow(sessionDir)
+
+        assertTrue("Expected Failed, got $result", result is PartScanResult.Failed)
+        val failed = result as PartScanResult.Failed
+        assertTrue("partialFound must keep regular .part file: ${failed.partialFound}", failed.partialFound.contains("good_partial.mp3.part"))
+        assertTrue("failedEntries must contain failing .part entry: ${failed.failedEntries}", failed.failedEntries.contains("bad_special.jpg.part"))
+        assertFalse(failed.failedEntries.any { it.contains(sessionDir.absolutePath) })
+    }
+
+    @Test
+    fun `partScanner 7 - directory enumeration failure fails closed and preserves earlier partial finding`() {
+        val sessionDir = File(sessionsDir, "ps_enum_fail").apply { mkdirs() }
+        File(sessionDir, "first.part").writeBytes(ByteArray(10) { 1 })
+        File(sessionDir, "second.part").writeBytes(ByteArray(10) { 2 })
+
+        val hookOps = HookableNioFileOps().apply {
+            failAfterFirstStreamEntryForName = sessionDir.name
+        }
+        val result = hookOps.findLeftoverPartFilesNoFollow(sessionDir)
+
+        assertTrue("Enumeration failure must yield Failed (never Clean), got $result", result is PartScanResult.Failed)
+        val failed = result as PartScanResult.Failed
+        assertEquals("Exactly one regular .part file should be preserved before mid-stream failure", 1, failed.partialFound.size)
+        assertTrue(failed.partialFound.single() in setOf("first.part", "second.part"))
+        assertTrue("failedEntries must contain redacted dir name: ${failed.failedEntries}", failed.failedEntries.contains(sessionDir.name))
+        assertFalse(failed.failedEntries.any { it.contains(sessionDir.absolutePath) })
+    }
+
+    @Test
+    fun `partScanner 8 - verifyRequiredFilesPresent treats symlink dot-part as failure and redacts absolute paths`() = runBlocking {
+        val hookOps = HookableNioFileOps()
+        val manager = createManager(fileOps = hookOps)
+        val story = registerValidV3Bundle("/ps_redact", storyId = "moon_ps_redact")
+        manager.startOrAttachPreparation(story, "uid_1")
+        val ready = awaitTerminalOrReady(manager, "moon_ps_redact") as SessionPreparationState.Ready
+        val sessionDir = ready.session.sessionDir
+        val externalDir = tempFolder.newFolder("ps_redaction_external")
+        val linkPath = File(sessionDir, "audio.part").toPath()
+        val created = try {
+            Files.createSymbolicLink(linkPath, externalDir.toPath())
+            true
+        } catch (e: UnsupportedOperationException) {
+            org.junit.Assume.assumeTrue("Symbolic links unsupported: ${e.message}", false)
+            false
+        } catch (e: java.nio.file.FileSystemException) {
+            org.junit.Assume.assumeTrue("Symbolic link creation denied: ${e.message}", false)
+            false
+        }
+        assertTrue(created)
+
+        val scan = hookOps.findLeftoverPartFilesNoFollow(sessionDir)
+        assertTrue(scan is PartScanResult.Failed)
+        val failed = scan as PartScanResult.Failed
+        val allScanText = (failed.failedEntries + failed.partialFound + listOf(failed.reason)).joinToString("|")
+        assertFalse("Scanner output must not leak sessionsDir absolute path", allScanText.contains(sessionsDir.absolutePath))
+        assertFalse("Scanner output must not leak sessionDir absolute path", allScanText.contains(sessionDir.absolutePath))
+        assertFalse("Scanner output must not leak externalDir absolute path", allScanText.contains(externalDir.absolutePath))
+
+        val callerIssues = ready.session.verifyRequiredFilesPresent(hookOps)
+        assertTrue("Caller must treat Failed scan as invalid: $callerIssues", callerIssues.any { it.startsWith("part_scan_failed:") })
+        val allCallerText = callerIssues.joinToString("|")
+        assertFalse("Caller output must not leak sessionDir absolute path", allCallerText.contains(sessionDir.absolutePath))
+        assertFalse("Caller output must not leak externalDir absolute path", allCallerText.contains(externalDir.absolutePath))
+        manager.closeSession(ready.session.sessionId, "uid_1")
+        Unit
     }
 }

@@ -388,21 +388,26 @@ open class NioSessionFileOperations : SessionFileOperations {
             try {
                 openDirectoryStream(dir).use { stream ->
                     for (child in stream) {
+                        val isPartName = child.fileName?.toString()?.endsWith(".part") == true
                         when (val cEntry = inspectEntryPath(child)) {
                             is FilesystemEntryInspection.InspectionFailed -> {
                                 failed += redactRelativePath(child, rootPath)
                             }
                             is FilesystemEntryInspection.Directory -> walk(child, preInspected = cEntry)
                             is FilesystemEntryInspection.RegularFile -> {
-                                if (child.fileName.toString().endsWith(".part")) {
+                                if (isPartName) {
                                     results += rootPath.relativize(child.toAbsolutePath().normalize())
                                         .toString()
                                         .replace('\\', '/')
                                 }
                             }
-                            FilesystemEntryInspection.Missing,
                             is FilesystemEntryInspection.SymbolicLink,
-                            is FilesystemEntryInspection.OtherNonRegularEntry -> Unit
+                            is FilesystemEntryInspection.OtherNonRegularEntry -> {
+                                if (isPartName) {
+                                    failed += redactRelativePath(child, rootPath)
+                                }
+                            }
+                            FilesystemEntryInspection.Missing -> Unit
                         }
                     }
                 }

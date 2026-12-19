@@ -7,20 +7,20 @@
 
 ## 1. Lint & Compiler Diagnostics Trajectory
 
-| Metric | Run #25 (`308af98`) | Run #26 (`8964b4f`, CI) | Local Pre-Closure | Local Post-Closure (Current) |
-|---|---:|---:|---:|---:|
-| Lint Errors | 0 | 0 | 0 | **0** |
-| Lint Warnings (Total) | 64 | 62 (`GradleDependency: 23`) | 63 (`GradleDependency: 24`) | **42** (`GradleDependency: 24`) |
-| `CredentialManagerMisuse` | 2 | 0 | 0 | **0** |
-| `StaticFieldLeak` | 1 | 0 | 0 | **0** |
-| `AppBundleLocaleChanges` | 1 | 1 | 1 | **0** (`bundle.language.enableSplit = false`) |
-| `UseKtx` | 1 | 1 | 1 | **0** (`androidx.core.content.edit`) |
-| `RedundantLabel` | 1 | 1 | 1 | **0** |
-| `ObsoleteSdkInt` | 1 | 1 | 1 | **0** (`mipmap-anydpi/`) |
-| `UnusedResources` | 9 | 9 | 9 | **0** (7 colors + 2 strings removed) |
-| `PluralsCandidate` | 8 | 8 | 8 | **0** (EN `one`/`other`, AR 6-form CLDR) |
-| `MissingQuantity` | 0 | 0 | 0 | **0** |
-| Kotlin Compiler Warnings | — | — | 2 | **0** (`Locale.forLanguageTag`, null-guard in test) |
+| Metric | Run #25 (`308af98`) | Run #26 (`8964b4f`, CI) | Local Pre-Closure | Run #27 (`e364b238`, CI) | Local Residual Pass (Current) |
+|---|---:|---:|---:|---:|---:|
+| Lint Errors | 0 | 0 | 0 | **0** | **0** |
+| Lint Warnings (Total) | 64 | 62 (`GradleDependency: 23`) | 63 (`GradleDependency: 24`) | **41** (`GradleDependency: 23`) | **42** (`GradleDependency: 24`) |
+| `CredentialManagerMisuse` | 2 | 0 | 0 | **0** | **0** |
+| `StaticFieldLeak` | 1 | 0 | 0 | **0** | **0** |
+| `AppBundleLocaleChanges` | 1 | 1 | 1 | **0** | **0** (`bundle.language.enableSplit = false`) |
+| `UseKtx` | 1 | 1 | 1 | **0** | **0** (`androidx.core.content.edit`) |
+| `RedundantLabel` | 1 | 1 | 1 | **0** | **0** |
+| `ObsoleteSdkInt` | 1 | 1 | 1 | **0** | **0** (`mipmap-anydpi/`) |
+| `UnusedResources` | 9 | 9 | 9 | **0** | **0** (7 colors + 2 strings removed) |
+| `PluralsCandidate` | 8 | 8 | 8 | **0** | **0** (EN `one`/`other`, AR 6-form CLDR) |
+| `MissingQuantity` | 0 | 0 | 0 | **0** | **0** |
+| Kotlin Compiler Warnings | — | — | 2 | **0** | **0** (`Locale.forLanguageTag`, null-guard in test) |
 
 ### Remaining 42 Non-Actionable Lint Warnings (Intentionally Retained)
 - `GradleDependency`: 24 (local) / 23 (CI) — pinned version catalog compatibility group.
@@ -58,5 +58,5 @@ Action: Retained AGP 9.1.1 as pinned; revisit when upgrading AGP in a future pla
 
 ## 4. Test Execution Quality Summary
 
-- **Android Unit & Robolectric/Compose (`:app:testDebugUnitTest`):** **90/90 PASS** (`CatalogAndLibraryProcessorTest`: 13, `ExampleRobolectricTest`: 1, `ExampleUnitTest`: 1, `FirebaseConfigVerificationTest`: 3, `Phase4And5ComposeUiTest`: 17, `SignOutAndStartupResilienceTest`: 3, `StoryManifestCompatTest`: 7, `StoryManifestV2Test`: 7, `StorySessionManagerTest`: 33, `UserDataRepositoryTest`: 5).
+- **Android Unit & Robolectric/Compose (`:app:testDebugUnitTest`):** **98/98 PASS** locally (**90/90** in Run #27 CI `e364b238`) — (`CatalogAndLibraryProcessorTest`: 13, `ExampleRobolectricTest`: 1, `ExampleUnitTest`: 1, `FirebaseConfigVerificationTest`: 3, `Phase4And5ComposeUiTest`: 17, `SignOutAndStartupResilienceTest`: 3, `StoryManifestCompatTest`: 7, `StoryManifestV2Test`: 7, `StorySessionManagerTest`: **41** [+8 residual `.part` scanner tests], `UserDataRepositoryTest`: 5).
 - **Release R8 Build Pre-Check:** `validateFirebaseConfig`, `processReleaseGoogleServices`, `compileReleaseKotlin`, `compileReleaseJavaWithJavac`, `minifyReleaseWithR8`, `bundleReleaseResources`, `lintVitalRelease` — **BUILD SUCCESSFUL** (build-only; runtime R8 & API 26 device tests remain blocked in container).
